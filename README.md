@@ -2,6 +2,8 @@
 
 A Rust implementation of the NitroplusSystem2.0 engine used by ChäoS;HEAd. Point the runner at an existing game installation. Game assets are read in place.
 
+Linux builds require Rust, pkg-config, and the libjpeg-turbo 3 development files providing the `libturbojpeg` pkg-config module. The executable links to `libturbojpeg.so.0` and loads the Vulkan driver when rendering.
+
 ## Boot and script indexing
 
 ~~~sh
@@ -17,10 +19,10 @@ The verification command checks the source identity and index digest of each of 
 
 ~~~sh
 cargo run -- --game-dir .. run
-cargo run -- --game-dir .. run --steps 345 --trace
+cargo run -- --game-dir .. run --steps 347 --trace
 ~~~
 
-The bootstrap VM runs plain assignments, numeric `+=`, braced conditionals and loops, script function calls, and the scene commands used to set up the boot sounds, rectangles and font. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints each step at its source byte offset and shows the resolved asset for each sound.
+The bootstrap VM runs plain assignments, numeric `+=`, braced conditionals and loops, script function calls, and the scene commands used to set up the boot sounds, rectangles, font and logo textures. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints each step at its source byte offset and shows the resolved asset for each sound.
 
 In the analyzed installation, `CreateSound("CH00", BGM, "sound/bgm/CH00")` resolves to `sound/bgm/ch00.ogg`. Before the caller starts `CH01`, `@CH00` names the same object as `CH00`, its volume is zero, and its loop points are 2,981 and 43,832 ms. Boot locks all 33 sounds by alias, returns to `SystemInit`, sets `$BOX_Init`, and enters `LoadBox`.
 
@@ -30,13 +32,15 @@ In the analyzed installation, `CreateSound("CH00", BGM, "sound/bgm/CH00")` resol
 
 In a fresh run, `#play_speed_plus += 0` creates a numeric zero. The following branch sets the backup to 3. A second reference run starts with `#play_speed_plus = 1` and `#SYSTEM_play_speed = 7` seeded in memory. That branch copies 7 into the backup before boot resets the active speed to 3. The numeric operator consumes one operand. With `$n = 5`, `$n += 2*3` stores 7 and the full expression yields 21. Writing `$n += (2*3)` stores 11. [Expression tests](tests/vm.rs) · [Installed boot test](tests/installed.rs)
 
-Both runs create the black 1280 × 720 title rectangle, set its opacity to zero and take the uncleared-game path through `TitleCongratulations`. In `TitleLogo`, the runner stops at the first `CreateTexture` in `nss/boot.nss`, byte 11595. Its image is `cg/sys/title/boot_nitroplus.jpg`. The bounded command above shows all 345 completed VM steps in a fresh run, including script returns. [Boot dispatch capture](fixtures/boot_dispatch.tsv)
+Both runs create and fade the black 1280 × 720 title rectangle, then take the uncleared-game path through `TitleCongratulations`. `TitleLogo` loads `boot_nitroplus.jpg` and `boot_5gk.jpg` from the game mount. Each becomes an opaque 800 × 600 sprite at (0, 0) with priority 100. The installed test compares every decoded pixel with the original x86 engine. The next call requests `boot_CW.png` and stops at byte 11756 of `nss/boot.nss`. The bounded command above shows the 347 completed VM steps in a fresh run, including script returns. [Boot dispatch capture](fixtures/boot_dispatch.tsv) · [Installed comparisons](tests/installed.rs)
 
-The headless sound handler tries the supplied path, then the same path with `.wav` and `.ogg`, through the game asset resolver. It stores the resolved file or archive member, an absolute volume, and optional loop points. It applies zero-duration volume changes. Sounds, rectangles and fonts share names, aliases and locks. A bare `@` selects every object without an alias. `Request(target, Lock)` protects an object from a later same-name creation. Volume and alias changes still apply while a sound is locked. `UnLock` allows replacement again. Audio decoding, playback, and timed volume changes are pending.
+The headless sound handler tries the supplied path, then the same path with `.wav` and `.ogg`, through the game asset resolver. It stores the resolved file or archive member, an absolute volume, and optional loop points. It applies zero-duration volume changes. Sounds, rectangles, fonts and textures share names, aliases and locks. A bare `@` selects every object without an alias. `Request(target, Lock)` protects an object from a later same-name creation. Volume and alias changes still apply while a sound is locked. `UnLock` allows replacement again. Audio decoding, playback, and timed volume changes are pending.
 
-The fresh reference trace covers 308 original x86 statement locations, including the first logo texture call, and records the bound arguments for 162 completed scene calls. The seeded trace covers 309 locations. Its play-speed branch visits bytes 1343 and 1390 in place of byte 1472. The capture recorded keyword dispatch at `0x45C50E`, supplied heap, clock and event services, followed native frame handoffs, and bypassed read-text tracking and system-property reactions. It used stand-ins for the audio constructor, volume and loop-point calls. The original scene code attached the sounds, assigned aliases and dispatched locks. For the rectangles it ran the original surface fill, sprite registration and fade callback at `0x43F650`. The installed comparison checks rectangle opacity, locks and surface pixel digests. [Boot dispatch capture](fixtures/boot_dispatch.tsv) · [Scene comparisons](tests/installed.rs)
+The fresh reference trace covers 310 original x86 statement locations, including the first PNG call, and records the bound arguments for 164 completed scene calls. The seeded trace covers 311 locations. Its play-speed branch visits bytes 1343 and 1390 in place of byte 1472. The capture recorded keyword dispatch at `0x45C50E`, supplied heap, clock and event services, followed native frame handoffs, and bypassed read-text tracking and system-property reactions. It used stand-ins for the audio constructor, volume and loop-point calls. The original scene code attached the sounds, assigned aliases and dispatched locks. For the rectangles it ran the original surface fill, sprite registration and fade callback at `0x43F650`. The installed comparison checks rectangle opacity, locks and surface pixel digests. [Boot dispatch capture](fixtures/boot_dispatch.tsv) · [Scene comparisons](tests/installed.rs)
 
 For the font capture, FreeType supplied glyph metrics and grayscale outlines from the installed `system/ArialTahomaUnicod MS.ttf` to the x86 GDI calls. The original handler bound all eight operands, created a cache entry per character at `0x432BC0`, and registered the handle list at `0x435D60`. Native handle values depend on the clock and RNG. The installed test compares the ordered CP932 character codes those handles reference and checks that the same handles survive the lock. [Font comparison](tests/installed.rs)
+
+For the JPEG reference, the original image loader read the installed file bytes through a whole-file callback, decoded them with its built-in IJG decoder and registered each sprite. The surface has tightly packed top-down BGRA rows with opaque alpha bytes. The compositor treats these surfaces as opaque sources. Linux uses libjpeg-turbo's integer decoding. An odd-width synthetic fixture also checks row packing and channel order. [Image decoder](src/image.rs) · [Texture scene state](src/scene/texture.rs)
 
 ## Asset lookup
 

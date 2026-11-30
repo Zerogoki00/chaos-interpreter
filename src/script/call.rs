@@ -2,7 +2,7 @@ use super::expression::{variable, Value, Variables};
 use super::source::{quoted_text, space, width};
 use super::vm::Action;
 use super::Frame;
-use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene};
+use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene, TextureArgs};
 use crate::vfs::display_bytes;
 use anyhow::{bail, ensure, Context, Result};
 
@@ -126,6 +126,19 @@ pub(super) fn dispatch_native(
             })
     };
     match name {
+        b"CreateTexture" => {
+            let args = TextureArgs {
+                name: token(true).unwrap_or_default(),
+                priority: token(false).unwrap_or_default(),
+                x: token(false).unwrap_or_default(),
+                y: token(false).unwrap_or_default(),
+                source: required(4, token(true))?,
+            };
+            if let Some(scene) = scene {
+                scene.create_texture(&args)?;
+            }
+            Ok(Action::CreateTexture(args))
+        }
         b"LoadFont" => {
             let args = FontArgs {
                 name: token(true).unwrap_or_default(),

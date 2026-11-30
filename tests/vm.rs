@@ -542,6 +542,181 @@ function Send("target", "verb") { Request("target", "verb"); }
 }
 
 #[test]
+fn create_texture_binds_the_name_and_source_in_string_mode() -> Result<()> {
+    let script = br#"
+chapter main { CreateTexture("logo", "9", center, @2, "art,logo;one.jpg"); }
+function CreateTexture() { $shadow=1; }
+"#;
+    let ctx = context(script)?;
+    let mut vm = Vm::new(&ctx);
+    for _ in 0..2 {
+        let step = vm.step()?.unwrap();
+        let Action::CreateTexture(args) = step.action else {
+            panic!("expected CreateTexture")
+        };
+        assert_eq!(
+            args.operands(),
+            [
+                b"logo".as_slice(),
+                br#""9""#,
+                b"center",
+                b"@2",
+                b"art,logo;one.jpg"
+            ]
+        );
+        assert_eq!(vm.position(), Some((step.frame, step.pc)));
+        assert!(vm.variables.get(b"$shadow").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn textures_share_sprite_fades_aliases_locks_and_replacement() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    $path="art.dat";
+    CreateTexture("logo", 100tail, @7, -2, $path);
+    CreateColor("bar", 0, 0, 0, 1, 1, BLACK);
+    Fade("@", 0, 500);
+    SetAlias("logo", "picture");
+    Request("@picture", Lock);
+    CreateColor("logo", 0, 0, 0, 1, 1, WHITE);
+    CreateTexture("logo", 7, 8, 9, "art.dat");
+    $locked=1;
+    Request("@picture", UnLock);
+    CreateTexture("logo", 5, 10, 20, "missing.jpg");
+    $missing=1;
+    CreateTexture("logo", 7, INRIGHT, INBOTTOM, "art.dat");
+    $replaced=1;
+    CreateTexture("logo", 8, BadPosition, 0, "art.dat");
+    CreateTexture("bar", 9, 0, 0, "art.dat");
+    CreateSound("bar", SILENT, "unused");
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("Art.Dat"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut checkpoints = 0;
+    while let Some(step) = vm.step()? {
+        let Action::Assign(key, _) = step.action else {
+            continue;
+        };
+        let scene = vm.scene().unwrap();
+        match key.as_slice() {
+            b"$locked" | b"$missing" => {
+                let logo = scene.texture(b"@picture").unwrap();
+                assert_eq!(logo.name, b"logo");
+                assert_eq!(logo.locked, key == b"$locked");
+                assert_eq!(
+                    (logo.priority, logo.x, logo.y, logo.opacity),
+                    (100, 7, -2, 127)
+                );
+                assert_eq!(scene.rectangle(b"bar").unwrap().opacity, 127);
+                assert!(scene.rectangle(b"logo").is_none());
+                checkpoints += 1;
+            }
+            b"$replaced" => {
+                let logo = scene.texture(b"logo").unwrap();
+                assert!(logo.alias.is_none() && !logo.locked);
+                assert_eq!(
+                    (logo.priority, logo.x, logo.y, logo.opacity),
+                    (7, 797, 598, 255)
+                );
+                assert_eq!(logo.surface.stride, 12);
+                checkpoints += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(checkpoints, 3);
+    let scene = vm.scene().unwrap();
+    assert!(scene.textures().is_empty() && scene.rectangles().is_empty());
+    assert!(scene.sounds().get(b"bar").is_some());
+    Ok(())
+}
+
+#[test]
+fn create_texture_skips_an_unrecognized_jpeg_and_continues() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateTexture("logo", 10, 4, 5, "valid.jpg");
+    SetAlias("logo", "first");
+    CreateTexture("logo", 99, 0, 0, "app1.jpg");
+    CreateTexture("absent", 99, 0, 0, "app1.jpg");
+    CreateTexture("next", 20, 0, 0, "valid.jpg");
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let jpg = include_bytes!("../fixtures/three_by_two.jpg");
+    fs::write(root.path().join("valid.jpg"), jpg)?;
+    let mut app1 = jpg.to_vec();
+    app1[3] = 0xe1;
+    fs::write(root.path().join("app1.jpg"), app1)?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    let scene = vm.scene().unwrap();
+    let old = scene.texture(b"@first").unwrap();
+    assert_eq!((old.priority, old.x, old.y), (10, 4, 5));
+    assert!(scene.texture(b"absent").is_none());
+    assert_eq!(scene.texture(b"next").unwrap().priority, 20);
+    Ok(())
+}
+
+#[test]
+fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
+    let root = tempdir()?;
+    fs::write(root.path().join("png"), b"\x89PNG\r\n\x1a\n")?;
+    fs::write(root.path().join("bmp"), b"BM")?;
+    fs::write(root.path().join("npsi"), b"NPSI\xc4\xbb\xf2\xf1")?;
+    fs::write(
+        root.path().join("truncated"),
+        &include_bytes!("../fixtures/three_by_two.jpg")[..11],
+    )?;
+    fs::create_dir(root.path().join("cg"))?;
+    fs::write(
+        root.path().join("cg/ev123.JPG"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    for (source, reason) in [
+        ("SCREEN", "SCREEN capture is pending"),
+        ("VIDEO", "VIDEO capture is pending"),
+        ("png", "PNG texture decoding is pending"),
+        ("bmp", "BMP texture decoding is pending"),
+        ("npsi", "NPSI texture decoding is pending"),
+        ("truncated", "reading JPEG header"),
+        ("cg/ev123.JPG", "gallery progress is pending"),
+    ] {
+        let script = format!("\nchapter main {{\n CreateColor(\"logo\", 10, 2, 3, 8, 1, BLACK);\n CreateTexture(\"logo\", 1, 4, 5, \"{source}\");\n $done=1;\n}}\n");
+        let ctx = context(script.as_bytes())?;
+        let mut vm = Vm::with_vfs(&ctx, &vfs);
+        vm.step()?.unwrap();
+        for _ in 0..2 {
+            let err = format!("{:#}", vm.step().unwrap_err());
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(
+                vm.position().unwrap().1,
+                script.find("CreateTexture").unwrap()
+            );
+            let scene = vm.scene().unwrap();
+            assert_eq!(scene.rectangle(b"logo").unwrap().priority, 10);
+            assert!(scene.textures().is_empty());
+            assert!(vm.variables.get(b"$done").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn color_surfaces_use_the_native_color_reader_and_aligned_width() -> Result<()> {
     let ctx = context(
         br##"

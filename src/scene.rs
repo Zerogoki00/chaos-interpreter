@@ -1,6 +1,8 @@
 mod color;
 mod fade;
 mod font;
+mod position;
+mod texture;
 
 use crate::sound::Sounds;
 use crate::vfs::{display_bytes, Vfs};
@@ -8,6 +10,8 @@ use anyhow::{bail, ensure, Context, Result};
 pub use color::{ColorArgs, ColorRect, SolidSurface};
 pub use fade::FadeArgs;
 pub use font::{Font, FontArgs, FontGlyph};
+use position::sprite_position;
+pub use texture::{Texture, TextureArgs};
 
 pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -> bool {
     match target.strip_prefix(b"@") {
@@ -17,8 +21,10 @@ pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -
 }
 
 pub struct Scene<'a> {
+    vfs: &'a Vfs,
     pub(crate) sounds: Sounds<'a>,
     rectangles: Vec<ColorRect>,
+    textures: Vec<Texture<'a>>,
     fonts: Vec<Font>,
     last_glyph_handle: u64,
 }
@@ -27,6 +33,7 @@ pub struct Scene<'a> {
 enum Kind {
     Sound,
     Rectangle,
+    Texture,
     Font,
 }
 
@@ -35,6 +42,7 @@ struct ObjectMut<'a> {
     name: &'a [u8],
     alias: &'a mut Option<Vec<u8>>,
     locked: &'a mut bool,
+    opacity: Option<&'a mut u8>,
     kind: Kind,
 }
 
@@ -47,8 +55,10 @@ impl ObjectMut<'_> {
 impl<'a> Scene<'a> {
     pub fn new(vfs: &'a Vfs) -> Self {
         Self {
+            vfs,
             sounds: Sounds::new(vfs),
             rectangles: Vec::new(),
+            textures: Vec::new(),
             fonts: Vec::new(),
             last_glyph_handle: 0,
         }
@@ -68,6 +78,16 @@ impl<'a> Scene<'a> {
             .find(|rect| matches_target(&rect.name, rect.alias.as_deref(), target))
     }
 
+    pub fn textures(&self) -> &[Texture<'a>] {
+        &self.textures
+    }
+
+    pub fn texture(&self, target: &[u8]) -> Option<&Texture<'a>> {
+        self.textures
+            .iter()
+            .find(|texture| matches_target(&texture.name, texture.alias.as_deref(), target))
+    }
+
     pub fn fonts(&self) -> &[Font] {
         &self.fonts
     }
@@ -83,32 +103,41 @@ impl<'a> Scene<'a> {
             name: &sound.name,
             alias: &mut sound.alias,
             locked: &mut sound.locked,
+            opacity: None,
             kind: Kind::Sound,
         });
         let rectangles = self.rectangles.iter_mut().map(|rect| ObjectMut {
             name: &rect.name,
             alias: &mut rect.alias,
             locked: &mut rect.locked,
+            opacity: Some(&mut rect.opacity),
             kind: Kind::Rectangle,
+        });
+        let textures = self.textures.iter_mut().map(|texture| ObjectMut {
+            name: &texture.name,
+            alias: &mut texture.alias,
+            locked: &mut texture.locked,
+            opacity: Some(&mut texture.opacity),
+            kind: Kind::Texture,
         });
         let fonts = self.fonts.iter_mut().map(|font| ObjectMut {
             name: &font.name,
             alias: &mut font.alias,
             locked: &mut font.locked,
+            opacity: None,
             kind: Kind::Font,
         });
-        sounds.chain(rectangles).chain(fonts)
+        sounds.chain(rectangles).chain(textures).chain(fonts)
     }
 
-    fn locked(&self, name: &[u8]) -> bool {
-        self.sounds.get(name).is_some_and(|s| s.locked)
-            || self.rectangle(name).is_some_and(|r| r.locked)
-            || self.font(name).is_some_and(|f| f.locked)
+    fn locked(&mut self, name: &[u8]) -> bool {
+        self.objects_mut().any(|o| o.name == name && *o.locked)
     }
 
     fn remove(&mut self, name: &[u8]) {
         self.sounds.objects.retain(|s| s.name != name);
         self.rectangles.retain(|r| r.name != name);
+        self.textures.retain(|t| t.name != name);
         self.fonts.retain(|f| f.name != name);
     }
 
@@ -138,7 +167,7 @@ impl<'a> Scene<'a> {
             return Ok(());
         }
         // A failed placement discards the new node after the old node has been removed.
-        let position = args.position(&surface)?;
+        let position = sprite_position(&args.x, &args.y, surface.width, surface.height)?;
         self.remove(&args.name);
         if let Some((x, y)) = position {
             self.rectangles.push(ColorRect {
@@ -162,7 +191,9 @@ impl<'a> Scene<'a> {
         end_ms: i32,
     ) -> Result<()> {
         ensure!(
-            self.rectangle(target).is_none() && self.font(target).is_none(),
+            !self
+                .objects_mut()
+                .any(|o| o.matches(target) && o.kind != Kind::Sound),
             "SetLoopPoint requires a sound target"
         );
         self.sounds.set_loop_point(target, start_ms, end_ms)
@@ -207,12 +238,18 @@ impl<'a> Scene<'a> {
                 {
                     bail!("rectangle request {} is pending", display_bytes(word))
                 }
+                b"NormalRender" | b"AddRender" | b"SubRender" | b"Smoothing" | b"UnSmoothing"
+                    if object.kind == Kind::Texture =>
+                {
+                    bail!("texture request {} is pending", display_bytes(word))
+                }
                 // Font nodes keep the common request callback, which ignores these verbs.
                 b"Erase" | b"Enter" if object.kind == Kind::Font => {}
                 b"Erase" | b"Enter" | b"Disused" | b"Hideable" => {
                     let kind = match object.kind {
                         Kind::Sound => "sound",
                         Kind::Rectangle => "rectangle",
+                        Kind::Texture => "texture",
                         Kind::Font => "font",
                     };
                     bail!("{kind} request {} is pending", display_bytes(word))

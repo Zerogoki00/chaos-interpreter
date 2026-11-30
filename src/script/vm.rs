@@ -3,7 +3,7 @@ use super::expression::{assign, test_condition, variable};
 pub use super::expression::{Value, Variables};
 use super::source::{closing_brace, comment, space, spaces, width};
 use super::{FrameId, Kind, ScriptContext};
-use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene};
+use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene, TextureArgs};
 use crate::sound::Sounds;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
@@ -17,6 +17,7 @@ pub enum Action {
     Return,
     Skip,
     CreateColor(ColorArgs),
+    CreateTexture(TextureArgs),
     Fade(FadeArgs),
     LoadFont(FontArgs),
     CreateSound {

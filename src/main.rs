@@ -136,6 +136,10 @@ fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Result<
                         "CreateColor({name:?}, {priority}, {x}, {y}, {width}, {height}, {color})"
                     )
                 }
+                Action::CreateTexture(args) => {
+                    let [name, priority, x, y, image] = args.operands().map(display_bytes);
+                    format!("CreateTexture({name:?}, {priority}, {x}, {y}, {image:?})")
+                }
                 Action::LoadFont(args) => {
                     let [name, face, size, fill, outline, weight, direction, roster] =
                         args.operands().map(display_bytes);

@@ -3,7 +3,7 @@ use nss_emulator::script::{vm::Vm, ScriptContext};
 use nss_emulator::sound::Category;
 use nss_emulator::vfs::{guest_bytes, Asset, Vfs};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::tempdir;
 
 // One directory-free NPA, with the same pair of little-endian keys as ex.npa.
@@ -66,6 +66,39 @@ fn mount_order_hash_collisions_and_loose_cp932_paths() -> Result<()> {
     let mut suffix = String::new();
     stream.read_to_string(&mut suffix)?;
     assert_eq!(suffix, "pt");
+    Ok(())
+}
+
+#[test]
+fn texture_decodes_the_compressed_archive_member_before_a_loose_file() -> Result<()> {
+    let root = tempdir()?;
+    let jpg = include_bytes!("../fixtures/three_by_two.jpg");
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(jpg)?;
+    fs::write(
+        root.path().join("cg.npa"),
+        archive(
+            &[(b"image.bin", &encoder.finish()?, jpg.len() as u32)],
+            true,
+            false,
+        ),
+    )?;
+    fs::create_dir(root.path().join("cg"))?;
+    fs::write(root.path().join("cg/image.bin"), b"loose")?;
+    fs::write(
+        root.path().join("test.nss"),
+        b"\nchapter main { CreateTexture(\"logo\", 100, 0, 0, \"CG/Image.Bin\"); }\n",
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    vm.step()?.unwrap();
+    let logo = vm.scene().unwrap().texture(b"logo").unwrap();
+    assert!(matches!(logo.asset, Asset::Packed(_, member) if member.name == b"image.bin"));
+    assert_eq!(
+        (logo.surface.width, logo.surface.height, logo.surface.stride),
+        (3, 2, 12)
+    );
     Ok(())
 }
 

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use nss_emulator::scene::Scene;
 use nss_emulator::script::vm::{Action, Value, Vm};
 use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::sound::Category;
@@ -22,6 +23,10 @@ fn native_call_fields(action: &Action) -> String {
         ),
         Action::CreateColor(args) => format!(
             "\tCreateColor\t{}",
+            args.operands().map(display_bytes).join("\t")
+        ),
+        Action::CreateTexture(args) => format!(
+            "\tCreateTexture\t{}",
             args.operands().map(display_bytes).join("\t")
         ),
         Action::Fade(args) => format!(
@@ -78,13 +83,13 @@ fn native_call_fields(action: &Action) -> String {
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn fresh_boot_matches_x86_through_the_first_logo_texture() -> Result<()> {
+fn fresh_boot_matches_x86_through_the_two_jpeg_logos() -> Result<()> {
     compare_boot(None)
 }
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn boot_with_saved_play_speed_matches_x86_through_the_first_logo_texture() -> Result<()> {
+fn boot_with_saved_play_speed_matches_x86_through_the_two_jpeg_logos() -> Result<()> {
     compare_boot(Some((1., 7.)))
 }
 
@@ -101,6 +106,53 @@ fn assert_play_speeds(vm: &Vm<'_>, backup: Option<f64>, speed: Option<f64>) {
             display_bytes(name)
         );
     }
+}
+
+fn check_boot_logo_jpegs(scene: &Scene<'_>, root: &Path) -> Result<()> {
+    assert_eq!(scene.textures().len(), 2);
+    // Hash all visible BGRA bytes from the registered x86 sprite surfaces.
+    for (name, source, pixels_sha256) in [
+        (
+            "タイトルニトロプラス",
+            "cg/sys/title/boot_nitroplus.jpg",
+            "a4d8ec4516354aec3557dea6ffaa1cb4443b9f94515044087084bdad240fc278",
+        ),
+        (
+            "タイトル5GK",
+            "cg/sys/title/boot_5gk.jpg",
+            "830812390dd31f1141066b5e8f23b0437e665491526e792d8c8715d6df5a2d86",
+        ),
+    ] {
+        let guest_name = guest_bytes(name)?;
+        let texture = scene
+            .texture(&guest_name)
+            .with_context(|| format!("missing logo texture {name}"))?;
+        assert_eq!(texture.name.as_slice(), guest_name.as_ref());
+        assert!(texture.alias.is_none());
+        assert!(!texture.locked);
+        assert_eq!(
+            (texture.priority, texture.x, texture.y, texture.opacity),
+            (100, 0, 0, 255)
+        );
+        let path = root.join(source);
+        assert!(
+            matches!(&texture.asset, Asset::Loose(p) if p == &path),
+            "{source}"
+        );
+        let surface = &texture.surface;
+        assert_eq!(
+            (surface.width, surface.height, surface.stride),
+            (800, 600, 3200)
+        );
+        assert!(!surface.has_alpha);
+        assert_eq!(surface.pixels.len(), 600 * 3200);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&surface.pixels)),
+            pixels_sha256,
+            "{name}"
+        );
+    }
+    Ok(())
 }
 
 fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
@@ -189,6 +241,10 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
                     assert!(!sound.locked);
                     assert_eq!(sound.volume, 1000);
                     assert!(sound.alias.is_none() && sound.loop_points_ms.is_none());
+                }
+                if let Action::CreateTexture(args) = &step.action {
+                    let scene = vm.scene().unwrap();
+                    assert!(scene.texture(args.operands()[0]).is_some(), "{row}");
                 }
                 if step.pc == 18072 && ctx.frame(step.frame).name == b"InitBGM" {
                     assert!(
@@ -279,7 +335,7 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
                 assert!(rows.peek().is_none(), "unexpected stop at {row}: {e:#}");
                 assert_eq!(
                     e.root_cause().to_string(),
-                    "native handler CreateTexture is pending",
+                    "PNG texture decoding is pending",
                     "{row}"
                 );
                 let (frame, pc) = vm.position().context("lost the calling frame")?;
@@ -310,9 +366,10 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
         );
     }
     let scene = vm.scene().unwrap();
+    check_boot_logo_jpegs(scene, &root)?;
     assert!(scene.font(&font_name).unwrap().locked);
     assert_eq!(scene.rectangles().len(), 3);
-    // Native scene and SHA-256 of each surface's visible BGRA rows at the first logo texture.
+    // Native scene and SHA-256 of each rectangle's visible BGRA rows at the first PNG.
     for (name, alias, locked, geometry, hash) in [
         (
             b"box11".as_slice(),

@@ -306,4 +306,6 @@ slot	frame	byte_pc	native_call_and_arguments_if_captured
 0	main	1994
 0	TitleLogo	11393
 0	TitleLogo	11409
-0	TitleLogo	11595
+0	TitleLogo	11595	CreateTexture	タイトルニトロプラス	100	0	0	cg/sys/title/boot_nitroplus.jpg
+0	TitleLogo	11683	CreateTexture	タイトル5GK	100	0	0	cg/sys/title/boot_5gk.jpg
+0	TitleLogo	11756

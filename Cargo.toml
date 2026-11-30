@@ -13,6 +13,7 @@ flate2 = "1"
 hex = "0.4"
 serde_json = "1"
 sha2 = "0.10"
+turbojpeg = { version = "1.5.1", default-features = false, features = ["pkg-config"] }
 
 [dev-dependencies]
 tempfile = "3"
