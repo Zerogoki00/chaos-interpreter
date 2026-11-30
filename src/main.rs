@@ -129,6 +129,13 @@ fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Result<
                         display_bytes(&verb)
                     )
                 }
+                Action::CreateColor(args) => {
+                    let [name, priority, x, y, width, height, color] =
+                        args.operands().map(display_bytes);
+                    format!(
+                        "CreateColor({name:?}, {priority}, {x}, {y}, {width}, {height}, {color})"
+                    )
+                }
                 Action::CreateSound {
                     name,
                     category,

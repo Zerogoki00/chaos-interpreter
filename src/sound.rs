@@ -1,5 +1,6 @@
-use crate::vfs::{display_bytes, Asset, Vfs};
-use anyhow::{bail, ensure, Context, Result};
+use crate::scene::{exact_target, matches_target};
+use crate::vfs::{Asset, Vfs};
+use anyhow::{ensure, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
@@ -39,18 +40,14 @@ pub struct Sound<'a> {
 
 impl Sound<'_> {
     fn matches(&self, target: &[u8]) -> bool {
-        match target.strip_prefix(b"@") {
-            // A bare @ matches every node whose native alias buffer is empty.
-            Some(alias) => self.alias.as_deref().unwrap_or_default() == alias,
-            None => !target.is_empty() && self.name == target,
-        }
+        matches_target(&self.name, self.alias.as_deref(), target)
     }
 }
 
 /// The sound objects in the boot chapter's root scene, in creation order.
 pub struct Sounds<'a> {
     vfs: &'a Vfs,
-    objects: Vec<Sound<'a>>,
+    pub(crate) objects: Vec<Sound<'a>>,
 }
 
 impl<'a> Sounds<'a> {
@@ -88,9 +85,14 @@ impl<'a> Sounds<'a> {
         Ok(None)
     }
 
-    pub(crate) fn create(&mut self, name: &[u8], category: &[u8], path: &[u8]) -> Result<()> {
+    pub(crate) fn load(
+        &self,
+        name: &[u8],
+        category: &[u8],
+        path: &[u8],
+    ) -> Result<Option<Sound<'a>>> {
         if name.is_empty() || path.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         exact_target(name)?;
         ensure!(
@@ -98,24 +100,18 @@ impl<'a> Sounds<'a> {
             "creating a sound by alias is pending"
         );
         let Some(category) = Category::parse(category) else {
-            return Ok(());
+            return Ok(None);
         };
         let asset = if category == Category::Silent {
             None
         } else {
             // A failed native constructor leaves any previous object in place.
             let Some(asset) = self.find_asset(path)? else {
-                return Ok(());
+                return Ok(None);
             };
             Some(asset)
         };
-        if let Some(index) = self.objects.iter().position(|sound| sound.name == name) {
-            if self.objects[index].locked {
-                return Ok(());
-            }
-            self.objects.remove(index);
-        }
-        self.objects.push(Sound {
+        Ok(Some(Sound {
             name: name.into(),
             alias: None,
             locked: false,
@@ -123,28 +119,7 @@ impl<'a> Sounds<'a> {
             asset,
             volume: 1000,
             loop_points_ms: None,
-        });
-        Ok(())
-    }
-
-    pub(crate) fn request(&mut self, target: &[u8], verb: Option<&[u8]>) -> Result<()> {
-        exact_target(target)?;
-        // The native callbacks compare case-sensitive words terminated by space, tab or NUL.
-        let word = verb.and_then(|bytes| bytes.split(|b| matches!(b, b' ' | b'\t' | 0)).next());
-        for sound in self.matching_mut(target) {
-            let word = word.context("missing Request argument 2")?;
-            match word {
-                b"Lock" => sound.locked = true,
-                b"UnLock" => sound.locked = false,
-                b"Play" | b"Stop" | b"Pause" | b"Resume" | b"CompulsorySuspend"
-                | b"EntrustSuspend" | b"Erase" | b"Enter" | b"Disused" | b"Hideable" => {
-                    bail!("sound request {} is pending", display_bytes(word))
-                }
-                // A sound has no drawable surface. Unrecognized verbs also fall through its callbacks.
-                _ => {}
-            }
-        }
-        Ok(())
+        }))
     }
 
     pub(crate) fn set_volume(
@@ -164,24 +139,6 @@ impl<'a> Sounds<'a> {
         Ok(())
     }
 
-    pub(crate) fn set_alias(&mut self, target: &[u8], alias: Option<&[u8]>) -> Result<()> {
-        if target.is_empty() {
-            return Ok(());
-        }
-        exact_target(target)?;
-        let alias = alias.context("missing SetAlias argument 2")?;
-        // Native SetAlias first clears the previous owner, then looks up the target.
-        for sound in &mut self.objects {
-            if sound.alias.as_deref() == Some(alias) {
-                sound.alias = None;
-            }
-        }
-        for sound in self.matching_mut(target) {
-            sound.alias = (!alias.is_empty()).then(|| alias.into());
-        }
-        Ok(())
-    }
-
     pub(crate) fn set_loop_point(
         &mut self,
         target: &[u8],
@@ -194,13 +151,4 @@ impl<'a> Sounds<'a> {
         }
         Ok(())
     }
-}
-
-fn exact_target(target: &[u8]) -> Result<()> {
-    ensure!(
-        !target.contains(&b'*') && !target.contains(&b'/'),
-        "scene hierarchy and wildcard selection are pending for {:?}",
-        display_bytes(target)
-    );
-    Ok(())
 }

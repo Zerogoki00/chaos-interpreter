@@ -2,7 +2,7 @@ use super::expression::{variable, Value, Variables};
 use super::source::{quoted_text, space, width};
 use super::vm::Action;
 use super::Frame;
-use crate::sound::Sounds;
+use crate::scene::{ColorArgs, Scene};
 use crate::vfs::display_bytes;
 use anyhow::{bail, ensure, Context, Result};
 
@@ -105,7 +105,7 @@ pub(super) fn formal_value(token: Vec<u8>, quoted: bool) -> Value {
 
 pub(super) fn dispatch_native(
     name: &[u8],
-    sounds: Option<&mut Sounds<'_>>,
+    scene: Option<&mut Scene<'_>>,
     mut token: impl FnMut(bool) -> Option<Vec<u8>>,
 ) -> Result<Action> {
     let required = |i: usize, value: Option<Vec<u8>>| {
@@ -126,12 +126,27 @@ pub(super) fn dispatch_native(
             })
     };
     match name {
+        b"CreateColor" => {
+            let args = ColorArgs {
+                name: token(true).unwrap_or_default(),
+                priority: token(false).unwrap_or_default(),
+                x: token(false).unwrap_or_default(),
+                y: token(false).unwrap_or_default(),
+                width: token(false).unwrap_or_default(),
+                height: token(false).unwrap_or_default(),
+                color: token(false).unwrap_or_default(),
+            };
+            if let Some(scene) = scene {
+                scene.create_color(&args)?;
+            }
+            Ok(Action::CreateColor(args))
+        }
         b"CreateSound" => {
             let name = token(true).unwrap_or_default();
             let category = token(false).unwrap_or_default();
             let path = token(true).unwrap_or_default();
-            if let Some(sounds) = sounds {
-                sounds.create(&name, &category, &path)?;
+            if let Some(scene) = scene {
+                scene.create_sound(&name, &category, &path)?;
             }
             Ok(Action::CreateSound {
                 name,
@@ -142,8 +157,8 @@ pub(super) fn dispatch_native(
         b"Request" => {
             let target = token(true).unwrap_or_default();
             let verb = token(true);
-            if let Some(sounds) = sounds {
-                sounds.request(&target, verb.as_deref())?;
+            if let Some(scene) = scene {
+                scene.request(&target, verb.as_deref())?;
             }
             Ok(Action::Request {
                 target,
@@ -155,8 +170,8 @@ pub(super) fn dispatch_native(
             let duration_ms = integer(1, token(false))?;
             let volume = integer(2, token(false))?;
             let ease = token(false);
-            if let Some(sounds) = sounds {
-                sounds.set_volume(&target, duration_ms, volume)?;
+            if let Some(scene) = scene {
+                scene.sounds.set_volume(&target, duration_ms, volume)?;
             }
             Ok(Action::SetVolume {
                 target,
@@ -168,8 +183,8 @@ pub(super) fn dispatch_native(
         b"SetAlias" => {
             let target = token(true).unwrap_or_default();
             let alias = token(true);
-            if let Some(sounds) = sounds {
-                sounds.set_alias(&target, alias.as_deref())?;
+            if let Some(scene) = scene {
+                scene.set_alias(&target, alias.as_deref())?;
             }
             Ok(Action::SetAlias {
                 target,
@@ -180,8 +195,8 @@ pub(super) fn dispatch_native(
             let target = required(0, token(true))?;
             let start_ms = integer(1, token(false))?;
             let end_ms = integer(2, token(false))?;
-            if let Some(sounds) = sounds {
-                sounds.set_loop_point(&target, start_ms, end_ms)?;
+            if let Some(scene) = scene {
+                scene.set_loop_point(&target, start_ms, end_ms)?;
             }
             Ok(Action::SetLoopPoint {
                 target,

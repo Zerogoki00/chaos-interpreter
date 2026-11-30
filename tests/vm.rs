@@ -1,6 +1,7 @@
 use anyhow::Result;
 use nss_emulator::script::vm::{Action, Value, Vm};
 use nss_emulator::script::ScriptContext;
+use nss_emulator::sound::{Category, Sound};
 use nss_emulator::vfs::Vfs;
 use std::fs;
 use tempfile::tempdir;
@@ -383,5 +384,164 @@ function Send("target", "verb") { Request("target", "verb"); }
     assert_eq!(sounds.objects().len(), 2);
     assert!(!sounds.get(b"@first").unwrap().locked);
     assert!(sounds.get(b"@second").unwrap().locked);
+    Ok(())
+}
+
+#[test]
+fn color_surfaces_use_the_native_color_reader_and_aligned_width() -> Result<()> {
+    let ctx = context(
+        br##"
+chapter main {
+    CreateColor("short", 12junk, center, middle, 5, 3, #abcd);
+    CreateColor("quoted", -2, @4, @-8, 5, 3, "#1234");
+    CreateColor("name", 3, InRight, OnTop, 1, 3, "rEd");
+    Request("name", Smoothing);
+    $hex="RGBA(AA, bb, 04, 02)";
+    CreateColor("variable", 0, 0, 0, 3, 1, $hex);
+    CreateColor("alpha", 0, 0, 0, 1, 1, #12345600);
+    CreateColor("empty", 0, 0, 0, 4, 0, BLACK);
+    CreateColor("invalid", 0, 0, 0, 4.5, 3, WHITE);
+}
+"##,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    let scene = vm.scene().unwrap();
+    assert_eq!(scene.rectangles().len(), 5);
+    for (name, priority, position, size, argb) in [
+        ("short", 12, (396, 299), (8, 3), 0xddaabbcc),
+        ("quoted", -2, (4, -8), (8, 3), 0xff001234),
+        ("name", 3, (796, -1), (4, 3), 0xffff0000),
+        ("variable", 0, (0, 0), (4, 1), 0x02aabb04),
+        ("alpha", 0, (0, 0), (4, 1), 0x00123456),
+    ] {
+        let rect = scene.rectangle(name.as_bytes()).unwrap();
+        assert_eq!(rect.priority, priority, "{name}");
+        assert_eq!((rect.x, rect.y), position, "{name}");
+        assert_eq!((rect.surface.width, rect.surface.height), size, "{name}");
+        assert_eq!((rect.surface.argb, rect.opacity), (argb, 255), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sounds_and_rectangles_share_aliases_locks_and_replacement() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateSound("music", SILENT, "unused");
+    SetAlias("music", "current");
+    CreateColor("bar", 70, 4, 9, 8, 2, WHITE);
+    SetAlias("bar", "current");
+    Request("@current", Lock);
+    CreateSound("bar", SILENT, "unused");
+    CreateColor("bar", 3, 0, 0, 2, 1, RED);
+    $inspect=1;
+    Request("@current", UnLock);
+    CreateSound("bar", SILENT, "unused");
+    Request("bar", Lock);
+    CreateColor("bar", 1, 0, 0, 2, 2, BLUE);
+    $sound=1;
+    Request("bar", UnLock);
+    CreateColor("bar", 1, 0, 0, 2, 2, BLUE);
+    SetAlias("@", "group");
+    Request("@group", Lock);
+    CreateColor("bar", 42, 0, 0, 0, 2, BLACK);
+    CreateColor("gone", 5, 0, 0, 1, 1, BLACK);
+    CreateColor("gone", 5, BadPosition, 0, 2, 2, BLACK);
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut checkpoints = 0;
+    while let Some(step) = vm.step()? {
+        let scene = vm.scene().unwrap();
+        match step.action {
+            Action::Assign(key, _) if key == b"$inspect" => {
+                assert!(scene.sounds().get(b"@current").is_none());
+                let bar = scene.rectangle(b"@current").unwrap();
+                assert!(bar.locked);
+                assert_eq!(
+                    (bar.priority, bar.x, bar.y, bar.surface.argb),
+                    (70, 4, 9, 0xffffffff)
+                );
+                checkpoints += 1;
+            }
+            Action::Assign(key, _) if key == b"$sound" => {
+                assert!(scene.rectangle(b"bar").is_none());
+                let expected = Sound {
+                    name: b"bar".into(),
+                    alias: None,
+                    locked: true,
+                    category: Category::Silent,
+                    asset: None,
+                    volume: 1000,
+                    loop_points_ms: None,
+                };
+                let Sound {
+                    name,
+                    alias,
+                    locked,
+                    ..
+                } = scene.sounds().get(b"bar").unwrap();
+                assert_eq!(
+                    (name, alias, *locked),
+                    (&expected.name, &expected.alias, expected.locked)
+                );
+                checkpoints += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(checkpoints, 2);
+    let scene = vm.scene().unwrap();
+    let bar = scene.rectangle(b"@group").unwrap();
+    assert_eq!(bar.surface.argb, 0xff0000ff);
+    assert!(bar.locked);
+    assert!(scene.sounds().get(b"@group").unwrap().locked);
+    assert!(scene.sounds().get(b"bar").is_none());
+    assert!(scene.rectangle(b"gone").is_none());
+    Ok(())
+}
+
+#[test]
+fn wildcard_alias_selection_parks_before_clearing_current_owners() -> Result<()> {
+    for target in ["box12", "missing"] {
+        let script = format!(
+            r#"
+chapter main {{
+    CreateColor("box11", 1, 0, 0, 8, 2, BLACK);
+    CreateSound("box12", SILENT, "unused");
+    SetAlias("box11", "box11");
+    SetAlias("box12", "box12");
+    SetAlias("{target}", "box*");
+    $done=1;
+}}
+"#
+        );
+        let ctx = context(script.as_bytes())?;
+        let root = tempdir()?;
+        let vfs = Vfs::mount(root.path())?;
+        let mut vm = Vm::with_vfs(&ctx, &vfs);
+        for _ in 0..4 {
+            vm.step()?.unwrap();
+        }
+        let err = format!("{:#}", vm.step().unwrap_err());
+        assert!(
+            err.contains("wildcard selection") && err.contains("box*"),
+            "{err}"
+        );
+        let pc = script.rfind("SetAlias(").unwrap();
+        assert_eq!(vm.position().unwrap().1, pc);
+        assert_eq!(format!("{:#}", vm.step().unwrap_err()), err);
+        let scene = vm.scene().unwrap();
+        assert_eq!(scene.rectangle(b"@box11").unwrap().name, b"box11");
+        assert_eq!(scene.sounds().get(b"@box12").unwrap().name, b"box12");
+        assert!(vm.variables.get(b"$done").is_none());
+    }
     Ok(())
 }

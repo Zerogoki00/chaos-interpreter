@@ -3,6 +3,7 @@ use super::expression::{evaluate, variable};
 pub use super::expression::{Value, Variables};
 use super::source::{closing_brace, comment, space, spaces, width};
 use super::{FrameId, Kind, ScriptContext};
+use crate::scene::{ColorArgs, Scene};
 use crate::sound::Sounds;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
@@ -15,6 +16,7 @@ pub enum Action {
     Call(FrameId),
     Return,
     Skip,
+    CreateColor(ColorArgs),
     CreateSound {
         name: Vec<u8>,
         category: Vec<u8>,
@@ -59,7 +61,7 @@ pub struct Vm<'a> {
     context: &'a ScriptContext,
     stack: Vec<Activation>,
     locals: HashMap<FrameId, Vec<Vec<u8>>>,
-    sounds: Option<Sounds<'a>>,
+    scene: Option<Scene<'a>>,
     pub variables: Variables,
 }
 
@@ -76,7 +78,7 @@ impl<'a> Vm<'a> {
             context,
             stack: vec![entry],
             locals: HashMap::new(),
-            sounds: None,
+            scene: None,
             variables: Variables::default(),
         }
     }
@@ -84,13 +86,17 @@ impl<'a> Vm<'a> {
     /// Execute supported host calls against assets from the mounted game.
     pub fn with_vfs(context: &'a ScriptContext, vfs: &'a Vfs) -> Self {
         Self {
-            sounds: Some(Sounds::new(vfs)),
+            scene: Some(Scene::new(vfs)),
             ..Self::new(context)
         }
     }
 
+    pub fn scene(&self) -> Option<&Scene<'a>> {
+        self.scene.as_ref()
+    }
+
     pub fn sounds(&self) -> Option<&Sounds<'a>> {
-        self.sounds.as_ref()
+        self.scene().map(Scene::sounds)
     }
 
     pub fn position(&self) -> Option<(FrameId, usize)> {
@@ -233,10 +239,10 @@ impl<'a> Vm<'a> {
             |string_mode, vars: &Variables| argument(&mut args, string_mode, source, locals, vars);
         let resume = end + usize::from(s.get(end) == Some(&b';'));
         if native(name) {
-            let action = dispatch_native(name, self.sounds.as_mut(), |string_mode| {
+            let action = dispatch_native(name, self.scene.as_mut(), |string_mode| {
                 resolve(string_mode, &self.variables).map(|(value, _)| value)
             })?;
-            if self.sounds.is_some() {
+            if self.scene.is_some() {
                 self.stack.last_mut().unwrap().pc = resume;
             }
             return Ok(action);

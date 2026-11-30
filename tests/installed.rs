@@ -15,6 +15,10 @@ fn game_dir() -> PathBuf {
 
 fn native_call_fields(action: &Action) -> String {
     match action {
+        Action::CreateColor(args) => format!(
+            "\tCreateColor\t{}",
+            args.operands().map(display_bytes).join("\t")
+        ),
         Action::CreateSound {
             name,
             category,
@@ -59,7 +63,7 @@ fn native_call_fields(action: &Action) -> String {
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn boot_dispatch_and_sound_locks_match_x86_into_load_box() -> Result<()> {
+fn boot_dispatch_and_scene_match_x86_through_the_load_box_rectangles() -> Result<()> {
     let root = game_dir();
     let vfs = Vfs::mount(&root)?;
     let ctx = ScriptContext::boot(&vfs)?;
@@ -138,7 +142,7 @@ fn boot_dispatch_and_sound_locks_match_x86_into_load_box() -> Result<()> {
             Err(e) => {
                 assert!(
                     rows.peek().is_none()
-                        && format!("{e:#}").contains("native handler CreateColor is pending"),
+                        && format!("{e:#}").contains("native handler Fade is pending"),
                     "unexpected stop at {row}: {e:#}"
                 );
                 let (frame, pc) = vm.position().context("lost the calling frame")?;
@@ -151,6 +155,42 @@ fn boot_dispatch_and_sound_locks_match_x86_into_load_box() -> Result<()> {
     }
 
     assert_eq!(vm.variables.get(b"$BOX_Init"), Some(&Value::Number(1.)));
+    let scene = vm.scene().unwrap();
+    assert_eq!(scene.rectangles().len(), 2);
+    // SHA-256 of each original x86 surface's visible BGRA rows at the first Fade.
+    for (rect, (name, y, height, hash)) in scene.rectangles().iter().zip([
+        (
+            "box11",
+            0,
+            50,
+            "e7725955bf2aeb00256b3826a660221203307b29ff185e3bcfab8a2aba47bea3",
+        ),
+        (
+            "box12",
+            470,
+            130,
+            "0a1db95619e859eb71f945ae868cd863d05f052ea5144983611728bb38d9c26a",
+        ),
+    ]) {
+        assert_eq!(rect.name, name.as_bytes());
+        assert_eq!(rect.alias.as_deref(), Some(name.as_bytes()));
+        assert!(!rect.locked);
+        assert_eq!(
+            (rect.priority, rect.x, rect.y, rect.opacity),
+            (20000, 0, y, 255)
+        );
+        let surface = &rect.surface;
+        assert_eq!(
+            (surface.width, surface.height, surface.argb),
+            (800, height, 0xff000000)
+        );
+        let row = surface.argb.to_le_bytes().repeat(surface.width as usize);
+        let mut digest = Sha256::new();
+        for _ in 0..surface.height {
+            digest.update(&row);
+        }
+        assert_eq!(format!("{:x}", digest.finalize()), hash, "{name}");
+    }
     let sounds = vm.sounds().unwrap();
     assert_eq!(sounds.objects().len(), 33);
     for sound in sounds.objects() {

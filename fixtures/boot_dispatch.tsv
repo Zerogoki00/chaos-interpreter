@@ -275,4 +275,8 @@ slot	frame	byte_pc	native_call_and_arguments_if_captured
 1	SystemInit	457
 1	SystemInit	480
 1	SystemInit	501
-1	LoadBox	1071
+1	LoadBox	1071	CreateColor	box11	20000	0	0	800	50	"BLACK"
+1	LoadBox	1126	CreateColor	box12	20000	0	470	800	130	"BLACK"
+1	LoadBox	1184	SetAlias	box11	box11
+1	LoadBox	1214	SetAlias	box12	box12
+1	LoadBox	1244
