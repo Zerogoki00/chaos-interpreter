@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::vfs::{guest_bytes, Asset, Vfs};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,30 @@ fn game_dir() -> PathBuf {
     std::env::var_os("NSS_GAME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn all_native_indexes_and_configured_boot() -> Result<()> {
+    let vfs = Vfs::mount(&game_dir())?;
+    assert_eq!(verify::verify_installation(&vfs)?, 260);
+    let ctx = ScriptContext::boot(&vfs)?;
+    let counts: Vec<_> = ctx
+        .files
+        .iter()
+        .map(|file| verify::counts(&file.frames))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            [1, 0, 0, 19, 0, 0, 0],
+            [0, 0, 0, 41, 0, 0, 0],
+            [0, 0, 0, 36, 0, 0, 0]
+        ]
+    );
+    let entry = ctx.frame(ctx.entry);
+    assert_eq!((entry.body, entry.begin, entry.end), (445, 445, 2878));
+    Ok(())
 }
 
 #[test]

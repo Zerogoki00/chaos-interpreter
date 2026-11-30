@@ -2,6 +2,17 @@
 
 A Rust implementation of the NitroplusSystem2.0 engine used by ChäoS;HEAd. Point the runner at an existing game installation. Game assets are read in place.
 
+## Boot and script indexing
+
+~~~sh
+cargo run -- --game-dir .. boot
+cargo run --release -- --game-dir .. verify-index
+~~~
+
+The runner reads the startup path from the CP932 script section in system.ini. It indexes declarations, formal arguments, dialogue labels, inline scripts, and nested skips in the original byte buffers. In the analyzed installation, boot loads three slots with one chapter and 96 functions. The stored entry offsets for main are 445 (body), 445 (begin), and 2878 (end).
+
+The verification command checks the source identity and index digest of each of the 260 loose scripts as an independent root. The captured digests in [the reference manifest](fixtures/native_index.tsv) come from the original x86 indexer.
+
 ## Asset lookup
 
 From this repository, with the game in its parent directory, inspect the asset returned for a guest path.

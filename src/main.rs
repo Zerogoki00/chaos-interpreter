@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use nss_emulator::vfs::{guest_bytes, Vfs};
+use nss_emulator::script::{verify, ScriptContext};
+use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
@@ -16,6 +17,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Load the configured NSS entry and list its file slots and frames.
+    Boot,
+    /// Compare installed script bytes and index digests with the native reference.
+    VerifyIndex,
     /// Resolve a guest filename and identify the bytes visible to the engine.
     Asset { path: String },
 }
@@ -23,6 +28,35 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Boot => {
+            let vfs = Vfs::mount(&cli.game_dir)?;
+            for archive in vfs.archives() {
+                println!(
+                    "Mounted {} ({} records)",
+                    archive.path.display(),
+                    archive.members().len()
+                );
+            }
+            let context = ScriptContext::boot(&vfs)?;
+            for (slot, file) in context.files.iter().enumerate() {
+                let [chapters, scenes, cuts, functions, inline, labels, _] =
+                    verify::counts(&file.frames);
+                println!("slot {slot}  {}  chapters={chapters} scenes={scenes} cuts={cuts} functions={functions} inline={inline} labels={labels}", display_bytes(&file.path));
+            }
+            let frame = context.frame(context.entry);
+            println!(
+                "Entry {} at slot {}, body={} begin={} end={}",
+                display_bytes(&frame.name),
+                context.entry.slot,
+                frame.body,
+                frame.begin,
+                frame.end
+            );
+        }
+        Command::VerifyIndex => {
+            let count = verify::verify_installation(&Vfs::mount(&cli.game_dir)?)?;
+            println!("{count} script sources and index digests match the native reference.");
+        }
         Command::Asset { path } => {
             let vfs = Vfs::mount(&cli.game_dir)?;
             let asset = vfs.resolve(&guest_bytes(&path)?)?;
