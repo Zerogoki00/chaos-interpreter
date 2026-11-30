@@ -48,10 +48,8 @@ pub(super) fn variable(name: &[u8]) -> bool {
 }
 
 impl Variables {
-    pub(super) fn check_formal_slots(&self, formals: &[super::Formal]) -> Result<()> {
-        let new: HashSet<_> = formals
-            .iter()
-            .map(|f| f.name.as_slice())
+    pub(super) fn check_slots<'n>(&self, names: impl Iterator<Item = &'n [u8]>) -> Result<()> {
+        let new: HashSet<_> = names
             .filter(|name| variable(name) && self.get(name).is_none())
             .collect();
         let common = new.iter().filter(|name| name[0] == b'#').count();
@@ -70,7 +68,8 @@ impl Variables {
         }
     }
 
-    pub(super) fn set(&mut self, name: &[u8], value: Value) -> Result<()> {
+    /// Set a common or scenario variable using its original prefixed guest name.
+    pub fn set(&mut self, name: &[u8], value: Value) -> Result<()> {
         let table = match name.first() {
             Some(b'#') => &mut self.common,
             Some(b'$') => &mut self.scenario,
@@ -85,24 +84,90 @@ impl Variables {
     }
 }
 
-/// Evaluate a whitespace-stripped expression without changing the source buffer.
-pub(super) fn evaluate(bytes: &[u8], vars: &Variables) -> Result<Value> {
-    let mut parser = Parser { rest: bytes, vars };
-    let result = parser.logical()?;
+pub(super) fn assign(bytes: &[u8], vars: &mut Variables) -> Result<(Vec<u8>, Value)> {
+    let (name, op) = split_token(bytes);
     ensure!(
-        parser.rest.is_empty(),
-        "unsupported expression suffix {:?}",
-        display_bytes(parser.rest)
+        variable(name) && name.len() > 1,
+        "invalid assignment target {:?}",
+        display_bytes(name)
     );
-    Ok(result)
+    let mut parser = Parser::new(bytes, vars);
+    if let Some(rhs) = op.strip_prefix(b"=") {
+        parser.rest = rhs;
+        let value = parser.logical()?;
+        parser.writes.push((name, value));
+    } else {
+        ensure!(
+            op.starts_with(b"+="),
+            "unsupported assignment {:?}",
+            display_bytes(bytes)
+        );
+        parser.logical()?;
+    }
+    parser.finish()?;
+    let stored = vars.get(name).context("assignment did not store a value")?;
+    Ok((name.into(), stored.clone()))
 }
 
-struct Parser<'a> {
-    rest: &'a [u8],
-    vars: &'a Variables,
+pub(super) fn test_condition(bytes: &[u8], vars: &mut Variables) -> Result<bool> {
+    let mut parser = Parser::new(bytes, vars);
+    let taken = parser.logical()?.number()? as i32 != 0;
+    parser.finish()?;
+    Ok(taken)
 }
 
-impl Parser<'_> {
+fn split_token(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let mut end = 0;
+    while end < bytes.len()
+        && !b"()+-*/%=<>&|!,\"".contains(&bytes[end])
+        && !(bytes[end] == b'.' && variable(bytes))
+    {
+        end += width(bytes, end);
+    }
+    bytes.split_at(end)
+}
+
+struct Parser<'s, 'v> {
+    rest: &'s [u8],
+    vars: &'v mut Variables,
+    in_addend: bool,
+    // An update is visible to later operands. A failed VM step can be retried at the same PC.
+    writes: Vec<(&'s [u8], Value)>,
+}
+
+impl<'s, 'v> Parser<'s, 'v> {
+    fn new(rest: &'s [u8], vars: &'v mut Variables) -> Self {
+        Self {
+            rest,
+            vars,
+            in_addend: false,
+            writes: Vec::new(),
+        }
+    }
+
+    fn get(&self, name: &[u8]) -> Option<&Value> {
+        self.writes
+            .iter()
+            .rev()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+            .or_else(|| self.vars.get(name))
+    }
+
+    fn finish(self) -> Result<()> {
+        ensure!(
+            self.rest.is_empty(),
+            "unsupported expression suffix {:?}",
+            display_bytes(self.rest)
+        );
+        self.vars
+            .check_slots(self.writes.iter().map(|(key, _)| *key))?;
+        for (name, value) in self.writes {
+            self.vars.set(name, value)?;
+        }
+        Ok(())
+    }
+
     fn eat(&mut self, token: &[u8]) -> bool {
         if let Some(rest) = self.rest.strip_prefix(token) {
             self.rest = rest;
@@ -125,6 +190,7 @@ impl Parser<'_> {
     }
 
     fn arithmetic(&mut self) -> Result<Value> {
+        let writes_before_left = self.writes.len();
         let mut left = self.atom()?;
         loop {
             // Comparisons recurse on the right. Arithmetic takes one atom and folds left.
@@ -132,7 +198,12 @@ impl Parser<'_> {
                 .into_iter()
                 .find(|op| self.eat(op));
             if let Some(op) = comparison {
-                let right = self.arithmetic()?;
+                let right = self.comparison_operand(op)?;
+                // Native equality retains an auxiliary operand name even after a numeric update.
+                ensure!(
+                    !matches!(op, b"==" | b"!=") || self.writes.len() == writes_before_left,
+                    "equality with a compound assignment operand is pending"
+                );
                 let answer = match op {
                     b"==" | b"!=" => {
                         let equal = match (&left, &right) {
@@ -183,7 +254,33 @@ impl Parser<'_> {
         Ok(left)
     }
 
+    fn comparison_operand(&mut self, op: &[u8]) -> Result<Value> {
+        // The native equality handler recognizes a literal boolean on the right.
+        if self.in_addend && matches!(op, b"==" | b"!=") {
+            let (token, tail) = split_token(self.rest);
+            if tail.is_empty()
+                || [b")".as_slice(), b"&&", b"||"]
+                    .iter()
+                    .any(|end| tail.starts_with(end))
+            {
+                if let Some(value) = boolean_literal(token) {
+                    self.rest = tail;
+                    return Ok(boolean(value));
+                }
+            }
+        }
+        self.arithmetic()
+    }
+
     fn atom(&mut self) -> Result<Value> {
+        let stacked_addend_prefix =
+            self.in_addend && matches!(self.rest, [b'+' | b'-' | b'!', b'+' | b'-' | b'!', ..]);
+        ensure!(
+            !stacked_addend_prefix
+                && !self.rest.starts_with(b"++")
+                && !self.rest.starts_with(b"--"),
+            "multiple unary prefixes are pending"
+        );
         if self.eat(b"(") {
             let value = self.logical()?;
             ensure!(self.eat(b")"), "unclosed expression parenthesis");
@@ -201,24 +298,27 @@ impl Parser<'_> {
         if self.rest.starts_with(b"\"") {
             let (text, rest) = quoted_text(self.rest).context("unclosed quoted operand")?;
             self.rest = rest;
-            return Ok(self
-                .vars
-                .get(text)
-                .cloned()
-                .unwrap_or_else(|| Value::Text(text.into())));
+            if self.get(text).is_some() {
+                return self.variable_atom(text);
+            }
+            return Ok(Value::Text(text.into()));
         }
-        let mut p = 0;
-        while p < self.rest.len() && !b"()+-*/%=<>&|!,\"".contains(&self.rest[p]) {
-            p += width(self.rest, p);
-        }
-        ensure!(p > 0, "missing expression operand");
-        let token = &self.rest[..p];
-        self.rest = &self.rest[p..];
+        let (token, rest) = split_token(self.rest);
+        ensure!(!token.is_empty(), "missing expression operand");
+        self.rest = rest;
         if variable(token) {
-            Ok(self.vars.get(token).cloned().unwrap_or(Value::Number(0.0)))
-        } else if token.eq_ignore_ascii_case(b"true") || token.eq_ignore_ascii_case(b"false") {
-            Ok(boolean(token.eq_ignore_ascii_case(b"true")))
+            self.variable_atom(token)
+        } else if let Some(value) = boolean_literal(token) {
+            ensure!(
+                !self.in_addend || self.rest.is_empty(),
+                "nonterminal boolean in numeric += is pending"
+            );
+            Ok(boolean(value))
         } else {
+            ensure!(
+                !self.in_addend || !token.starts_with(b"."),
+                "numeric += literals require a leading digit"
+            );
             let n = std::str::from_utf8(token)
                 .ok()
                 .filter(|_| token.iter().all(|b| b.is_ascii_digit() || *b == b'.'))
@@ -226,6 +326,40 @@ impl Parser<'_> {
                 .with_context(|| format!("unsupported operand {:?}", display_bytes(token)))?;
             Ok(Value::Number(n))
         }
+    }
+
+    fn variable_atom(&mut self, name: &'s [u8]) -> Result<Value> {
+        ensure!(
+            !self.rest.starts_with(b"++") && !self.rest.starts_with(b"--"),
+            "postfix increment and decrement are pending"
+        );
+        if !self.eat(b"+=") {
+            return Ok(self.get(name).cloned().unwrap_or(Value::Number(0.0)));
+        }
+        ensure!(name.len() > 1, "empty += variable name");
+        // The numeric += handler consumes one atom, then reads the current destination.
+        let was_in_addend = std::mem::replace(&mut self.in_addend, true);
+        let right = self.atom();
+        self.in_addend = was_in_addend;
+        let right = right?.number().context("numeric += operand required")?;
+        let left = match self.get(name) {
+            Some(Value::Number(n)) => *n,
+            Some(Value::Text(_)) => bail!("text += is pending"),
+            None => 0.0,
+        };
+        let value = Value::Number(left + right);
+        self.writes.push((name, value.clone()));
+        Ok(value)
+    }
+}
+
+fn boolean_literal(token: &[u8]) -> Option<bool> {
+    if token.eq_ignore_ascii_case(b"true") {
+        Some(true)
+    } else if token.eq_ignore_ascii_case(b"false") {
+        Some(false)
+    } else {
+        None
     }
 }
 

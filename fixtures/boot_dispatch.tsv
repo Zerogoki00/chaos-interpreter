@@ -287,3 +287,23 @@ slot	frame	byte_pc	native_call_and_arguments_if_captured
 1	LoadBox	1598	Request	フォント１Ａ	Lock
 0	main	1030
 0	main	1212
+0	main	1238
+0	main	1472
+0	main	1504
+0	main	1524
+0	main	1546
+0	main	1569
+0	main	1588
+0	main	1612
+0	main	1639
+0	main	1709
+0	main	1732	CreateColor	タイトルカラー	1000	0	0	1280	720	"BLACK"
+0	main	1798	Fade	タイトルカラー	0	0	null	true
+0	main	1843	Fade	@box11	0	0	null	false
+0	main	1877	Fade	@box12	0	0	null	true
+0	main	1934
+0	TitleCongratulations	3244
+0	main	1994
+0	TitleLogo	11393
+0	TitleLogo	11409
+0	TitleLogo	11595

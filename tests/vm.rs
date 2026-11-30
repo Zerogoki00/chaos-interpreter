@@ -68,6 +68,159 @@ chapter main {
 }
 
 #[test]
+fn numeric_add_assign_groups_one_atom_and_exposes_each_write() -> Result<()> {
+    let ctx = context(
+        b"\nchapter main {
+            #fresh += 0;
+            $n = 5;
+            $n += 2*3;
+            #n += (2*3);
+            $product = ($n += 2*3);
+            $double = ($n += ($n += 1));
+            $negative = (-$n += 2);
+            $sum = (\"$n\" += -1.5) + $n;
+            if(0 && ($n += 1)) { $wrong = 1; }
+            $\x83\x7c += #n;
+        }\n",
+    )?;
+    let mut vm = Vm::new(&ctx);
+    vm.variables.set(b"#n", Value::Number(5.0))?;
+    for (name, value) in [
+        (b"#fresh".as_slice(), 0.0),
+        (b"$n", 5.0),
+        (b"$n", 7.0),
+        (b"#n", 11.0),
+        (b"$product", 27.0),
+        (b"$double", 20.0),
+        (b"$negative", -22.0),
+        (b"$sum", 41.0),
+    ] {
+        assert_eq!(
+            vm.step()?.unwrap().action,
+            Action::Assign(name.into(), Value::Number(value)),
+        );
+        assert_eq!(vm.variables.get(name), Some(&Value::Number(value)));
+    }
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$n"), Some(&Value::Number(21.5)));
+    assert_eq!(vm.variables.get(b"$\x83\x7c"), Some(&Value::Number(11.0)));
+    assert!(vm.variables.get(b"$wrong").is_none());
+    Ok(())
+}
+
+#[test]
+fn numeric_addends_and_ordinary_conditions_resolve_boolean_operands() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    $terminal += TRUE;
+    $grouped += (1==true);
+    $fraction += 0.5;
+    $negated += !(!1);
+    $last = 2+true;
+    $zero=0;
+    if ($zero==true) { $wrong=1; }
+    if ($terminal==true) { $seen=1; }
+    if (2 <= ($terminal += 1)) { $ok=1; }
+}
+"#,
+    )?;
+    let mut vm = Vm::new(&ctx);
+    run_to_end(&mut vm)?;
+    for (name, value) in [
+        (b"$terminal".as_slice(), 2.0),
+        (b"$grouped", 1.0),
+        (b"$fraction", 0.5),
+        (b"$negated", 1.0),
+        (b"$last", 3.0),
+        (b"$seen", 1.0),
+        (b"$ok", 1.0),
+    ] {
+        assert_eq!(vm.variables.get(name), Some(&Value::Number(value)));
+    }
+    assert!(vm.variables.get(b"$wrong").is_none());
+    Ok(())
+}
+
+#[test]
+fn unsupported_compound_expressions_park_without_partial_writes() -> Result<()> {
+    for (statement, diagnostic) in [
+        ("$n+=2/0", "division by zero"),
+        ("$out=($n+=2)+($n+=$text)", "numeric += operand required"),
+        (
+            "if (($n+=1)+\"text\") { $wrong=1; }",
+            "numeric operand required",
+        ),
+        ("$text+=3", "text += is pending"),
+        ("$n+=.5", "require a leading digit"),
+        ("$n+=++$x", "multiple unary prefixes"),
+        ("$n+=--$x", "multiple unary prefixes"),
+        ("$out=($n+=1)+($n+=!!1)", "multiple unary prefixes"),
+        ("$n+=+-2", "multiple unary prefixes"),
+        ("$n+=$x++", "postfix increment"),
+        ("$n+=(true)", "nonterminal boolean"),
+        ("$n+=true*2", "nonterminal boolean"),
+        (
+            "$r=(($n+=2)==7)",
+            "equality with a compound assignment operand",
+        ),
+        (
+            "$r=($fresh+=2==2)",
+            "equality with a compound assignment operand",
+        ),
+        (
+            "$r=($n==($n+=2))",
+            "equality with a compound assignment operand",
+        ),
+        ("$n-=1", "unsupported assignment"),
+    ] {
+        let script = format!("\nchapter main {{\n{statement};\n}}\n");
+        let ctx = context(script.as_bytes())?;
+        let mut vm = Vm::new(&ctx);
+        vm.variables.set(b"$n", Value::Number(5.0))?;
+        vm.variables.set(b"$text", Value::Text(b"7".into()))?;
+        for _ in 0..2 {
+            let error = format!("{:#}", vm.step().unwrap_err());
+            assert!(error.contains(diagnostic), "{error}");
+            assert_eq!(vm.position().unwrap().1, script.find(statement).unwrap());
+            assert_eq!(vm.variables.get(b"$n"), Some(&Value::Number(5.0)));
+            assert_eq!(vm.variables.get(b"$text"), Some(&Value::Text(b"7".into())));
+            assert!(vm.variables.get(b"$out").is_none());
+            assert!(vm.variables.get(b"$wrong").is_none());
+            assert!(vm.variables.get(b"$fresh").is_none());
+            assert!(vm.variables.get(b"$r").is_none());
+            assert!(vm.variables.get(b"$x").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn compound_writes_share_a_slot_and_check_capacity_before_committing() -> Result<()> {
+    let script = b"\nchapter main { $last+=($last+=1); #out=($last+=1)+($extra+=1); }\n";
+    let ctx = context(script)?;
+    let mut vm = Vm::new(&ctx);
+    for i in 0..2047 {
+        vm.variables
+            .set(format!("$slot{i}").as_bytes(), Value::Number(0.0))?;
+    }
+    assert_eq!(
+        vm.step()?.unwrap().action,
+        Action::Assign(b"$last".into(), Value::Number(2.0)),
+    );
+    let pc = script.iter().position(|&b| b == b'#').unwrap();
+    for _ in 0..2 {
+        let error = format!("{:#}", vm.step().unwrap_err());
+        assert!(error.contains("NSS variable table full"), "{error}");
+        assert_eq!(vm.position().unwrap().1, pc);
+        assert_eq!(vm.variables.get(b"$last"), Some(&Value::Number(2.0)));
+        assert!(vm.variables.get(b"$extra").is_none());
+        assert!(vm.variables.get(b"#out").is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn omitted_formals_and_duplicate_functions() -> Result<()> {
     let ctx = context(
         br#"

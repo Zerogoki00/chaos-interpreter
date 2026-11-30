@@ -1,5 +1,5 @@
 use super::call::{argument, arguments, dispatch_native, formal_value, native, unquoted};
-use super::expression::{evaluate, variable};
+use super::expression::{assign, test_condition, variable};
 pub use super::expression::{Value, Variables};
 use super::source::{closing_brace, comment, space, spaces, width};
 use super::{FrameId, Kind, ScriptContext};
@@ -172,20 +172,9 @@ impl<'a> Vm<'a> {
         }
         if variable(&s[pc..]) {
             let (statement, next) = statement(s, pc);
-            let pos = statement
-                .iter()
-                .position(|&b| b == b'=')
-                .context("expected a variable assignment")?;
-            let name = &statement[..pos];
-            ensure!(
-                name.len() > 1 && !name.iter().any(|c| b"=<>()+-*/%.!".contains(c)),
-                "unsupported assignment {:?}",
-                display_bytes(&statement)
-            );
-            let value = evaluate(&statement[pos + 1..], &self.variables)?;
-            self.variables.set(name, value.clone())?;
+            let (name, value) = assign(&statement, &mut self.variables)?;
             top.pc = next;
-            return Ok(Action::Assign(name.into(), value));
+            return Ok(Action::Assign(name, value));
         }
         let mut end = pc;
         while end < s.len() && !space(s, end) && !b"();{}".contains(&s[end]) {
@@ -197,7 +186,7 @@ impl<'a> Vm<'a> {
             b"if" | b"while" => {
                 let (expr, body) = condition(s, next)?;
                 let close = closing_brace(s, body)?;
-                let taken = evaluate(&expr, &self.variables)?.number()? as i32 != 0;
+                let taken = test_condition(&expr, &mut self.variables)?;
                 top.pc = if taken { body + 1 } else { close + 1 };
                 if name == b"while" {
                     top.active_loop = taken.then_some((pc, close));
@@ -267,7 +256,8 @@ impl<'a> Vm<'a> {
         let callee = self.context.frame(target);
         // Binding is sequential. Check slot capacity before any of the global
         // formals can change a value used by a later argument in this call.
-        self.variables.check_formal_slots(&callee.formals)?;
+        self.variables
+            .check_slots(callee.formals.iter().map(|f| f.name.as_slice()))?;
         let mut bound = self
             .locals
             .get(&target)

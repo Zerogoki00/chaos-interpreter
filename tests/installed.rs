@@ -78,17 +78,58 @@ fn native_call_fields(action: &Action) -> String {
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn boot_dispatch_and_scene_match_x86_through_the_load_box_font_lock() -> Result<()> {
+fn fresh_boot_matches_x86_through_the_first_logo_texture() -> Result<()> {
+    compare_boot(None)
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn boot_with_saved_play_speed_matches_x86_through_the_first_logo_texture() -> Result<()> {
+    compare_boot(Some((1., 7.)))
+}
+
+#[track_caller]
+fn assert_play_speeds(vm: &Vm<'_>, backup: Option<f64>, speed: Option<f64>) {
+    for (name, expected) in [
+        (b"#play_speed_plus".as_slice(), backup),
+        (b"#SYSTEM_play_speed", speed),
+    ] {
+        assert_eq!(
+            vm.variables.get(name),
+            expected.map(Value::Number).as_ref(),
+            "{}",
+            display_bytes(name)
+        );
+    }
+}
+
+fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
     let root = game_dir();
     let vfs = Vfs::mount(&root)?;
     let ctx = ScriptContext::boot(&vfs)?;
     let mut vm = Vm::with_vfs(&ctx, &vfs);
     let font_name = guest_bytes("フォント１Ａ")?;
+    let title_color = guest_bytes("タイトルカラー")?;
     let mut registered_handles = Vec::new();
-    let mut rows = include_str!("../fixtures/boot_dispatch.tsv")
+    let mut rows: Vec<_> = include_str!("../fixtures/boot_dispatch.tsv")
         .lines()
         .skip(1)
-        .peekable();
+        .collect();
+    if let Some((backup, speed)) = saved_speeds {
+        vm.variables
+            .set(b"#play_speed_plus", Value::Number(backup))?;
+        vm.variables
+            .set(b"#SYSTEM_play_speed", Value::Number(speed))?;
+        // The saved-profile x86 capture differs only in the taken branch in main.
+        let fallback = rows
+            .iter()
+            .position(|&row| row == "0\tmain\t1472")
+            .context("missing fresh play-speed assignment in boot trace")?;
+        rows.splice(fallback..=fallback, ["0\tmain\t1343", "0\tmain\t1390"]);
+    }
+    let (old_backup, old_speed) = saved_speeds.unzip();
+    let backup_after_branch = Some(old_speed.unwrap_or(3.));
+    let mut rows = rows.into_iter().peekable();
     while let Some(row) = rows.next() {
         let result = loop {
             match vm.step() {
@@ -99,6 +140,37 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_font_lock() -> Result<
         let (frame, pc, fields) = match result {
             Ok(Some(step)) => {
                 assert!(rows.peek().is_some(), "expected boot to stop at {row}");
+                match (ctx.frame(step.frame).name.as_slice(), step.pc) {
+                    (b"main", 1030) => assert_play_speeds(&vm, old_backup, old_speed),
+                    (b"main", 1212) => {
+                        assert_play_speeds(&vm, Some(old_backup.unwrap_or(0.)), old_speed);
+                    }
+                    (b"main", 1238) => {
+                        assert_eq!(step.action, Action::Branch(saved_speeds.is_some()))
+                    }
+                    (b"main", 1343 | 1472) => {
+                        assert_play_speeds(&vm, backup_after_branch, old_speed)
+                    }
+                    (b"main", 1390) => assert_eq!(step.action, Action::Skip),
+                    (b"main", 1612) => assert_play_speeds(&vm, backup_after_branch, Some(3.)),
+                    (b"main", 1732 | 1798) => {
+                        let rect = vm
+                            .scene()
+                            .unwrap()
+                            .rectangle(&title_color)
+                            .context("missing title color")?;
+                        assert_eq!(rect.opacity, if step.pc == 1732 { 255 } else { 0 });
+                    }
+                    (b"TitleCongratulations", 3244) => {
+                        assert_eq!(step.action, Action::Branch(false))
+                    }
+                    (b"main", 1994) => assert!(vm.variables.get(b"$Logo").is_none()),
+                    (b"TitleLogo", 11393) => {
+                        assert_eq!(vm.variables.get(b"$Logo"), Some(&Value::Number(0.)))
+                    }
+                    (b"TitleLogo", 11409) => assert_eq!(step.action, Action::Branch(true)),
+                    _ => {}
+                }
                 if matches!(&step.action, Action::CreateSound { name, .. } if name == b"CH00") {
                     for (key, value) in [
                         (
@@ -204,13 +276,16 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_font_lock() -> Result<
                 (step.frame, step.pc, native_call_fields(&step.action))
             }
             Err(e) => {
-                assert!(
-                    rows.peek().is_none()
-                        && format!("{e:#}")
-                            .contains("unsupported assignment \"#play_speed_plus+=0\""),
-                    "unexpected stop at {row}: {e:#}"
+                assert!(rows.peek().is_none(), "unexpected stop at {row}: {e:#}");
+                assert_eq!(
+                    e.root_cause().to_string(),
+                    "native handler CreateTexture is pending",
+                    "{row}"
                 );
                 let (frame, pc) = vm.position().context("lost the calling frame")?;
+                let retry = vm.step().unwrap_err();
+                assert_eq!(format!("{retry:#}"), format!("{e:#}"));
+                assert_eq!(vm.position(), Some((frame, pc)));
                 (frame, pc, String::new())
             }
             Ok(None) => anyhow::bail!("boot ended before {row}"),
@@ -220,42 +295,71 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_font_lock() -> Result<
     }
 
     assert_eq!(vm.variables.get(b"$BOX_Init"), Some(&Value::Number(1.)));
+    assert_play_speeds(&vm, backup_after_branch, Some(3.));
+    for (key, value) in [
+        (b"$PLACE_title".as_slice(), 1.),
+        (b"$SYSTEM_menu_lock", 1.),
+        (b"$TitleSelect", 0.),
+        (b"$Logo", 0.),
+    ] {
+        assert_eq!(
+            vm.variables.get(key),
+            Some(&Value::Number(value)),
+            "{}",
+            display_bytes(key)
+        );
+    }
     let scene = vm.scene().unwrap();
     assert!(scene.font(&font_name).unwrap().locked);
-    assert_eq!(scene.rectangles().len(), 2);
-    // SHA-256 of each original x86 surface's visible BGRA rows after LoadBox returns.
-    for (rect, (name, y, height, hash)) in scene.rectangles().iter().zip([
+    assert_eq!(scene.rectangles().len(), 3);
+    // Native scene and SHA-256 of each surface's visible BGRA rows at the first logo texture.
+    for (name, alias, locked, geometry, hash) in [
         (
-            "box11",
-            0,
-            50,
+            b"box11".as_slice(),
+            Some(b"box11".as_slice()),
+            true,
+            (20000, 0, 0, 800, 50),
             "e7725955bf2aeb00256b3826a660221203307b29ff185e3bcfab8a2aba47bea3",
         ),
         (
-            "box12",
-            470,
-            130,
+            b"box12",
+            Some(b"box12".as_slice()),
+            true,
+            (20000, 0, 470, 800, 130),
             "0a1db95619e859eb71f945ae868cd863d05f052ea5144983611728bb38d9c26a",
         ),
-    ]) {
-        assert_eq!(rect.name, name.as_bytes());
-        assert_eq!(rect.alias.as_deref(), Some(name.as_bytes()));
-        assert!(rect.locked);
-        assert_eq!(
-            (rect.priority, rect.x, rect.y, rect.opacity),
-            (20000, 0, y, 0)
-        );
+        (
+            title_color.as_ref(),
+            None,
+            false,
+            (1000, 0, 0, 1280, 720),
+            "771fa16b358e3195e00973cb8baa582a84f3c38d9ab2218742169515211b9889",
+        ),
+    ] {
+        let rect = scene
+            .rectangle(name)
+            .with_context(|| format!("missing rectangle {}", display_bytes(name)))?;
+        assert_eq!(rect.name, name);
+        assert_eq!(rect.alias.as_deref(), alias);
+        assert_eq!(rect.locked, locked);
+        assert_eq!(rect.opacity, 0);
         let surface = &rect.surface;
         assert_eq!(
-            (surface.width, surface.height, surface.argb),
-            (800, height, 0xff000000)
+            (rect.priority, rect.x, rect.y, surface.width, surface.height),
+            geometry
         );
+        assert_eq!(surface.argb, 0xff000000);
         let row = surface.argb.to_le_bytes().repeat(surface.width as usize);
         let mut digest = Sha256::new();
         for _ in 0..surface.height {
             digest.update(&row);
         }
-        assert_eq!(format!("{:x}", digest.finalize()), hash, "{name}");
+        assert_eq!(
+            format!("{:x}", digest.finalize()),
+            hash,
+            "{}",
+            display_bytes(name)
+        );
     }
     let sounds = vm.sounds().unwrap();
     assert_eq!(sounds.objects().len(), 33);
