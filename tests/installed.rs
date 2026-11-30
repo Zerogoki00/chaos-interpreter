@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use nss_emulator::script::vm::{Action, Value, Vm};
 use nss_emulator::script::{verify, ScriptContext};
-use nss_emulator::vfs::{guest_bytes, Asset, Vfs};
+use nss_emulator::sound::Category;
+use nss_emulator::vfs::{display_bytes, guest_bytes, Asset, Vfs};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 fn game_dir() -> PathBuf {
@@ -11,58 +13,143 @@ fn game_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
 }
 
-#[test]
-#[ignore = "requires the analyzed game installation"]
-fn boot_dispatch_matches_x86_through_the_first_sound_request() -> Result<()> {
-    let ctx = ScriptContext::boot(&Vfs::mount(&game_dir())?)?;
-    let mut vm = Vm::new(&ctx);
-    let mut rows = include_str!("../fixtures/boot_dispatch.tsv")
-        .lines()
-        .skip(1);
-    for _ in 0..100 {
-        let step = vm.step()?.context("boot ended early")?;
-        if step.action == Action::Return {
-            continue;
-        }
-        let row = format!(
-            "{}\t{}\t{}",
-            step.frame.slot,
-            std::str::from_utf8(&ctx.frame(step.frame).name)?,
-            step.pc
-        );
-        assert_eq!(Some(row.as_str()), rows.next());
-        if let Action::CreateSound {
+fn native_call_fields(action: &Action) -> String {
+    match action {
+        Action::CreateSound {
             name,
             category,
             path,
-        } = step.action
-        {
-            assert!(rows.next().is_none());
-            assert_eq!(
-                (name, category, path),
-                (
-                    b"CH00".to_vec(),
-                    b"BGM".to_vec(),
-                    b"sound/bgm/CH00".to_vec()
-                )
-            );
-            for (key, value) in [
-                (
-                    "#SYSTEM_product_code",
-                    Value::Text(b"CHAOS;HEAD TRIAL WEB VERSION2".into()),
-                ),
-                ("#SYSTEM_loading_image_x", Value::Number(1280.)),
-                ("$SYSTEM_spt_name", Value::Text(b"boot".into())),
-                ("$BGM_Init", Value::Number(1.)),
-                ("$音楽データ", Value::Text(b"CH00".into())),
-                ("$場所指定", Value::Text(b"sound/bgm/CH00".into())),
-            ] {
-                assert_eq!(vm.variables.get(&guest_bytes(key)?), Some(&value));
-            }
-            return Ok(());
-        }
+        } => format!(
+            "\tCreateSound\t{}\t{}\t{}",
+            display_bytes(name),
+            display_bytes(category),
+            display_bytes(path)
+        ),
+        Action::SetVolume {
+            target,
+            duration_ms,
+            volume,
+            ease,
+        } => format!(
+            "\tSetVolume\t{}\t{duration_ms}\t{volume}\t{}",
+            display_bytes(target),
+            ease.as_deref().map(display_bytes).unwrap_or_default()
+        ),
+        Action::SetAlias { target, alias } => format!(
+            "\tSetAlias\t{}\t{}",
+            display_bytes(target),
+            display_bytes(alias)
+        ),
+        Action::SetLoopPoint {
+            target,
+            start_ms,
+            end_ms,
+        } => format!(
+            "\tSetLoopPoint\t{}\t{start_ms}\t{end_ms}",
+            display_bytes(target)
+        ),
+        _ => String::new(),
     }
-    anyhow::bail!("first sound request was not reached")
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn boot_dispatch_and_sound_arguments_match_x86_through_the_first_lock() -> Result<()> {
+    let root = game_dir();
+    let vfs = Vfs::mount(&root)?;
+    let ctx = ScriptContext::boot(&vfs)?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    for row in include_str!("../fixtures/boot_dispatch.tsv")
+        .lines()
+        .skip(1)
+    {
+        let result = loop {
+            match vm.step() {
+                Ok(Some(step)) if step.action == Action::Return => continue,
+                result => break result,
+            }
+        };
+        let (frame, pc, fields) = match result {
+            Ok(Some(step)) => {
+                if matches!(&step.action, Action::CreateSound { name, .. } if name == b"CH00") {
+                    for (key, value) in [
+                        (
+                            "#SYSTEM_product_code",
+                            Value::Text(b"CHAOS;HEAD TRIAL WEB VERSION2".into()),
+                        ),
+                        ("#SYSTEM_loading_image_x", Value::Number(1280.)),
+                        ("$SYSTEM_spt_name", Value::Text(b"boot".into())),
+                        ("$BGM_Init", Value::Number(1.)),
+                        ("$音楽データ", Value::Text(b"CH00".into())),
+                        ("$場所指定", Value::Text(b"sound/bgm/CH00".into())),
+                    ] {
+                        assert_eq!(vm.variables.get(&guest_bytes(key)?), Some(&value));
+                    }
+                    let sound = vm.sounds().unwrap().get(b"CH00").unwrap();
+                    assert_eq!(sound.volume, 1000);
+                    assert!(sound.alias.is_none() && sound.loop_points_ms.is_none());
+                }
+                if step.pc == 18072 && ctx.frame(step.frame).name == b"InitBGM" {
+                    assert!(
+                        matches!(step.action, Action::Call(id) if ctx.frame(id).name == b"CreateBGM")
+                    );
+                    assert_eq!(
+                        vm.variables.get(&guest_bytes("$音楽データ")?),
+                        Some(&Value::Text(b"CH01".into()))
+                    );
+                    let sounds = vm.sounds().unwrap();
+                    let sound = sounds.get(b"@CH00").unwrap();
+                    assert!(std::ptr::eq(sound, sounds.get(b"CH00").unwrap()));
+                    assert_eq!(sound.category, Category::Bgm);
+                    let mut signature = [0; 4];
+                    sound
+                        .asset
+                        .as_ref()
+                        .unwrap()
+                        .open_stream()?
+                        .read_exact(&mut signature)?;
+                    assert_eq!(&signature, b"OggS");
+                    assert_eq!(sound.volume, 0);
+                    assert_eq!(sound.loop_points_ms, Some((2981, 43832)));
+                    assert!(sounds.get(b"CH01").is_none());
+                }
+                (step.frame, step.pc, native_call_fields(&step.action))
+            }
+            Err(e) => {
+                assert!(
+                    format!("{e:#}").contains("native handler Request is pending"),
+                    "{e:#}"
+                );
+                let (frame, pc) = vm.position().context("lost the calling frame")?;
+                (frame, pc, String::new())
+            }
+            Ok(None) => anyhow::bail!("boot ended before {row}"),
+        };
+        let name = display_bytes(&ctx.frame(frame).name);
+        assert_eq!(format!("{}\t{name}\t{pc}{fields}", frame.slot), row);
+    }
+
+    let sounds = vm.sounds().unwrap();
+    assert_eq!(sounds.objects().len(), 33);
+    for sound in sounds.objects() {
+        assert_eq!(sound.alias.as_deref(), Some(sound.name.as_slice()));
+        assert_eq!(sound.volume, 0);
+        let expected_category = if sound.name.starts_with(b"CH_ED_") {
+            Category::Se
+        } else {
+            Category::Bgm
+        };
+        assert_eq!(sound.category, expected_category);
+        let filename = format!("{}.ogg", display_bytes(&sound.name).to_ascii_lowercase());
+        let expected = root.join("sound/bgm").join(filename);
+        assert!(
+            matches!(&sound.asset, Some(Asset::Loose(path)) if path == &expected),
+            "expected {}",
+            expected.display()
+        );
+    }
+    assert!(sounds.get(b"@CH01").unwrap().loop_points_ms.is_none());
+    Ok(())
 }
 
 #[test]

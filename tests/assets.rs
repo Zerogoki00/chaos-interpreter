@@ -1,4 +1,6 @@
 use anyhow::Result;
+use nss_emulator::script::{vm::Vm, ScriptContext};
+use nss_emulator::sound::Category;
 use nss_emulator::vfs::{guest_bytes, Asset, Vfs};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -64,6 +66,57 @@ fn mount_order_hash_collisions_and_loose_cp932_paths() -> Result<()> {
     let mut suffix = String::new();
     stream.read_to_string(&mut suffix)?;
     assert_eq!(suffix, "pt");
+    Ok(())
+}
+
+#[test]
+fn sound_tries_each_suffix_through_the_archive_and_loose_resolver() -> Result<()> {
+    const PCM: &[u8] = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x02\0\0\0\x80\x80";
+    let root = tempdir()?;
+    fs::create_dir(root.path().join("s"))?;
+    for filename in ["EXACT", "Wave.WAV", "packed.ogg"] {
+        fs::write(root.path().join("s").join(filename), PCM)?;
+    }
+    let entries = [b"exact.wav".as_slice(), b"wave.ogg", b"packed.ogg"]
+        .map(|name| (name, PCM, PCM.len() as u32));
+    fs::write(root.path().join("s.npa"), archive(&entries, false, false))?;
+    fs::write(
+        root.path().join("test.nss"),
+        br#"
+chapter main {
+    CreateSound("one", BGM, "s/exact");
+    CreateSound("two", SE, "s/wave");
+    CreateSound("three", VOICE2, "s/PACKED");
+    CreateSound("missing", BGM, "s/missing");
+    CreateSound("missing_child", BGM, "s/exact/child");
+}
+"#,
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    for _ in 0..10 {
+        if vm.step()?.is_none() {
+            break;
+        }
+    }
+    assert!(vm.position().is_none());
+    let sounds = vm.sounds().unwrap();
+    assert_eq!(sounds.objects().len(), 3);
+    for (name, expected) in [(b"one", "s/EXACT"), (b"two", "s/Wave.WAV")] {
+        let sound = sounds.get(name).unwrap();
+        assert!(
+            matches!(&sound.asset, Some(Asset::Loose(path)) if path == &root.path().join(expected))
+        );
+    }
+    let packed = sounds.get(b"three").unwrap();
+    assert_eq!(packed.category, Category::Voice);
+    let asset = packed.asset.as_ref().unwrap();
+    assert!(matches!(asset, Asset::Packed(_, member) if member.name == b"packed.ogg"));
+    let mut header = [0; 4];
+    asset.open_stream()?.read_exact(&mut header)?;
+    assert_eq!(&header, b"RIFF");
+    assert!(sounds.get(b"missing").is_none());
     Ok(())
 }
 

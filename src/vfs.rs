@@ -69,6 +69,11 @@ impl Vfs {
     }
 
     pub fn resolve(&self, requested: &[u8]) -> Result<Asset<'_>> {
+        self.find(requested)?
+            .with_context(|| format!("guest file not found: {}", display_bytes(requested)))
+    }
+
+    pub(crate) fn find(&self, requested: &[u8]) -> Result<Option<Asset<'_>>> {
         let path = requested.strip_prefix(b"file:").unwrap_or(requested);
         ensure!(!path.is_empty() && !path.contains(&0), "invalid guest path");
         let normalized = archive_path(path);
@@ -90,7 +95,7 @@ impl Vfs {
             .filter(|(name, _)| !name.starts_with(hint));
         for (_, archive) in preferred.chain(rest) {
             if let Some(member) = archive.lookup(key) {
-                return Ok(Asset::Packed(archive, member));
+                return Ok(Some(Asset::Packed(archive, member)));
             }
         }
         // Decode before splitting: 0x5c is also a valid CP932 trail byte.
@@ -109,6 +114,9 @@ impl Vfs {
                 ) && !component.contains(':'),
                 "invalid guest path component {component:?}"
             );
+            if !fs::metadata(&resolved)?.is_dir() {
+                return Ok(None);
+            }
             let exact = resolved.join(component);
             if exact.try_exists()? {
                 resolved = exact;
@@ -128,13 +136,14 @@ impl Vfs {
                     break;
                 }
             }
-            resolved = matching.with_context(|| format!("guest file not found: {text}"))?;
+            let Some(path) = matching else {
+                return Ok(None);
+            };
+            resolved = path;
         }
-        ensure!(
-            resolved.is_file(),
-            "guest path does not name a file: {text}"
-        );
-        Ok(Asset::Loose(resolved))
+        Ok(fs::metadata(&resolved)?
+            .is_file()
+            .then_some(Asset::Loose(resolved)))
     }
 }
 

@@ -1,4 +1,4 @@
-slot	frame	byte_pc
+slot	frame	byte_pc	native_call_and_arguments_if_captured
 0	main	450
 0	main	506
 0	main	533
@@ -60,4 +60,183 @@ slot	frame	byte_pc
 1	SystemInit	438
 1	InitBGM	18032
 1	CreateBGM3	16208
-1	CreateBGM3	16254
+1	CreateBGM3	16254	CreateSound	CH00	BGM	sound/bgm/CH00
+1	CreateBGM3	16299	SetVolume	CH00	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH00	CH00
+1	CreateBGM3	16372	SetLoopPoint	CH00	2981	43832
+1	InitBGM	18072
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH01	BGM	sound/bgm/CH01
+1	CreateBGM	15840	SetVolume	CH01	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH01	CH01
+1	InitBGM	18100
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH02	BGM	sound/bgm/CH02
+1	CreateBGM3	16299	SetVolume	CH02	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH02	CH02
+1	CreateBGM3	16372	SetLoopPoint	CH02	9766	74528
+1	InitBGM	18140
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH03	BGM	sound/bgm/CH03
+1	CreateBGM3	16299	SetVolume	CH03	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH03	CH03
+1	CreateBGM3	16372	SetLoopPoint	CH03	6645	184915
+1	InitBGM	18181
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH04	BGM	sound/bgm/CH04
+1	CreateBGM3	16299	SetVolume	CH04	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH04	CH04
+1	CreateBGM3	16372	SetLoopPoint	CH04	10010	150010
+1	InitBGM	18223
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH05	BGM	sound/bgm/CH05
+1	CreateBGM3	16299	SetVolume	CH05	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH05	CH05
+1	CreateBGM3	16372	SetLoopPoint	CH05	18757	98757
+1	InitBGM	18264
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH06	BGM	sound/bgm/CH06
+1	CreateBGM	15840	SetVolume	CH06	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH06	CH06
+1	InitBGM	18292
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH07	BGM	sound/bgm/CH07
+1	CreateBGM3	16299	SetVolume	CH07	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH07	CH07
+1	CreateBGM3	16372	SetLoopPoint	CH07	11575	117341
+1	InitBGM	18334
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH08	BGM	sound/bgm/CH08
+1	CreateBGM3	16299	SetVolume	CH08	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH08	CH08
+1	CreateBGM3	16372	SetLoopPoint	CH08	19426	221486
+1	InitBGM	18376
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH09	BGM	sound/bgm/CH09
+1	CreateBGM	15840	SetVolume	CH09	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH09	CH09
+1	InitBGM	18404
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH10	BGM	sound/bgm/CH10
+1	CreateBGM	15840	SetVolume	CH10	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH10	CH10
+1	InitBGM	18432
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH11	BGM	sound/bgm/CH11
+1	CreateBGM3	16299	SetVolume	CH11	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH11	CH11
+1	CreateBGM3	16372	SetLoopPoint	CH11	4675	90009
+1	InitBGM	18472
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH12	BGM	sound/bgm/CH12
+1	CreateBGM3	16299	SetVolume	CH12	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH12	CH12
+1	CreateBGM3	16372	SetLoopPoint	CH12	0	159157
+1	InitBGM	18510
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH13	BGM	sound/bgm/CH13
+1	CreateBGM	15840	SetVolume	CH13	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH13	CH13
+1	InitBGM	18538
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH14	BGM	sound/bgm/CH14
+1	CreateBGM3	16299	SetVolume	CH14	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH14	CH14
+1	CreateBGM3	16372	SetLoopPoint	CH14	7019	170424
+1	InitBGM	18579
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH15	BGM	sound/bgm/CH15
+1	CreateBGM3	16299	SetVolume	CH15	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH15	CH15
+1	CreateBGM3	16372	SetLoopPoint	CH15	21905	181905
+1	InitBGM	18621
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH16	BGM	sound/bgm/CH16
+1	CreateBGM	15840	SetVolume	CH16	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH16	CH16
+1	InitBGM	18739
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH20	BGM	sound/bgm/CH20
+1	CreateBGM3	16299	SetVolume	CH20	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH20	CH20
+1	CreateBGM3	16372	SetLoopPoint	CH20	6997	198998
+1	InitBGM	18780
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH21	BGM	sound/bgm/CH21
+1	CreateBGM	15840	SetVolume	CH21	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH21	CH21
+1	InitBGM	18808
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH22	BGM	sound/bgm/CH22
+1	CreateBGM3	16299	SetVolume	CH22	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH22	CH22
+1	CreateBGM3	16372	SetLoopPoint	CH22	3272	119393
+1	InitBGM	18849
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH23	BGM	sound/bgm/CH23
+1	CreateBGM3	16299	SetVolume	CH23	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH23	CH23
+1	CreateBGM3	16372	SetLoopPoint	CH23	19495	107257
+1	InitBGM	18891
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH24	BGM	sound/bgm/CH24
+1	CreateBGM3	16299	SetVolume	CH24	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH24	CH24
+1	CreateBGM3	16372	SetLoopPoint	CH24	4952	182225
+1	InitBGM	18932
+1	CreateBGM3	16208
+1	CreateBGM3	16254	CreateSound	CH25	BGM	sound/bgm/CH25
+1	CreateBGM3	16299	SetVolume	CH25	0	0	NULL
+1	CreateBGM3	16336	SetAlias	CH25	CH25
+1	CreateBGM3	16372	SetLoopPoint	CH25	5109	68939
+1	InitBGM	18972
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH26	BGM	sound/bgm/CH26
+1	CreateBGM	15840	SetVolume	CH26	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH26	CH26
+1	InitBGM	19030
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH28	BGM	sound/bgm/CH28
+1	CreateBGM	15840	SetVolume	CH28	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH28	CH28
+1	InitBGM	19058
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH29	BGM	sound/bgm/CH29
+1	CreateBGM	15840	SetVolume	CH29	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH29	CH29
+1	InitBGM	19088
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH_INS_FES_アカベラ	BGM	sound/bgm/CH_INS_FES_アカベラ
+1	CreateBGM	15840	SetVolume	CH_INS_FES_アカベラ	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH_INS_FES_アカベラ	CH_INS_FES_アカベラ
+1	InitBGM	19146
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH_INS_FES_ライヴ	BGM	sound/bgm/CH_INS_FES_ライヴ
+1	CreateBGM	15840	SetVolume	CH_INS_FES_ライヴ	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH_INS_FES_ライヴ	CH_INS_FES_ライヴ
+1	InitBGM	19200
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH_OP	BGM	sound/bgm/CH_OP
+1	CreateBGM	15840	SetVolume	CH_OP	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH_OP	CH_OP
+1	InitBGM	19230
+1	CreateBGM	15749
+1	CreateBGM	15795	CreateSound	CH_OP_Instrumental	BGM	sound/bgm/CH_OP_Instrumental
+1	CreateBGM	15840	SetVolume	CH_OP_Instrumental	0	0	NULL
+1	CreateBGM	15877	SetAlias	CH_OP_Instrumental	CH_OP_Instrumental
+1	InitBGM	19286
+1	CreateBGM2	15968
+1	CreateBGM2	16014	CreateSound	CH_ED_A	SE	sound/bgm/CH_ED_A
+1	CreateBGM2	16058	SetVolume	CH_ED_A	0	0	NULL
+1	CreateBGM2	16095	SetAlias	CH_ED_A	CH_ED_A
+1	InitBGM	19321
+1	CreateBGM2	15968
+1	CreateBGM2	16014	CreateSound	CH_ED_B	SE	sound/bgm/CH_ED_B
+1	CreateBGM2	16058	SetVolume	CH_ED_B	0	0	NULL
+1	CreateBGM2	16095	SetAlias	CH_ED_B	CH_ED_B
+1	InitBGM	19356
+1	CreateBGM2	15968
+1	CreateBGM2	16014	CreateSound	CH_ED_C	SE	sound/bgm/CH_ED_C
+1	CreateBGM2	16058	SetVolume	CH_ED_C	0	0	NULL
+1	CreateBGM2	16095	SetAlias	CH_ED_C	CH_ED_C
+1	InitBGM	19393

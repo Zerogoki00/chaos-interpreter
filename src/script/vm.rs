@@ -1,9 +1,10 @@
-use super::call::{argument, arguments, formal_value, native, unquoted};
+use super::call::{argument, arguments, dispatch_native, formal_value, native, unquoted};
 use super::expression::{evaluate, variable};
 pub use super::expression::{Value, Variables};
 use super::source::{closing_brace, comment, space, spaces, width};
 use super::{FrameId, Kind, ScriptContext};
-use crate::vfs::display_bytes;
+use crate::sound::Sounds;
+use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
 
@@ -14,11 +15,25 @@ pub enum Action {
     Call(FrameId),
     Return,
     Skip,
-    /// The bootstrap VM parks at the call site until an audio handler exists.
     CreateSound {
         name: Vec<u8>,
         category: Vec<u8>,
         path: Vec<u8>,
+    },
+    SetVolume {
+        target: Vec<u8>,
+        duration_ms: i32,
+        volume: i32,
+        ease: Option<Vec<u8>>,
+    },
+    SetAlias {
+        target: Vec<u8>,
+        alias: Vec<u8>,
+    },
+    SetLoopPoint {
+        target: Vec<u8>,
+        start_ms: i32,
+        end_ms: i32,
     },
 }
 
@@ -40,10 +55,12 @@ pub struct Vm<'a> {
     context: &'a ScriptContext,
     stack: Vec<Activation>,
     locals: HashMap<FrameId, Vec<Vec<u8>>>,
+    sounds: Option<Sounds<'a>>,
     pub variables: Variables,
 }
 
 impl<'a> Vm<'a> {
+    /// Inspect script execution, leaving a decoded host call at its source PC.
     pub fn new(context: &'a ScriptContext) -> Self {
         let id = context.entry;
         let entry = Activation {
@@ -55,8 +72,21 @@ impl<'a> Vm<'a> {
             context,
             stack: vec![entry],
             locals: HashMap::new(),
+            sounds: None,
             variables: Variables::default(),
         }
+    }
+
+    /// Execute supported host calls against assets from the mounted game.
+    pub fn with_vfs(context: &'a ScriptContext, vfs: &'a Vfs) -> Self {
+        Self {
+            sounds: Some(Sounds::new(vfs)),
+            ..Self::new(context)
+        }
+    }
+
+    pub fn sounds(&self) -> Option<&Sounds<'a>> {
+        self.sounds.as_ref()
     }
 
     pub fn position(&self) -> Option<(FrameId, usize)> {
@@ -198,23 +228,16 @@ impl<'a> Vm<'a> {
         let resolve = |i: usize, string_mode, vars: &Variables| {
             argument(args.get(i).copied(), string_mode, source, locals, vars)
         };
-        if name == b"CreateSound" {
-            let required = |i, string_mode| {
-                resolve(i, string_mode, &self.variables)
-                    .map(|(v, _)| v)
-                    .with_context(|| format!("missing CreateSound argument {}", i + 1))
-            };
-            return Ok(Action::CreateSound {
-                name: required(0, true)?,
-                category: required(1, false)?,
-                path: required(2, true)?,
-            });
+        let resume = end + usize::from(s.get(end) == Some(&b';'));
+        if native(name) {
+            let action = dispatch_native(name, self.sounds.as_mut(), |i, string_mode| {
+                resolve(i, string_mode, &self.variables).map(|(value, _)| value)
+            })?;
+            if self.sounds.is_some() {
+                self.stack.last_mut().unwrap().pc = resume;
+            }
+            return Ok(action);
         }
-        ensure!(
-            !native(name),
-            "native handler {} is pending",
-            display_bytes(name)
-        );
         let target = self
             .context
             .files
@@ -255,7 +278,7 @@ impl<'a> Vm<'a> {
             }
         }
         self.locals.insert(target, bound);
-        self.stack.last_mut().unwrap().pc = end + usize::from(s.get(end) == Some(&b';'));
+        self.stack.last_mut().unwrap().pc = resume;
         self.stack.push(Activation {
             id: target,
             pc: callee.body,

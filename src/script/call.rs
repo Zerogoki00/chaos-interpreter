@@ -1,7 +1,10 @@
 use super::expression::{variable, Value, Variables};
 use super::source::{spaces, width};
+use super::vm::Action;
 use super::Frame;
-use anyhow::{ensure, Context, Result};
+use crate::sound::Sounds;
+use crate::vfs::display_bytes;
+use anyhow::{bail, ensure, Context, Result};
 
 /// Stop at an unquoted ASCII delimiter on a CP932 character boundary.
 pub(super) fn unquoted(s: &[u8], mut p: usize, delimiters: &[u8]) -> usize {
@@ -90,6 +93,83 @@ pub(super) fn formal_value(token: Vec<u8>, quoted: bool) -> Value {
         }
     }
     Value::Text(token)
+}
+
+pub(super) fn dispatch_native(
+    name: &[u8],
+    sounds: Option<&mut Sounds<'_>>,
+    token: impl Fn(usize, bool) -> Option<Vec<u8>>,
+) -> Result<Action> {
+    let required = |i: usize, string_mode| {
+        token(i, string_mode)
+            .with_context(|| format!("missing {} argument {}", display_bytes(name), i + 1))
+    };
+    let integer = |i| -> Result<i32> {
+        let value = required(i, false)?;
+        std::str::from_utf8(&value)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .with_context(|| {
+                format!(
+                    "{} argument {} requires an absolute integer, got {:?}",
+                    display_bytes(name),
+                    i + 1,
+                    display_bytes(&value)
+                )
+            })
+    };
+    match name {
+        b"CreateSound" => {
+            let name = required(0, true)?;
+            let category = required(1, false)?;
+            let path = required(2, true)?;
+            if let Some(sounds) = sounds {
+                sounds.create(&name, &category, &path)?;
+            }
+            Ok(Action::CreateSound {
+                name,
+                category,
+                path,
+            })
+        }
+        b"SetVolume" => {
+            let target = required(0, true)?;
+            let duration_ms = integer(1)?;
+            let volume = integer(2)?;
+            let ease = token(3, false);
+            if let Some(sounds) = sounds {
+                sounds.set_volume(&target, duration_ms, volume)?;
+            }
+            Ok(Action::SetVolume {
+                target,
+                duration_ms,
+                volume,
+                ease,
+            })
+        }
+        b"SetAlias" => {
+            let target = required(0, true)?;
+            let alias = required(1, true)?;
+            if let Some(sounds) = sounds {
+                sounds.set_alias(&target, &alias)?;
+            }
+            Ok(Action::SetAlias { target, alias })
+        }
+        b"SetLoopPoint" => {
+            let target = required(0, true)?;
+            let start_ms = integer(1)?;
+            let end_ms = integer(2)?;
+            if let Some(sounds) = sounds {
+                sounds.set_loop_point(&target, start_ms, end_ms)?;
+            }
+            Ok(Action::SetLoopPoint {
+                target,
+                start_ms,
+                end_ms,
+            })
+        }
+        _ => bail!("native handler {} is pending", display_bytes(name)),
+    }
 }
 
 // Native spellings take priority over script functions, including unimplemented commands.

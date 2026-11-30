@@ -17,14 +17,16 @@ The verification command checks the source identity and index digest of each of 
 
 ~~~sh
 cargo run -- --game-dir .. run
-cargo run -- --game-dir .. run --steps 6 --trace
+cargo run -- --game-dir .. run --steps 75 --trace
 ~~~
 
-The bootstrap VM runs the opening assignments, braced conditionals and loops, and script function calls. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints semantic steps at their raw source byte offsets. On this installation the VM reaches CreateSound("CH00", BGM, "sound/bgm/CH00") in CreateBGM3 at byte 16254 of nss/function.nss and pauses there.
+The bootstrap VM runs assignments, braced conditionals and loops, script function calls, and the four sound commands used by `InitBGM`. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints each step at its source byte offset and shows the resolved asset for each sound.
 
-The [boot dispatch capture](fixtures/boot_dispatch.tsv) records 62 statement locations from the original x86 interpreter at its keyword dispatch site (0x45C50E). The comparison starts with empty variable tables and covers the first call to the sound constructor (0x40A460). The capture supplied heap and event services, followed frame handoffs, and bypassed read-text tracking and system-property reactions. The installed test also checks six resulting variables and all three sound arguments.
+In the analyzed installation, `CreateSound("CH00", BGM, "sound/bgm/CH00")` resolves to `sound/bgm/ch00.ogg`. Before the caller starts `CH01`, `@CH00` names the same object as `CH00`, its volume is zero, and its loop points are 2,981 and 43,832 ms. Boot registers all 33 sounds in `InitBGM`, then reports the pending `Request("@CH00", Lock)` at byte 19393 of `nss/function.nss`. The next milestone is to apply those locks and reach `LoadBox`. [Installed boot test](tests/installed.rs)
 
-The next milestone is to handle this sound request and continue boot toward the title choice. Audio playback, timed workers, presentation, and save/restore are pending. The VM reports unsupported statements with their file and byte offset.
+The headless sound handler tries the supplied path, then the same path with `.wav` and `.ogg`, through the game asset resolver. It stores the resolved file or archive member, an exact name and optional alias, an absolute volume, and optional loop points. It applies zero-duration volume changes. Audio decoding, playback, and timed volume changes are pending.
+
+The reference trace contains 241 original x86 statement locations through the first lock call, and resolved arguments for 115 sound commands. It starts with empty variable tables and records keyword dispatch at `0x45C50E`. The capture supplied heap and event services, followed native frame handoffs, and bypassed read-text tracking and system-property reactions. Stand-ins at the sound constructor and scene calls recorded their arguments and returned success. The installed test compares the trace and separately checks the resulting Rust sound objects and their loose asset paths. [Boot dispatch capture](fixtures/boot_dispatch.tsv)
 
 ## Asset lookup
 

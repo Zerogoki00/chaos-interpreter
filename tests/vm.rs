@@ -114,6 +114,70 @@ function CreateSound() { $shadow=1; }
 }
 
 #[test]
+fn sound_controls_share_named_objects_and_move_aliases() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateSound("old", SILENT, "unused");
+    SetAlias("old", "music");
+    SetVolume("@music", 0, 200);
+    CreateSound("new", SILENT, "unused");
+    SetAlias("new", "music");
+    SetVolume("@music", 0, 400, NULL);
+    SetLoopPoint("@music", 10, 80);
+    CreateSound("new", BGM, "missing");
+    SetLoopPoint("missing", 1, 2);
+    $done=$done+1;
+}
+function SetVolume() { $shadow=1; }
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    let sounds = vm.sounds().unwrap();
+    assert_eq!(sounds.objects().len(), 2);
+    let old = sounds.get(b"old").unwrap();
+    assert!(old.alias.is_none());
+    assert_eq!(old.volume, 200);
+    let sound = sounds.get(b"@music").unwrap();
+    assert_eq!(sound.name, b"new");
+    assert!(sound.asset.is_none());
+    assert_eq!(sound.volume, 400);
+    assert_eq!(sound.loop_points_ms, Some((10, 80)));
+    assert!(sounds.get(b"@new").is_none());
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.)));
+    assert!(vm.variables.get(b"$shadow").is_none());
+    Ok(())
+}
+
+#[test]
+fn timed_volume_stays_at_the_call_without_mutating_the_sound() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateSound("a", SILENT, "unused");
+    SetVolume("a", 100, 200, NULL);
+    $later=1;
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    vm.step()?;
+    let first = format!("{:#}", vm.step().unwrap_err());
+    let position = vm.position();
+    assert!(first.contains("timed SetVolume") && first.contains("test.nss / main at byte"));
+    assert_eq!(format!("{:#}", vm.step().unwrap_err()), first);
+    assert_eq!(vm.position(), position);
+    assert_eq!(vm.sounds().unwrap().get(b"a").unwrap().volume, 1000);
+    assert!(vm.variables.get(b"$later").is_none());
+    Ok(())
+}
+
+#[test]
 fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
     let ctx = context(b"\nchapter main { Fade(\"object\", 0, 0); }\n")?;
     let mut vm = Vm::new(&ctx);

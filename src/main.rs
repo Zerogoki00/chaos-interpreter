@@ -23,7 +23,7 @@ struct Cli {
 enum Command {
     /// Load the configured NSS entry and list its file slots and frames.
     Boot,
-    /// Execute NSS until a host operation, the step limit, or the end of the script.
+    /// Execute NSS until an unsupported operation, the step limit, or the end of the script.
     Run {
         /// Maximum number of semantic steps.
         #[arg(long, default_value_t = 10000)]
@@ -48,8 +48,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Run { steps, trace } => {
-            let context = ScriptContext::boot(&Vfs::mount(&cli.game_dir)?)?;
-            run(&context, steps, trace)?;
+            let vfs = Vfs::mount(&cli.game_dir)?;
+            let context = ScriptContext::boot(&vfs)?;
+            run(&context, &vfs, steps, trace)?;
         }
         Command::VerifyPixels { cpu_only } => {
             let capture = pixels::NativePixels::load()?;
@@ -106,29 +107,13 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run(context: &ScriptContext, limit: usize, trace: bool) -> Result<()> {
-    let mut vm = Vm::new(context);
+fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Result<()> {
+    let mut vm = Vm::with_vfs(context, vfs);
     for _ in 0..limit {
         let Some(step) = vm.step()? else { break };
-        let name = display_bytes(&context.frame(step.frame).name);
-        let path = display_bytes(&context.files[step.frame.slot].path);
-        if let Action::CreateSound {
-            name: sound,
-            category,
-            path: asset,
-        } = &step.action
-        {
-            println!(
-                "{path} / {name} @{}  CreateSound({:?}, {}, {:?})",
-                step.pc,
-                display_bytes(sound),
-                display_bytes(category),
-                display_bytes(asset)
-            );
-            println!("Paused at the audio handler.");
-            return Ok(());
-        }
         if trace {
+            let name = display_bytes(&context.frame(step.frame).name);
+            let path = display_bytes(&context.files[step.frame.slot].path);
             let effect = match step.action {
                 Action::Assign(key, value) => format!("{} = {value}", display_bytes(&key)),
                 Action::Call(callee) => {
@@ -137,7 +122,57 @@ fn run(context: &ScriptContext, limit: usize, trace: bool) -> Result<()> {
                 Action::Branch(taken) => format!("branch {taken}"),
                 Action::Return => "return".into(),
                 Action::Skip => "skip".into(),
-                Action::CreateSound { .. } => unreachable!(),
+                Action::CreateSound {
+                    name,
+                    category,
+                    path,
+                } => {
+                    let source = match vm.sounds().and_then(|sounds| sounds.get(&name)) {
+                        Some(sound) => sound
+                            .asset
+                            .as_ref()
+                            .map_or_else(|| "silent".into(), ToString::to_string),
+                        None => "no object".into(),
+                    };
+                    format!(
+                        "CreateSound({:?}, {}, {:?})  object source: {source}",
+                        display_bytes(&name),
+                        display_bytes(&category),
+                        display_bytes(&path)
+                    )
+                }
+                Action::SetVolume {
+                    target,
+                    duration_ms,
+                    volume,
+                    ease,
+                } => {
+                    let ease = ease
+                        .as_deref()
+                        .map(|value| format!(", {}", display_bytes(value)))
+                        .unwrap_or_default();
+                    format!(
+                        "SetVolume({:?}, {duration_ms}, {volume}{ease})",
+                        display_bytes(&target)
+                    )
+                }
+                Action::SetAlias { target, alias } => {
+                    format!(
+                        "SetAlias({:?}, {:?})",
+                        display_bytes(&target),
+                        display_bytes(&alias)
+                    )
+                }
+                Action::SetLoopPoint {
+                    target,
+                    start_ms,
+                    end_ms,
+                } => {
+                    format!(
+                        "SetLoopPoint({:?}, {start_ms}, {end_ms})",
+                        display_bytes(&target)
+                    )
+                }
             };
             println!("{path} / {name} @{}  {effect}", step.pc);
         }
