@@ -71,6 +71,12 @@ glslangValidator -V --target-env vulkan1.1 -o shaders/scene.spv shaders/scene.co
 spirv-val --target-env vulkan1.1 shaders/scene.spv
 ~~~
 
+## Linux window and input
+
+Linux builds use SDL3 development files discoverable through `pkg-config`. The window API accepts tightly packed, top-down 800 × 600 BGRA frames. It uses a Vulkan 1.1 instance and presents through SDL's Vulkan swapchain. Resizing preserves the game aspect ratio and fills the margins with black.
+
+`GameWindow::poll_input` returns monotonic elapsed time, pointer movement, primary clicks, keyboard presses and quit requests. Mouse coordinates address the original game pixels. Positions in the margins have no game coordinate. Arrow keys retain their direction, and Return, keypad Enter and Space produce a confirm press. The `run` and verification commands operate headlessly. [Window interface](src/window.rs)
+
 ## Testing
 
 ~~~sh

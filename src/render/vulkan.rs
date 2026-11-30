@@ -1,53 +1,20 @@
 mod frame;
 
-use super::{Layer, SpritePixel, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
+use super::{
+    instance::{VulkanInstance, API},
+    Layer, SpritePixel, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH,
+};
 use anyhow::{ensure, Context, Result};
-use ash::{vk, Device, Entry, Instance};
+use ash::{vk, Device};
 use frame::{Upload, FRAME_OFFSET};
 use std::{ffi::CStr, io::Cursor, ptr, slice};
 
 const SPIRV: &[u8] = include_bytes!("../../shaders/sprite_blend.spv");
 const SCENE_SPIRV: &[u8] = include_bytes!("../../shaders/scene.spv");
-const API: u32 = vk::API_VERSION_1_1;
-
-// Keep the loader alive until the instance and all dispatchable children are gone.
-struct Driver {
-    instance: Instance,
-    _entry: Entry,
-}
-
-impl Driver {
-    fn load() -> Result<Self> {
-        unsafe {
-            let entry = Entry::load().context("loading the Vulkan loader")?;
-            let version = entry
-                .try_enumerate_instance_version()?
-                .unwrap_or(vk::API_VERSION_1_0);
-            ensure!(version >= API, "Vulkan 1.1 loader required");
-            let app = vk::ApplicationInfo::default()
-                .application_name(c"NSS emulator")
-                .api_version(API);
-            let instance = entry.create_instance(
-                &vk::InstanceCreateInfo::default().application_info(&app),
-                None,
-            )?;
-            Ok(Self {
-                instance,
-                _entry: entry,
-            })
-        }
-    }
-}
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        unsafe { self.instance.destroy_instance(None) }
-    }
-}
 
 /// An offscreen Vulkan 1.1 compute queue for whole frames and native blend verification.
 pub struct Vulkan {
-    _driver: Driver,
+    _driver: VulkanInstance,
     device: Device,
     queue: vk::Queue,
     name: String,
@@ -66,7 +33,7 @@ pub struct Vulkan {
 
 impl Vulkan {
     pub fn new() -> Result<Self> {
-        let driver = Driver::load()?;
+        let driver = VulkanInstance::load()?;
         let instance = &driver.instance;
         unsafe {
             let (physical, properties, family) = instance
