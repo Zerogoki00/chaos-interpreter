@@ -1,5 +1,5 @@
 use super::expression::{variable, Value, Variables};
-use super::source::{spaces, width};
+use super::source::{quoted_text, space, width};
 use super::vm::Action;
 use super::Frame;
 use crate::sound::Sounds;
@@ -17,13 +17,13 @@ pub(super) fn unquoted(s: &[u8], mut p: usize, delimiters: &[u8]) -> usize {
         if s[p] == b'"' && !backslash {
             quoted = !quoted;
         }
-        backslash = quoted && s[p] == b'\\';
+        backslash = s[p] == b'\\';
         p += width(s, p);
     }
     p
 }
 
-pub(super) fn arguments(s: &[u8], open: usize) -> Result<(Vec<&[u8]>, usize)> {
+pub(super) fn arguments(s: &[u8], open: usize) -> Result<(&[u8], usize)> {
     let start = open + 1;
     let end = unquoted(s, start, b";");
     let length = s[start..end]
@@ -32,36 +32,44 @@ pub(super) fn arguments(s: &[u8], open: usize) -> Result<(Vec<&[u8]>, usize)> {
         .context("missing call terminator")?;
     ensure!(length < 512, "call arguments exceed 511 bytes");
     let bytes = &s[start..start + length];
-    let mut args = Vec::new();
-    let mut p = 0;
-    while p < bytes.len() {
-        let next = unquoted(bytes, p, b",;");
-        args.push(&bytes[p..next]);
-        p = next + 1;
-    }
-    Ok((args, start + length + 1))
+    Ok((bytes, start + length + 1))
 }
 
 /// Ordinary and string parameters use separate token readers in the dispatcher.
 /// Preserve the literal's quoting until a variable formal chooses its value type.
 pub(super) fn argument(
-    raw: Option<&[u8]>,
+    cursor: &mut &[u8],
     string_mode: bool,
     caller: &Frame,
     locals: &[Vec<u8>],
     vars: &Variables,
 ) -> Option<(Vec<u8>, bool)> {
-    let raw = raw?;
-    let token = &raw[spaces(raw, 0)..];
-    let quoted = string_mode && token.starts_with(b"\"");
-    let token = if quoted {
-        let tail = token.trim_ascii_end().strip_suffix(b"\"")?;
-        tail.get(1..)?
-    } else {
-        token
-    };
-    if token.is_empty() {
+    let raw = std::mem::take(cursor);
+    if raw.is_empty() {
         return None;
+    }
+    // The command reader advances one byte even for a leading CP932 full-width space.
+    let mut start = 0;
+    while space(raw, start) {
+        start += 1;
+    }
+    let token = &raw[start..];
+    let quoted = string_mode && (token.starts_with(b"\"") || token.starts_with(b"\\\""));
+    let null_quote = quoted
+        && token
+            .strip_prefix(b"\\")
+            .unwrap_or(token)
+            .starts_with(b"\"\"");
+    let (token, rest) = if quoted {
+        let (value, tail) = quoted_text(token)?;
+        (value, &tail[unquoted(tail, 0, b",;")..])
+    } else {
+        token.split_at(unquoted(token, 0, b",;"))
+    };
+    *cursor = rest.get(1..).unwrap_or_default();
+    if token.is_empty() {
+        // An unquoted hole and an empty backslash-delimited string both supply a value.
+        return (!null_quote).then_some((Vec::new(), quoted));
     }
     let local = caller
         .formals
@@ -98,14 +106,13 @@ pub(super) fn formal_value(token: Vec<u8>, quoted: bool) -> Value {
 pub(super) fn dispatch_native(
     name: &[u8],
     sounds: Option<&mut Sounds<'_>>,
-    token: impl Fn(usize, bool) -> Option<Vec<u8>>,
+    mut token: impl FnMut(bool) -> Option<Vec<u8>>,
 ) -> Result<Action> {
-    let required = |i: usize, string_mode| {
-        token(i, string_mode)
-            .with_context(|| format!("missing {} argument {}", display_bytes(name), i + 1))
+    let required = |i: usize, value: Option<Vec<u8>>| {
+        value.with_context(|| format!("missing {} argument {}", display_bytes(name), i + 1))
     };
-    let integer = |i| -> Result<i32> {
-        let value = required(i, false)?;
+    let integer = |i, value| -> Result<i32> {
+        let value = required(i, value)?;
         std::str::from_utf8(&value)
             .ok()
             .and_then(|s| s.parse().ok())
@@ -120,9 +127,9 @@ pub(super) fn dispatch_native(
     };
     match name {
         b"CreateSound" => {
-            let name = required(0, true)?;
-            let category = required(1, false)?;
-            let path = required(2, true)?;
+            let name = token(true).unwrap_or_default();
+            let category = token(false).unwrap_or_default();
+            let path = token(true).unwrap_or_default();
             if let Some(sounds) = sounds {
                 sounds.create(&name, &category, &path)?;
             }
@@ -132,11 +139,22 @@ pub(super) fn dispatch_native(
                 path,
             })
         }
+        b"Request" => {
+            let target = token(true).unwrap_or_default();
+            let verb = token(true);
+            if let Some(sounds) = sounds {
+                sounds.request(&target, verb.as_deref())?;
+            }
+            Ok(Action::Request {
+                target,
+                verb: verb.unwrap_or_default(),
+            })
+        }
         b"SetVolume" => {
-            let target = required(0, true)?;
-            let duration_ms = integer(1)?;
-            let volume = integer(2)?;
-            let ease = token(3, false);
+            let target = required(0, token(true))?;
+            let duration_ms = integer(1, token(false))?;
+            let volume = integer(2, token(false))?;
+            let ease = token(false);
             if let Some(sounds) = sounds {
                 sounds.set_volume(&target, duration_ms, volume)?;
             }
@@ -148,17 +166,20 @@ pub(super) fn dispatch_native(
             })
         }
         b"SetAlias" => {
-            let target = required(0, true)?;
-            let alias = required(1, true)?;
+            let target = token(true).unwrap_or_default();
+            let alias = token(true);
             if let Some(sounds) = sounds {
-                sounds.set_alias(&target, &alias)?;
+                sounds.set_alias(&target, alias.as_deref())?;
             }
-            Ok(Action::SetAlias { target, alias })
+            Ok(Action::SetAlias {
+                target,
+                alias: alias.unwrap_or_default(),
+            })
         }
         b"SetLoopPoint" => {
-            let target = required(0, true)?;
-            let start_ms = integer(1)?;
-            let end_ms = integer(2)?;
+            let target = required(0, token(true))?;
+            let start_ms = integer(1, token(false))?;
+            let end_ms = integer(2, token(false))?;
             if let Some(sounds) = sounds {
                 sounds.set_loop_point(&target, start_ms, end_ms)?;
             }

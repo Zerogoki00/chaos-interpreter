@@ -17,16 +17,16 @@ The verification command checks the source identity and index digest of each of 
 
 ~~~sh
 cargo run -- --game-dir .. run
-cargo run -- --game-dir .. run --steps 75 --trace
+cargo run -- --game-dir .. run --steps 311 --trace
 ~~~
 
-The bootstrap VM runs assignments, braced conditionals and loops, script function calls, and the four sound commands used by `InitBGM`. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints each step at its source byte offset and shows the resolved asset for each sound.
+The bootstrap VM runs assignments, braced conditionals and loops, script function calls, and the sound setup and lock requests used by `InitBGM`. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints each step at its source byte offset and shows the resolved asset for each sound.
 
-In the analyzed installation, `CreateSound("CH00", BGM, "sound/bgm/CH00")` resolves to `sound/bgm/ch00.ogg`. Before the caller starts `CH01`, `@CH00` names the same object as `CH00`, its volume is zero, and its loop points are 2,981 and 43,832 ms. Boot registers all 33 sounds in `InitBGM`, then reports the pending `Request("@CH00", Lock)` at byte 19393 of `nss/function.nss`. The next milestone is to apply those locks and reach `LoadBox`. [Installed boot test](tests/installed.rs)
+In the analyzed installation, `CreateSound("CH00", BGM, "sound/bgm/CH00")` resolves to `sound/bgm/ch00.ogg`. Before the caller starts `CH01`, `@CH00` names the same object as `CH00`, its volume is zero, and its loop points are 2,981 and 43,832 ms. Boot locks all 33 sounds by alias, returns to `SystemInit`, sets `$BOX_Init`, and enters `LoadBox`. The first pending call is `CreateColor("box11", 20000, 0, 0, 800, 50, "BLACK")` at byte 1071 of `nss/function.nss`. The next milestone is to create the two black rectangles that frame the dialogue area. [Installed boot test](tests/installed.rs)
 
-The headless sound handler tries the supplied path, then the same path with `.wav` and `.ogg`, through the game asset resolver. It stores the resolved file or archive member, an exact name and optional alias, an absolute volume, and optional loop points. It applies zero-duration volume changes. Audio decoding, playback, and timed volume changes are pending.
+The headless sound handler tries the supplied path, then the same path with `.wav` and `.ogg`, through the game asset resolver. It stores the resolved file or archive member, an exact name and optional alias, an absolute volume, and optional loop points. It applies zero-duration volume changes. `Request(target, Lock)` protects an object from replacement by a later same-name `CreateSound`. A request can target a sound by name or alias. A bare `@` selects every sound without an alias. Volume and alias changes still apply while a sound is locked. `UnLock` allows replacement again. Audio decoding, playback, and timed volume changes are pending.
 
-The reference trace contains 241 original x86 statement locations through the first lock call, and resolved arguments for 115 sound commands. It starts with empty variable tables and records keyword dispatch at `0x45C50E`. The capture supplied heap and event services, followed native frame handoffs, and bypassed read-text tracking and system-property reactions. Stand-ins at the sound constructor and scene calls recorded their arguments and returned success. The installed test compares the trace and separately checks the resulting Rust sound objects and their loose asset paths. [Boot dispatch capture](fixtures/boot_dispatch.tsv)
+The reference trace covers 277 original x86 statement locations through the first `CreateColor` and records the bound arguments for 148 sound calls and requests. It starts with empty variable tables and records keyword dispatch at `0x45C50E`. The capture supplied heap, clock and event services, followed native frame handoffs, and bypassed read-text tracking and system-property reactions. It used stand-ins for the audio constructor, volume and loop-point calls. The original scene code attached the sounds, set their aliases and dispatched each lock to `0x443B00`. All 33 native lock flags were set on entry to `LoadBox`. [Boot dispatch capture](fixtures/boot_dispatch.tsv)
 
 ## Asset lookup
 

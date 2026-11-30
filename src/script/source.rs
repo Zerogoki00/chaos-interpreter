@@ -19,6 +19,27 @@ pub(super) fn spaces(s: &[u8], mut p: usize) -> usize {
     p
 }
 
+/// Split a quoted token into its value and the bytes after its closing delimiter.
+pub(super) fn quoted_text(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (s, escaped_delimiter) = match s.strip_prefix(b"\"") {
+        Some(body) => (body, false),
+        None => (s.strip_prefix(b"\\\"")?, true),
+    };
+    let mut p = 0;
+    let mut backslash = false;
+    while p < s.len() {
+        if escaped_delimiter && s[p] == b'\\' {
+            return Some((&s[..p], s.get(p + 2..)?));
+        }
+        if s[p] == b'"' && !backslash {
+            return Some((&s[..p], &s[p + 1..]));
+        }
+        backslash = s[p] == b'\\';
+        p += width(s, p);
+    }
+    None
+}
+
 fn line_end(s: &[u8], p: usize) -> usize {
     p + s[p..]
         .iter()

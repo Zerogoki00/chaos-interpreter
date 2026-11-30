@@ -20,6 +20,10 @@ pub enum Action {
         category: Vec<u8>,
         path: Vec<u8>,
     },
+    Request {
+        target: Vec<u8>,
+        verb: Vec<u8>,
+    },
     SetVolume {
         target: Vec<u8>,
         duration_ms: i32,
@@ -218,20 +222,19 @@ impl<'a> Vm<'a> {
     }
 
     fn call(&mut self, caller: FrameId, name: &[u8], s: &[u8], open: usize) -> Result<Action> {
-        let (args, end) = arguments(s, open)?;
+        let (mut args, end) = arguments(s, open)?;
         let source = self.context.frame(caller);
         let locals = self
             .locals
             .get(&caller)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let resolve = |i: usize, string_mode, vars: &Variables| {
-            argument(args.get(i).copied(), string_mode, source, locals, vars)
-        };
+        let mut resolve =
+            |string_mode, vars: &Variables| argument(&mut args, string_mode, source, locals, vars);
         let resume = end + usize::from(s.get(end) == Some(&b';'));
         if native(name) {
-            let action = dispatch_native(name, self.sounds.as_mut(), |i, string_mode| {
-                resolve(i, string_mode, &self.variables).map(|(value, _)| value)
+            let action = dispatch_native(name, self.sounds.as_mut(), |string_mode| {
+                resolve(string_mode, &self.variables).map(|(value, _)| value)
             })?;
             if self.sounds.is_some() {
                 self.stack.last_mut().unwrap().pc = resume;
@@ -264,7 +267,7 @@ impl<'a> Vm<'a> {
             .unwrap_or_else(|| vec![Vec::new(); callee.formals.len()]);
         for (i, formal) in callee.formals.iter().enumerate() {
             let global = variable(&formal.name);
-            let token = resolve(i, formal.quoted || global, &self.variables);
+            let token = resolve(formal.quoted || global, &self.variables);
             if global {
                 let value = if let Some((token, quoted)) = token {
                     bound[i] = formal.name.clone();

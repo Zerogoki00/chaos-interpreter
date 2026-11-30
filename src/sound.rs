@@ -1,5 +1,5 @@
 use crate::vfs::{display_bytes, Asset, Vfs};
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
@@ -29,6 +29,8 @@ impl Category {
 pub struct Sound<'a> {
     pub name: Vec<u8>,
     pub alias: Option<Vec<u8>>,
+    /// A locked scene object survives a same-name creation.
+    pub locked: bool,
     pub category: Category,
     pub asset: Option<Asset<'a>>,
     pub volume: i32,
@@ -38,8 +40,9 @@ pub struct Sound<'a> {
 impl Sound<'_> {
     fn matches(&self, target: &[u8]) -> bool {
         match target.strip_prefix(b"@") {
-            Some(alias) => self.alias.as_deref() == Some(alias),
-            None => self.name == target,
+            // A bare @ matches every node whose native alias buffer is empty.
+            Some(alias) => self.alias.as_deref().unwrap_or_default() == alias,
+            None => !target.is_empty() && self.name == target,
         }
     }
 }
@@ -62,12 +65,15 @@ impl<'a> Sounds<'a> {
         &self.objects
     }
 
+    /// Look up the first matching sound in creation order.
     pub fn get(&self, target: &[u8]) -> Option<&Sound<'a>> {
         self.objects.iter().find(|sound| sound.matches(target))
     }
 
-    fn get_mut(&mut self, target: &[u8]) -> Option<&mut Sound<'a>> {
-        self.objects.iter_mut().find(|sound| sound.matches(target))
+    fn matching_mut<'s>(&'s mut self, target: &'s [u8]) -> impl Iterator<Item = &'s mut Sound<'a>> {
+        self.objects
+            .iter_mut()
+            .filter(move |sound| sound.matches(target))
     }
 
     fn find_asset(&self, path: &[u8]) -> Result<Option<Asset<'a>>> {
@@ -83,6 +89,9 @@ impl<'a> Sounds<'a> {
     }
 
     pub(crate) fn create(&mut self, name: &[u8], category: &[u8], path: &[u8]) -> Result<()> {
+        if name.is_empty() || path.is_empty() {
+            return Ok(());
+        }
         exact_target(name)?;
         ensure!(
             !name.starts_with(b"@"),
@@ -100,15 +109,41 @@ impl<'a> Sounds<'a> {
             };
             Some(asset)
         };
-        self.objects.retain(|sound| sound.name != name);
+        if let Some(index) = self.objects.iter().position(|sound| sound.name == name) {
+            if self.objects[index].locked {
+                return Ok(());
+            }
+            self.objects.remove(index);
+        }
         self.objects.push(Sound {
             name: name.into(),
             alias: None,
+            locked: false,
             category,
             asset,
             volume: 1000,
             loop_points_ms: None,
         });
+        Ok(())
+    }
+
+    pub(crate) fn request(&mut self, target: &[u8], verb: Option<&[u8]>) -> Result<()> {
+        exact_target(target)?;
+        // The native callbacks compare case-sensitive words terminated by space, tab or NUL.
+        let word = verb.and_then(|bytes| bytes.split(|b| matches!(b, b' ' | b'\t' | 0)).next());
+        for sound in self.matching_mut(target) {
+            let word = word.context("missing Request argument 2")?;
+            match word {
+                b"Lock" => sound.locked = true,
+                b"UnLock" => sound.locked = false,
+                b"Play" | b"Stop" | b"Pause" | b"Resume" | b"CompulsorySuspend"
+                | b"EntrustSuspend" | b"Erase" | b"Enter" | b"Disused" | b"Hideable" => {
+                    bail!("sound request {} is pending", display_bytes(word))
+                }
+                // A sound has no drawable surface. Unrecognized verbs also fall through its callbacks.
+                _ => {}
+            }
+        }
         Ok(())
     }
 
@@ -119,7 +154,7 @@ impl<'a> Sounds<'a> {
         volume: i32,
     ) -> Result<()> {
         exact_target(target)?;
-        if let Some(sound) = self.get_mut(target) {
+        for sound in self.matching_mut(target) {
             ensure!(
                 duration_ms == 0,
                 "timed SetVolume is pending ({duration_ms} ms)"
@@ -129,16 +164,20 @@ impl<'a> Sounds<'a> {
         Ok(())
     }
 
-    pub(crate) fn set_alias(&mut self, target: &[u8], alias: &[u8]) -> Result<()> {
+    pub(crate) fn set_alias(&mut self, target: &[u8], alias: Option<&[u8]>) -> Result<()> {
+        if target.is_empty() {
+            return Ok(());
+        }
         exact_target(target)?;
+        let alias = alias.context("missing SetAlias argument 2")?;
         // Native SetAlias first clears the previous owner, then looks up the target.
         for sound in &mut self.objects {
             if sound.alias.as_deref() == Some(alias) {
                 sound.alias = None;
             }
         }
-        if let Some(sound) = self.get_mut(target) {
-            sound.alias = Some(alias.into());
+        for sound in self.matching_mut(target) {
+            sound.alias = (!alias.is_empty()).then(|| alias.into());
         }
         Ok(())
     }
@@ -150,7 +189,7 @@ impl<'a> Sounds<'a> {
         end_ms: i32,
     ) -> Result<()> {
         exact_target(target)?;
-        if let Some(sound) = self.get_mut(target) {
+        for sound in self.matching_mut(target) {
             sound.loop_points_ms = Some((start_ms, end_ms));
         }
         Ok(())

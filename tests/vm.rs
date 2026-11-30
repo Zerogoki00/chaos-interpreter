@@ -178,6 +178,92 @@ chapter main {
 }
 
 #[test]
+fn sound_lock_protects_replacement_until_unlock() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateSound("a", SILENT, "first");
+    CreateSound("b", SILENT, "other");
+    SetAlias("a", "music");
+    SetLoopPoint("@music", 10, 80);
+    $verb="Lock extra";
+    Send("@music", "$verb");
+    CreateSound("a", SILENT, "second");
+    Request("a", Lock);
+    SetVolume("@music", 0, 400);
+    $protected=1;
+    Request("@music", "UnLock");
+    Request("@music", lock);
+    Request("@music", LockExtra);
+    Request("@missing", Play);
+    CreateSound("a", SILENT, "third");
+    $done=$done+1;
+}
+function Send("target", "verb") { Request("target", "verb"); }
+function Request() { $shadow=1; }
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut checked_protection = false;
+    for _ in 0..50 {
+        let Some(step) = vm.step()? else { break };
+        if matches!(step.action, Action::Assign(key, _) if key == b"$protected") {
+            let sounds = vm.sounds().unwrap();
+            let sound = sounds.get(b"@music").unwrap();
+            assert!(sound.locked);
+            assert_eq!(sound.name, b"a");
+            assert_eq!(sound.volume, 400);
+            assert_eq!(sound.loop_points_ms, Some((10, 80)));
+            assert!(!sounds.get(b"b").unwrap().locked);
+            checked_protection = true;
+        }
+    }
+    assert!(checked_protection && vm.position().is_none());
+    let sounds = vm.sounds().unwrap();
+    assert_eq!(sounds.objects().len(), 2);
+    assert!(sounds.get(b"@music").is_none());
+    let replacement = sounds.get(b"a").unwrap();
+    assert!(!replacement.locked);
+    assert_eq!(replacement.volume, 1000);
+    assert!(replacement.alias.is_none() && replacement.loop_points_ms.is_none());
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.)));
+    assert!(vm.variables.get(b"$shadow").is_none());
+    Ok(())
+}
+
+#[test]
+fn playback_request_on_a_sound_stays_at_its_pc() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateSound("a", SILENT, "unused");
+    Request("a", Lock);
+    Request("a", Play);
+    $later=1;
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    vm.step()?;
+    vm.step()?;
+    let error = format!("{:#}", vm.step().unwrap_err());
+    let pc = vm.position();
+    assert!(
+        error.contains("sound request Play is pending")
+            && error.contains("test.nss / main at byte")
+    );
+    assert_eq!(format!("{:#}", vm.step().unwrap_err()), error);
+    assert_eq!(vm.position(), pc);
+    assert!(vm.sounds().unwrap().get(b"a").unwrap().locked);
+    assert!(vm.variables.get(b"$later").is_none());
+    Ok(())
+}
+
+#[test]
 fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
     let ctx = context(b"\nchapter main { Fade(\"object\", 0, 0); }\n")?;
     let mut vm = Vm::new(&ctx);
@@ -185,5 +271,117 @@ fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
     assert!(
         message.contains("test.nss / main at byte 16") && message.contains("native handler Fade")
     );
+    Ok(())
+}
+
+#[test]
+fn request_visits_every_matching_alias_and_skips_absent_targets() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateSound("a", SILENT, "unused");
+    CreateSound("b", SILENT, "unused");
+    CreateSound("c", SILENT, "unused");
+    SetAlias("c", "solo");
+    Request();
+    Request("", Play);
+    Request("@missing");
+    Request("@", Lock);
+    SetAlias("@", "pair");
+    CreateSound("a", SILENT, "replacement");
+    CreateSound("b", SILENT, "replacement");
+    Request("@pair", UnLock);
+    SetVolume("@pair", 0, 300);
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    let sounds = vm.sounds().unwrap();
+    for name in [b"a", b"b"] {
+        let sound = sounds.get(name).unwrap();
+        assert_eq!(sound.alias.as_deref(), Some(b"pair".as_slice()));
+        assert!(!sound.locked);
+        assert_eq!(sound.volume, 300);
+    }
+    let solo = sounds.get(b"@solo").unwrap();
+    assert!(!solo.locked);
+    assert_eq!(solo.volume, 1000);
+    Ok(())
+}
+
+#[test]
+fn request_reads_cp932_spaces_and_escaped_quote_delimiters() -> Result<()> {
+    // The alias ends in a CP932 character with trail byte 0x5c. 0x8140 is a full-width space.
+    let ctx = context(
+        b"\nchapter main {
+    CreateSound(\"a\", SILENT, \"unused\");
+    SetAlias(\"a\", \"x,\x83\x5c\");
+    Request(\"@x,\x83\x5c\"\x81\x40, \"Lock\"\x81\x40);
+    Request(\\\"@x,\x83\x5c\\\", \\\"UnLock\\\");
+    Request(\"@x,\x83\x5c\", \x81\x40Lock);
+    $done=1;
+}
+",
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    vm.step()?;
+    vm.step()?;
+    for (verb, locked) in [
+        (b"Lock".as_slice(), true),
+        (b"UnLock", false),
+        (b"@Lock", false),
+    ] {
+        let step = vm.step()?.unwrap();
+        assert_eq!(
+            step.action,
+            Action::Request {
+                target: b"@x,\x83\x5c".into(),
+                verb: verb.into()
+            }
+        );
+        assert_eq!(vm.sounds().unwrap().get(b"a").unwrap().locked, locked);
+    }
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.)));
+    Ok(())
+}
+
+#[test]
+fn lock_requests_distinguish_missing_formals_from_empty_values() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    $empty="";
+    CreateSound("$empty", SILENT, "unused");
+    CreateSound("empty_path", SILENT, "$empty");
+    CreateSound("a", SILENT, "unused");
+    CreateSound("b", SILENT, "unused");
+    SetAlias("a", "first");
+    SetAlias("b", "second");
+    SetAlias("$empty", "first");
+    Request("@", Play);
+    Send("a",Lock);
+    Send("",UnLock);
+    Send("b",Lock);
+    Send(,UnLock);
+    Request("b", ,unused);
+    Request("b", \"\");
+}
+function Send("target", "verb") { Request("target", "verb"); }
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    let sounds = vm.sounds().unwrap();
+    assert_eq!(sounds.objects().len(), 2);
+    assert!(!sounds.get(b"@first").unwrap().locked);
+    assert!(sounds.get(b"@second").unwrap().locked);
     Ok(())
 }

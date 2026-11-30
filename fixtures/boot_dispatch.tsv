@@ -239,4 +239,40 @@ slot	frame	byte_pc	native_call_and_arguments_if_captured
 1	CreateBGM2	16014	CreateSound	CH_ED_C	SE	sound/bgm/CH_ED_C
 1	CreateBGM2	16058	SetVolume	CH_ED_C	0	0	NULL
 1	CreateBGM2	16095	SetAlias	CH_ED_C	CH_ED_C
-1	InitBGM	19393
+1	InitBGM	19393	Request	@CH00	Lock
+1	InitBGM	19418	Request	@CH01	Lock
+1	InitBGM	19443	Request	@CH02	Lock
+1	InitBGM	19468	Request	@CH03	Lock
+1	InitBGM	19493	Request	@CH04	Lock
+1	InitBGM	19518	Request	@CH05	Lock
+1	InitBGM	19543	Request	@CH06	Lock
+1	InitBGM	19568	Request	@CH07	Lock
+1	InitBGM	19593	Request	@CH08	Lock
+1	InitBGM	19618	Request	@CH09	Lock
+1	InitBGM	19643	Request	@CH10	Lock
+1	InitBGM	19668	Request	@CH11	Lock
+1	InitBGM	19693	Request	@CH12	Lock
+1	InitBGM	19718	Request	@CH13	Lock
+1	InitBGM	19743	Request	@CH14	Lock
+1	InitBGM	19768	Request	@CH15	Lock
+1	InitBGM	19793	Request	@CH16	Lock
+1	InitBGM	19899	Request	@CH20	Lock
+1	InitBGM	19924	Request	@CH21	Lock
+1	InitBGM	19949	Request	@CH22	Lock
+1	InitBGM	19974	Request	@CH23	Lock
+1	InitBGM	19999	Request	@CH24	Lock
+1	InitBGM	20024	Request	@CH25	Lock
+1	InitBGM	20049	Request	@CH26	Lock
+1	InitBGM	20101	Request	@CH28	Lock
+1	InitBGM	20126	Request	@CH29	Lock
+1	InitBGM	20153	Request	@CH_INS_FES_アカベラ	Lock
+1	InitBGM	20193	Request	@CH_INS_FES_ライヴ	Lock
+1	InitBGM	20231	Request	@CH_OP	Lock
+1	InitBGM	20257	Request	@CH_OP_Instrumental	Lock
+1	InitBGM	20296	Request	@CH_ED_A	Lock
+1	InitBGM	20324	Request	@CH_ED_B	Lock
+1	InitBGM	20352	Request	@CH_ED_C	Lock
+1	SystemInit	457
+1	SystemInit	480
+1	SystemInit	501
+1	LoadBox	1071

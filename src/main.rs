@@ -122,6 +122,13 @@ fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Result<
                 Action::Branch(taken) => format!("branch {taken}"),
                 Action::Return => "return".into(),
                 Action::Skip => "skip".into(),
+                Action::Request { target, verb } => {
+                    format!(
+                        "Request({:?}, {:?})",
+                        display_bytes(&target),
+                        display_bytes(&verb)
+                    )
+                }
                 Action::CreateSound {
                     name,
                     category,

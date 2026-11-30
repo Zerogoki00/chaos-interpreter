@@ -1,4 +1,4 @@
-use super::source::width;
+use super::source::{quoted_text, width};
 use crate::vfs::display_bytes;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -198,16 +198,9 @@ impl Parser<'_> {
         if self.eat(b"+") {
             return self.atom();
         }
-        if self.eat(b"\"") {
-            let mut p = 0;
-            let mut backslash = false;
-            while p < self.rest.len() && (self.rest[p] != b'"' || backslash) {
-                backslash = self.rest[p] == b'\\';
-                p += width(self.rest, p);
-            }
-            ensure!(p < self.rest.len(), "unclosed quoted operand");
-            let text = &self.rest[..p];
-            self.rest = &self.rest[p + 1..];
+        if self.rest.starts_with(b"\"") {
+            let (text, rest) = quoted_text(self.rest).context("unclosed quoted operand")?;
+            self.rest = rest;
             return Ok(self
                 .vars
                 .get(text)

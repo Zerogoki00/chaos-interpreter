@@ -40,6 +40,11 @@ fn native_call_fields(action: &Action) -> String {
             display_bytes(target),
             display_bytes(alias)
         ),
+        Action::Request { target, verb } => format!(
+            "\tRequest\t{}\t{}",
+            display_bytes(target),
+            display_bytes(verb)
+        ),
         Action::SetLoopPoint {
             target,
             start_ms,
@@ -54,15 +59,16 @@ fn native_call_fields(action: &Action) -> String {
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn boot_dispatch_and_sound_arguments_match_x86_through_the_first_lock() -> Result<()> {
+fn boot_dispatch_and_sound_locks_match_x86_into_load_box() -> Result<()> {
     let root = game_dir();
     let vfs = Vfs::mount(&root)?;
     let ctx = ScriptContext::boot(&vfs)?;
     let mut vm = Vm::with_vfs(&ctx, &vfs);
-    for row in include_str!("../fixtures/boot_dispatch.tsv")
+    let mut rows = include_str!("../fixtures/boot_dispatch.tsv")
         .lines()
         .skip(1)
-    {
+        .peekable();
+    while let Some(row) = rows.next() {
         let result = loop {
             match vm.step() {
                 Ok(Some(step)) if step.action == Action::Return => continue,
@@ -71,6 +77,7 @@ fn boot_dispatch_and_sound_arguments_match_x86_through_the_first_lock() -> Resul
         };
         let (frame, pc, fields) = match result {
             Ok(Some(step)) => {
+                assert!(rows.peek().is_some(), "expected boot to stop at {row}");
                 if matches!(&step.action, Action::CreateSound { name, .. } if name == b"CH00") {
                     for (key, value) in [
                         (
@@ -86,6 +93,7 @@ fn boot_dispatch_and_sound_arguments_match_x86_through_the_first_lock() -> Resul
                         assert_eq!(vm.variables.get(&guest_bytes(key)?), Some(&value));
                     }
                     let sound = vm.sounds().unwrap().get(b"CH00").unwrap();
+                    assert!(!sound.locked);
                     assert_eq!(sound.volume, 1000);
                     assert!(sound.alias.is_none() && sound.loop_points_ms.is_none());
                 }
@@ -113,12 +121,25 @@ fn boot_dispatch_and_sound_arguments_match_x86_through_the_first_lock() -> Resul
                     assert_eq!(sound.loop_points_ms, Some((2981, 43832)));
                     assert!(sounds.get(b"CH01").is_none());
                 }
+                if let Action::Request { target, .. } = &step.action {
+                    let sound = vm
+                        .sounds()
+                        .unwrap()
+                        .get(target)
+                        .context("missing lock target")?;
+                    assert!(
+                        sound.locked,
+                        "expected {} to be locked",
+                        display_bytes(target)
+                    );
+                }
                 (step.frame, step.pc, native_call_fields(&step.action))
             }
             Err(e) => {
                 assert!(
-                    format!("{e:#}").contains("native handler Request is pending"),
-                    "{e:#}"
+                    rows.peek().is_none()
+                        && format!("{e:#}").contains("native handler CreateColor is pending"),
+                    "unexpected stop at {row}: {e:#}"
                 );
                 let (frame, pc) = vm.position().context("lost the calling frame")?;
                 (frame, pc, String::new())
@@ -129,9 +150,15 @@ fn boot_dispatch_and_sound_arguments_match_x86_through_the_first_lock() -> Resul
         assert_eq!(format!("{}\t{name}\t{pc}{fields}", frame.slot), row);
     }
 
+    assert_eq!(vm.variables.get(b"$BOX_Init"), Some(&Value::Number(1.)));
     let sounds = vm.sounds().unwrap();
     assert_eq!(sounds.objects().len(), 33);
     for sound in sounds.objects() {
+        assert!(
+            sound.locked,
+            "expected {} to stay locked",
+            display_bytes(&sound.name)
+        );
         assert_eq!(sound.alias.as_deref(), Some(sound.name.as_slice()));
         assert_eq!(sound.volume, 0);
         let expected_category = if sound.name.starts_with(b"CH_ED_") {
