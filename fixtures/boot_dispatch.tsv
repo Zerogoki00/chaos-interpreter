@@ -283,4 +283,7 @@ slot	frame	byte_pc	native_call_and_arguments_if_captured
 1	LoadBox	1276	Fade	box12	0	0	null	true
 1	LoadBox	1307	Request	box11	Lock
 1	LoadBox	1333	Request	box12	Lock
-1	LoadBox	1361
+1	LoadBox	1361	LoadFont	フォント１Ａ	ArialTahomaUnicod MS	20	#FFFFFF	#000000	500	LEFTDOWN	АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюяAa.,!?…！？
+1	LoadBox	1598	Request	フォント１Ａ	Lock
+0	main	1030
+0	main	1212

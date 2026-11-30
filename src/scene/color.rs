@@ -45,10 +45,11 @@ impl ColorArgs {
             pixels <= (u32::MAX as i64 - 127) / 4,
             "CreateColor surface exceeds the native address space"
         );
+        let (rgb, alpha) = read_color(&self.color, true)?;
         Ok(Some(SolidSurface {
             width: width as i32,
             height,
-            argb: color_pixel(&self.color)?,
+            argb: u32::from(alpha) << 24 | rgb,
         }))
     }
 
@@ -129,13 +130,14 @@ fn coordinate(s: &[u8], size: i32, axis: Axis) -> Result<Option<i32>> {
     Ok(Some(value))
 }
 
-fn color_pixel(token: &[u8]) -> Result<u32> {
+// LoadFont supplies only the RGB output pointer to the native color reader.
+pub(super) fn read_color(token: &[u8], read_alpha: bool) -> Result<(u32, u8)> {
     let mut rgba = [0u8, 0, 0, 255];
     if let Some(hex) = token.strip_prefix(b"#") {
         let digits = match hex.len() {
             3 | 4 => 1,
             6 | 8 => 2,
-            _ => return Ok(0),
+            _ => return Ok((0, 0)),
         };
         for (channel, part) in rgba.iter_mut().zip(hex.chunks_exact(digits)) {
             let value = hex_value(part) as u8;
@@ -144,7 +146,8 @@ fn color_pixel(token: &[u8]) -> Result<u32> {
     } else if token.starts_with(b"RGB(") || token.starts_with(b"RGBA(") {
         let channels = if token.starts_with(b"RGBA(") { 4 } else { 3 };
         let mut rest = &token[channels + 1..];
-        for (i, channel) in rgba[..channels].iter_mut().enumerate() {
+        let outputs = if read_alpha { channels } else { 3 };
+        for (i, channel) in rgba[..outputs].iter_mut().enumerate() {
             while let Some((&first, tail)) = rest.split_first() {
                 if rest.starts_with(b"\x81\x40") {
                     rest = &rest[2..];
@@ -157,17 +160,20 @@ fn color_pixel(token: &[u8]) -> Result<u32> {
                 }
             }
             let Some((part, tail)) = rest.split_at_checked(2) else {
-                bail!("incomplete CreateColor RGB component");
+                bail!("incomplete RGB component");
             };
             *channel = hex_value(part) as u8;
             rest = tail;
         }
     } else {
-        let upper = token.to_ascii_uppercase();
-        let name = upper
-            .strip_prefix(b"0X")
-            .or_else(|| upper.strip_prefix(b"\""))
-            .unwrap_or(&upper);
+        let name = if token
+            .get(..2)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"0x"))
+        {
+            &token[2..]
+        } else {
+            token.strip_prefix(b"\"").unwrap_or(token)
+        };
         const COLORS: &[(&[u8], u32)] = &[
             (b"CLEAR", 0),
             (b"BLACK", 0),
@@ -189,16 +195,35 @@ fn color_pixel(token: &[u8]) -> Result<u32> {
         ];
         let rgb = COLORS
             .iter()
-            .find(|(prefix, _)| name.starts_with(prefix))
+            .find(|(prefix, _)| {
+                name.get(..prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            })
             .map_or_else(|| hex_value(name), |(_, rgb)| *rgb);
-        return Ok(0xff000000 | rgb);
+        return Ok((rgb, 255));
     }
     let [r, g, b, a] = rgba;
-    Ok(u32::from_be_bytes([a, r, g, b]))
+    Ok((u32::from_be_bytes([0, r, g, b]), a))
 }
 
 fn hex_value(s: &[u8]) -> u32 {
-    s.iter()
-        .filter_map(|&c| char::from(c).to_digit(16))
-        .fold(0u32, |value, digit| (value << 4) | digit)
+    let mut value = 0u32;
+    let mut trail = false;
+    for &byte in s {
+        // The native uppercase pass skips one byte after 0x81–0xff, then
+        // its hex scan examines every byte, including the unchanged trail.
+        let upper = if trail {
+            byte
+        } else {
+            byte.to_ascii_uppercase()
+        };
+        trail = !trail && byte >= 0x81;
+        let digit = match upper {
+            b'0'..=b'9' => upper - b'0',
+            b'A'..=b'F' => upper - b'A' + 10,
+            _ => continue,
+        };
+        value = (value << 4) | u32::from(digit);
+    }
+    value
 }

@@ -4,6 +4,7 @@ use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::sound::Category;
 use nss_emulator::vfs::{display_bytes, guest_bytes, Asset, Vfs};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,10 @@ fn game_dir() -> PathBuf {
 
 fn native_call_fields(action: &Action) -> String {
     match action {
+        Action::LoadFont(args) => format!(
+            "\tLoadFont\t{}",
+            args.operands().map(display_bytes).join("\t")
+        ),
         Action::CreateColor(args) => format!(
             "\tCreateColor\t{}",
             args.operands().map(display_bytes).join("\t")
@@ -73,11 +78,13 @@ fn native_call_fields(action: &Action) -> String {
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn boot_dispatch_and_scene_match_x86_through_the_load_box_fades_and_locks() -> Result<()> {
+fn boot_dispatch_and_scene_match_x86_through_the_load_box_font_lock() -> Result<()> {
     let root = game_dir();
     let vfs = Vfs::mount(&root)?;
     let ctx = ScriptContext::boot(&vfs)?;
     let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let font_name = guest_bytes("フォント１Ａ")?;
+    let mut registered_handles = Vec::new();
     let mut rows = include_str!("../fixtures/boot_dispatch.tsv")
         .lines()
         .skip(1)
@@ -152,6 +159,36 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_fades_and_locks() -> R
                         });
                         assert_eq!(actual, expected, "{row}");
                     }
+                    if matches!(step.pc, 1361 | 1598) {
+                        let scene = vm.scene().unwrap();
+                        assert_eq!(scene.fonts().len(), 1);
+                        let font = scene.font(&font_name).context("missing LoadBox font")?;
+                        assert_eq!(font.name, font_name);
+                        assert!(font.alias.is_none());
+                        assert_eq!(font.locked, step.pc == 1598);
+                        assert_eq!(font.face, b"ArialTahomaUnicod MS");
+                        assert_eq!((font.size, font.weight, font.direction), (20, 500, 0x101));
+                        assert_eq!((font.fill_rgb, font.outline_rgb), (0xffffff, 0));
+                        let handles: Vec<_> = font.glyphs.iter().map(|g| g.handle).collect();
+                        if step.pc == 1361 {
+                            assert_eq!(handles.len(), 75);
+                            assert!(!handles.contains(&0));
+                            assert_eq!(handles.iter().collect::<HashSet<_>>().len(), 75);
+                            // The reference digest follows the x86 resource's handles to the
+                            // cache and hashes their ordered CP932 codes as big-endian u16s.
+                            let mut digest = Sha256::new();
+                            for glyph in &font.glyphs {
+                                digest.update(glyph.code.to_be_bytes());
+                            }
+                            assert_eq!(
+                                format!("{:x}", digest.finalize()),
+                                "9495f2989adfc042f6482e9961e6310cd57e898a8de6c89052827e8db287082c"
+                            );
+                            registered_handles = handles;
+                        } else {
+                            assert_eq!(handles, registered_handles);
+                        }
+                    }
                 } else if let Action::Request { target, .. } = &step.action {
                     let sound = vm
                         .sounds()
@@ -169,7 +206,8 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_fades_and_locks() -> R
             Err(e) => {
                 assert!(
                     rows.peek().is_none()
-                        && format!("{e:#}").contains("native handler LoadFont is pending"),
+                        && format!("{e:#}")
+                            .contains("unsupported assignment \"#play_speed_plus+=0\""),
                     "unexpected stop at {row}: {e:#}"
                 );
                 let (frame, pc) = vm.position().context("lost the calling frame")?;
@@ -183,8 +221,9 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_fades_and_locks() -> R
 
     assert_eq!(vm.variables.get(b"$BOX_Init"), Some(&Value::Number(1.)));
     let scene = vm.scene().unwrap();
+    assert!(scene.font(&font_name).unwrap().locked);
     assert_eq!(scene.rectangles().len(), 2);
-    // SHA-256 of each original x86 surface's visible BGRA rows at LoadFont.
+    // SHA-256 of each original x86 surface's visible BGRA rows after LoadBox returns.
     for (rect, (name, y, height, hash)) in scene.rectangles().iter().zip([
         (
             "box11",

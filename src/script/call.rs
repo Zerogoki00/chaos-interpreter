@@ -2,7 +2,7 @@ use super::expression::{variable, Value, Variables};
 use super::source::{quoted_text, space, width};
 use super::vm::Action;
 use super::Frame;
-use crate::scene::{ColorArgs, FadeArgs, Scene};
+use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene};
 use crate::vfs::display_bytes;
 use anyhow::{bail, ensure, Context, Result};
 
@@ -126,6 +126,22 @@ pub(super) fn dispatch_native(
             })
     };
     match name {
+        b"LoadFont" => {
+            let args = FontArgs {
+                name: token(true).unwrap_or_default(),
+                face: token(true),
+                size: token(false).unwrap_or_default(),
+                fill: token(false).unwrap_or_default(),
+                outline: token(false).unwrap_or_default(),
+                weight: token(false).unwrap_or_default(),
+                direction: token(false).unwrap_or_default(),
+                roster: token(true),
+            };
+            if let Some(scene) = scene {
+                scene.load_font(&args)?;
+            }
+            Ok(Action::LoadFont(args))
+        }
         b"Fade" => {
             let args = FadeArgs {
                 target: token(true).unwrap_or_default(),

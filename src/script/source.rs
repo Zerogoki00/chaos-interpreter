@@ -1,12 +1,5 @@
+pub(super) use crate::vfs::guest_char_width as width;
 use anyhow::{bail, Result};
-
-pub(super) fn width(s: &[u8], p: usize) -> usize {
-    if matches!(s[p], 0x81..=0x9f | 0xe0..=0xfc) && p + 1 < s.len() {
-        2
-    } else {
-        1
-    }
-}
 
 pub(super) fn space(s: &[u8], p: usize) -> bool {
     matches!(s.get(p), Some(b' ' | b'\t' | b'\r' | b'\n')) || s.get(p..p + 2) == Some(b"\x81\x40")

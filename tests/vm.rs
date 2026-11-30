@@ -266,12 +266,12 @@ chapter main {
 
 #[test]
 fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
-    let ctx = context(b"\nchapter main { LoadFont(\"font\"); }\n")?;
+    let ctx = context(b"\nchapter main { WaitKey(); }\n")?;
     let mut vm = Vm::new(&ctx);
     let message = format!("{:#}", vm.step().unwrap_err());
     assert!(
         message.contains("test.nss / main at byte 16")
-            && message.contains("native handler LoadFont")
+            && message.contains("native handler WaitKey")
     );
     Ok(())
 }
@@ -643,5 +643,218 @@ chapter main {{
             assert!(vm.variables.get(b"$done").is_none());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn load_font_binds_settings_and_allocates_a_handle_per_cp932_glyph() -> Result<()> {
+    let ctx = context(
+        b"\nchapter main {
+            $face=\"Probe Face\";
+            $size=20;
+            $edge=\"RGBA(12,34,56)\";
+            LoadFont(\"first\", $face, $size, #abcd, $edge, ExtraLightSuffix, rightUP, \"\x83\x5c,AA\x81\x40\");
+            LoadFont(\"second\", \"Other\", -16, #12345678, 0xAB123456, 700, RIGHTUPsuffix, \"A\");
+            LoadFont(\"empty\", , 0, WHITE, BLACK, unknown, null, );
+        }\n",
+    )?;
+    let mut inspector = Vm::new(&ctx);
+    for _ in 0..3 {
+        inspector.step()?.unwrap();
+    }
+    let first_step = inspector.step()?.unwrap();
+    let Action::LoadFont(args) = &first_step.action else {
+        panic!("expected LoadFont")
+    };
+    assert_eq!(
+        args.operands(),
+        [
+            b"first".as_slice(),
+            b"Probe Face",
+            b"20",
+            b"#abcd",
+            b"RGBA(12,34,56)",
+            b"ExtraLightSuffix",
+            b"rightUP",
+            b"\x83\x5c,AA\x81\x40"
+        ]
+    );
+    assert_eq!(
+        inspector.position(),
+        Some((first_step.frame, first_step.pc))
+    );
+    assert_eq!(inspector.step()?.unwrap().action, first_step.action);
+
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    let scene = vm.scene().unwrap();
+    let font = scene.font(b"first").unwrap();
+    assert_eq!(font.face, b"Probe Face");
+    assert_eq!(
+        (
+            font.size,
+            font.fill_rgb,
+            font.outline_rgb,
+            font.weight,
+            font.direction
+        ),
+        (20, 0xaabbcc, 0x123456, 200, 0x1010)
+    );
+    assert_eq!(
+        font.glyphs
+            .iter()
+            .map(|glyph| glyph.code)
+            .collect::<Vec<_>>(),
+        [0x835c, 0x2c, 0x41, 0x41, 0x8140]
+    );
+    let second = scene.font(b"second").unwrap();
+    assert_eq!(
+        (
+            second.size,
+            second.fill_rgb,
+            second.outline_rgb,
+            second.weight,
+            second.direction
+        ),
+        (-16, 0x123456, 0xab123456, 700, 0)
+    );
+    let empty = scene.font(b"empty").unwrap();
+    assert!(empty.face.is_empty() && empty.glyphs.is_empty());
+    assert_eq!((empty.weight, empty.direction), (400, 0));
+    let handles: std::collections::HashSet<_> = scene
+        .fonts()
+        .iter()
+        .flat_map(|font| font.glyphs.iter().map(|glyph| glyph.handle))
+        .collect();
+    assert_eq!(handles.len(), 6);
+    assert!(!handles.contains(&0));
+    Ok(())
+}
+
+#[test]
+fn font_colors_keep_ascii_hex_trail_bytes_in_their_original_case() -> Result<()> {
+    let ctx = context(
+        b"\nchapter main {
+            $components=\"RGB(00,\x83\x61,ff)\";
+            LoadFont(\"names\", \"Face\", 20, \x83\x61, \x83\x41, 500, null, \"A\");
+            LoadFont(\"channels\", \"Face\", 20, #00\x83\x61ff, $components, 500, null, \"A\");
+        }\n",
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    let scene = vm.scene().unwrap();
+    let names = scene.font(b"names").unwrap();
+    assert_eq!((names.fill_rgb, names.outline_rgb), (0, 10));
+    let channels = scene.font(b"channels").unwrap();
+    assert_eq!((channels.fill_rgb, channels.outline_rgb), (0xff, 0xff));
+    Ok(())
+}
+
+#[test]
+fn missing_font_roster_parks_at_the_call_and_preserves_the_registered_font() -> Result<()> {
+    let script = br#"
+chapter main {
+    LoadFont("item", "Original", 20, WHITE, BLACK, 500, null, "AA");
+    SetAlias("item", "current");
+    Request("@current", Lock);
+    LoadFont("item", "Replacement", 18, RED, WHITE, 600, up);
+    $done=1;
+}
+"#;
+    let ctx = context(script)?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    for _ in 0..3 {
+        vm.step()?.unwrap();
+    }
+    let handles = |vm: &Vm<'_>| {
+        vm.scene()
+            .unwrap()
+            .font(b"@current")
+            .unwrap()
+            .glyphs
+            .iter()
+            .map(|g| g.handle)
+            .collect::<Vec<_>>()
+    };
+    let original = handles(&vm);
+    let pc = script
+        .windows(b"LoadFont(".len())
+        .rposition(|bytes| bytes == b"LoadFont(")
+        .unwrap();
+    for _ in 0..2 {
+        let error = format!("{:#}", vm.step().unwrap_err());
+        assert!(error.contains("missing LoadFont argument 8"), "{error}");
+        assert_eq!(vm.position().unwrap().1, pc);
+        let scene = vm.scene().unwrap();
+        let font = scene.font(b"item").unwrap();
+        assert_eq!(scene.fonts().len(), 1);
+        assert_eq!(font.face, b"Original");
+        assert!(font.locked);
+        assert_eq!(font.alias.as_deref(), Some(b"current".as_slice()));
+        assert_eq!(handles(&vm), original);
+        assert!(vm.variables.get(b"$done").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn fonts_share_aliases_locks_and_replacement_with_other_root_objects() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateColor("bar", 1, 0, 0, 4, 1, WHITE);
+    Request("bar", Lock);
+    LoadFont("bar", "Blocked", 10, WHITE, BLACK, normal, null, "A");
+    CreateSound("item", SILENT, "unused");
+    LoadFont("item", "Original", 14, WHITE, BLACK, bold, down, "A");
+    SetAlias("item", "current");
+    Request("@current", Lock);
+    LoadFont("item", "Blocked", 10, WHITE, BLACK, normal, null, "B");
+    CreateColor("item", 1, 0, 0, 4, 1, WHITE);
+    CreateSound("item", SILENT, "unused");
+    Request("@current", Erase);
+    Fade("@current", 0);
+    $inspect=1;
+    Request("@current", UnLock);
+    LoadFont("item", "Invalid", "14", WHITE, BLACK, normal, null, "B");
+    $invalid=1;
+    CreateSound("item", SILENT, "unused");
+    Request("bar", UnLock);
+    LoadFont("bar", "Other", 10, WHITE, BLACK, normal, null, "C");
+    SetAlias("@", "both");
+    Request("@both", Lock);
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut checkpoints = 0;
+    while let Some(step) = vm.step()? {
+        if let Action::Assign(name, _) = step.action {
+            let scene = vm.scene().unwrap();
+            let font = scene.font(b"@current").unwrap();
+            assert_eq!(font.face, b"Original");
+            assert_eq!(font.locked, name == b"$inspect");
+            assert!(scene.sounds().get(b"item").is_none());
+            assert!(scene.rectangle(b"item").is_none());
+            assert!(scene.rectangle(b"bar").unwrap().locked);
+            checkpoints += 1;
+        }
+    }
+    assert_eq!(checkpoints, 2);
+    let scene = vm.scene().unwrap();
+    assert!(scene.rectangle(b"bar").is_none());
+    assert!(scene.font(b"item").is_none());
+    let bar = scene.font(b"@both").unwrap();
+    assert_eq!(bar.name, b"bar");
+    assert!(bar.locked);
+    assert!(scene.sounds().get(b"@both").unwrap().locked);
     Ok(())
 }

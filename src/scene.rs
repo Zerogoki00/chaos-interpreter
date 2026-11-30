@@ -1,11 +1,13 @@
 mod color;
 mod fade;
+mod font;
 
 use crate::sound::Sounds;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
 pub use color::{ColorArgs, ColorRect, SolidSurface};
 pub use fade::FadeArgs;
+pub use font::{Font, FontArgs, FontGlyph};
 
 pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -> bool {
     match target.strip_prefix(b"@") {
@@ -17,15 +19,18 @@ pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -
 pub struct Scene<'a> {
     pub(crate) sounds: Sounds<'a>,
     rectangles: Vec<ColorRect>,
+    fonts: Vec<Font>,
+    last_glyph_handle: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Sound,
     Rectangle,
+    Font,
 }
 
-/// The fields changed by root-scene commands, borrowed from either object type.
+/// The fields shared by the targets of root-scene commands.
 struct ObjectMut<'a> {
     name: &'a [u8],
     alias: &'a mut Option<Vec<u8>>,
@@ -44,6 +49,8 @@ impl<'a> Scene<'a> {
         Self {
             sounds: Sounds::new(vfs),
             rectangles: Vec::new(),
+            fonts: Vec::new(),
+            last_glyph_handle: 0,
         }
     }
 
@@ -61,6 +68,16 @@ impl<'a> Scene<'a> {
             .find(|rect| matches_target(&rect.name, rect.alias.as_deref(), target))
     }
 
+    pub fn fonts(&self) -> &[Font] {
+        &self.fonts
+    }
+
+    pub fn font(&self, target: &[u8]) -> Option<&Font> {
+        self.fonts
+            .iter()
+            .find(|font| matches_target(&font.name, font.alias.as_deref(), target))
+    }
+
     fn objects_mut(&mut self) -> impl Iterator<Item = ObjectMut<'_>> + use<'_, 'a> {
         let sounds = self.sounds.objects.iter_mut().map(|sound| ObjectMut {
             name: &sound.name,
@@ -74,17 +91,25 @@ impl<'a> Scene<'a> {
             locked: &mut rect.locked,
             kind: Kind::Rectangle,
         });
-        sounds.chain(rectangles)
+        let fonts = self.fonts.iter_mut().map(|font| ObjectMut {
+            name: &font.name,
+            alias: &mut font.alias,
+            locked: &mut font.locked,
+            kind: Kind::Font,
+        });
+        sounds.chain(rectangles).chain(fonts)
     }
 
     fn locked(&self, name: &[u8]) -> bool {
         self.sounds.get(name).is_some_and(|s| s.locked)
             || self.rectangle(name).is_some_and(|r| r.locked)
+            || self.font(name).is_some_and(|f| f.locked)
     }
 
     fn remove(&mut self, name: &[u8]) {
         self.sounds.objects.retain(|s| s.name != name);
         self.rectangles.retain(|r| r.name != name);
+        self.fonts.retain(|f| f.name != name);
     }
 
     pub(crate) fn create_sound(&mut self, name: &[u8], category: &[u8], path: &[u8]) -> Result<()> {
@@ -137,7 +162,7 @@ impl<'a> Scene<'a> {
         end_ms: i32,
     ) -> Result<()> {
         ensure!(
-            self.rectangle(target).is_none(),
+            self.rectangle(target).is_none() && self.font(target).is_none(),
             "SetLoopPoint requires a sound target"
         );
         self.sounds.set_loop_point(target, start_ms, end_ms)
@@ -182,10 +207,13 @@ impl<'a> Scene<'a> {
                 {
                     bail!("rectangle request {} is pending", display_bytes(word))
                 }
+                // Font nodes keep the common request callback, which ignores these verbs.
+                b"Erase" | b"Enter" if object.kind == Kind::Font => {}
                 b"Erase" | b"Enter" | b"Disused" | b"Hideable" => {
                     let kind = match object.kind {
                         Kind::Sound => "sound",
                         Kind::Rectangle => "rectangle",
+                        Kind::Font => "font",
                     };
                     bail!("{kind} request {} is pending", display_bytes(word))
                 }

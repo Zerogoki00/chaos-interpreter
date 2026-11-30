@@ -18,6 +18,14 @@ pub fn display_bytes(bytes: &[u8]) -> Cow<'_, str> {
     SHIFT_JIS.decode_without_bom_handling(bytes).0
 }
 
+pub(crate) fn guest_char_width(bytes: &[u8], offset: usize) -> usize {
+    if matches!(bytes[offset], 0x81..=0x9f | 0xe0..=0xfc) && offset + 1 < bytes.len() {
+        2
+    } else {
+        1
+    }
+}
+
 fn archive_path(path: &[u8]) -> Vec<u8> {
     let mut folded = path.to_vec();
     for (i, b) in folded.iter_mut().enumerate() {

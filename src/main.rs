@@ -136,6 +136,11 @@ fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Result<
                         "CreateColor({name:?}, {priority}, {x}, {y}, {width}, {height}, {color})"
                     )
                 }
+                Action::LoadFont(args) => {
+                    let [name, face, size, fill, outline, weight, direction, roster] =
+                        args.operands().map(display_bytes);
+                    format!("LoadFont({name:?}, {face:?}, {size}, {fill}, {outline}, {weight}, {direction}, {roster:?})")
+                }
                 Action::Fade(args) => {
                     let mut operands = vec![format!("{:?}", display_bytes(&args.target))];
                     for value in args.parameters().into_iter().flatten() {
