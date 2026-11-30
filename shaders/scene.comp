@@ -1,0 +1,63 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "native_blend.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+const uint width = 800u;
+const uint height = 600u;
+
+// Records at the start of data[] are followed by lookup tables and tightly packed images.
+struct Draw {
+    uvec4 bounds;       // left, top, right, bottom
+    uint source;        // data-relative pixel offset or a packed solid color
+    uint xMap;
+    uint yMap;
+    uint image;
+    uint mode;
+    uint opacity;
+    uint hasAlpha;
+};
+const uint recordWords = 11u;
+
+layout(std430, set = 0, binding = 0) buffer Scene {
+    uint clear;
+    uint layerCount;
+    uint frame[800 * 600];
+    uint data[];
+};
+
+Draw readDraw(uint i) {
+    uint p = i * recordWords;
+    return Draw(uvec4(data[p], data[p+1], data[p+2], data[p+3]),
+                data[p+4], data[p+5], data[p+6], data[p+7],
+                data[p+8], data[p+9], data[p+10]);
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= width || p.y >= height) {
+        return;
+    }
+    uint color = clear;
+    for (uint i = 0u; i < layerCount; i++) {
+        Draw d = readDraw(i);
+        if (any(lessThan(p, d.bounds.xy)) || any(greaterThanEqual(p, d.bounds.zw))) {
+            continue;
+        }
+        uint x = p.x - d.bounds.x;
+        uint other = x ^ 1u;
+        bool paired = other < d.bounds.z - d.bounds.x;
+        uint source = d.source;
+        uint neighbor = d.source;
+        if (d.image != 0u) {
+            uint row = d.source + data[d.yMap + p.y - d.bounds.y];
+            source = data[row + data[d.xMap + x]];
+            if (paired) {
+                neighbor = data[row + data[d.xMap + other]];
+            }
+        }
+        color = blendPixel(PixelCase(d.mode, d.opacity, d.hasAlpha, source, neighbor,
+                                     uint(paired), color, 0u));
+    }
+    frame[p.y * width + p.x] = color;
+}

@@ -52,7 +52,7 @@ cargo run -- --game-dir .. asset 'cg/bg/bg039_01_2_松濤_優愛.png'
 
 The resolver mounts NPA v1 files by signature, searches indexed names by hash and exact bytes, and falls back to loose files. Multiple archives are mounted in filename order. Whole reads decrypt and inflate as needed. Independent seekable streams expose decrypted stored bytes and support the native end-relative seek convention.
 
-## Vulkan 1.1 sprite blending
+## Vulkan 1.1 rendering
 
 ~~~sh
 cargo run --release -- verify-pixels
@@ -60,11 +60,15 @@ cargo run --release -- verify-pixels
 
 This command exercises the scalar Rust compositor and an offscreen Vulkan compute pipeline on the 9,072 captured normal, additive, and subtractive sprite pixels. Each record retains its scanline partner or odd-tail position. The runner seeds the GPU result words with the inverse of the expected pixels, waits for the dispatch, and compares the readback against the x86 results. Use the --cpu-only flag on machines without a Vulkan driver.
 
-The backend requests Vulkan 1.1 and loads Vulkan when the GPU path runs. The checked-in SPIR-V keeps the shader compiler out of the normal build. To rebuild and validate the shader with the Vulkan SDK, run the following from the repository. [Vulkan application version](https://docs.vulkan.org/refpages/latest/refpages/source/VkApplicationInfo.html)
+The library also exposes an 800 × 600 frame compositor. Pass an ordered slice of `render::Layer` to `Vulkan::compose` and present the returned top-down BGRA bytes. Layers accept a solid fill or a borrowed BGRA surface, a destination rectangle, a screen-space clip, the source alpha flag, opacity and blend mode. Scaling uses nearest-neighbor sampling. `render::compose_cpu` writes the same frame into a caller-provided buffer. [Frame comparisons](tests/render_frame.rs)
+
+The backend requests Vulkan 1.1 and loads Vulkan when the GPU path runs. The checked-in SPIR-V keeps the shader compiler out of the normal build. Rebuild and validate both shaders after changing their shared integer blend functions. [Vulkan application version](https://docs.vulkan.org/refpages/latest/refpages/source/VkApplicationInfo.html)
 
 ~~~sh
 glslangValidator -V --target-env vulkan1.1 -o shaders/sprite_blend.spv shaders/sprite_blend.comp
 spirv-val --target-env vulkan1.1 shaders/sprite_blend.spv
+glslangValidator -V --target-env vulkan1.1 -o shaders/scene.spv shaders/scene.comp
+spirv-val --target-env vulkan1.1 shaders/scene.spv
 ~~~
 
 ## Testing

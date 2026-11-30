@@ -1,9 +1,13 @@
-use super::SpritePixel;
+mod frame;
+
+use super::{Layer, SpritePixel, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 use anyhow::{ensure, Context, Result};
 use ash::{vk, Device, Entry, Instance};
-use std::{ffi::CStr, io::Cursor, ptr};
+use frame::{Upload, FRAME_OFFSET};
+use std::{ffi::CStr, io::Cursor, ptr, slice};
 
 const SPIRV: &[u8] = include_bytes!("../../shaders/sprite_blend.spv");
+const SCENE_SPIRV: &[u8] = include_bytes!("../../shaders/scene.spv");
 const API: u32 = vk::API_VERSION_1_1;
 
 // Keep the loader alive until the instance and all dispatchable children are gone.
@@ -41,7 +45,7 @@ impl Drop for Driver {
     }
 }
 
-/// An offscreen Vulkan 1.1 compute queue and the native integer sprite pipeline.
+/// An offscreen Vulkan 1.1 compute queue for whole frames and native blend verification.
 pub struct Vulkan {
     _driver: Driver,
     device: Device,
@@ -52,6 +56,8 @@ pub struct Vulkan {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    scene_pipeline: vk::Pipeline,
+    frame_buffer: Option<HostBuffer>,
     descriptor_pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     commands: vk::CommandPool,
@@ -103,6 +109,8 @@ impl Vulkan {
                 set_layout: vk::DescriptorSetLayout::null(),
                 layout: vk::PipelineLayout::null(),
                 pipeline: vk::Pipeline::null(),
+                scene_pipeline: vk::Pipeline::null(),
+                frame_buffer: None,
                 descriptor_pool: vk::DescriptorPool::null(),
                 set: vk::DescriptorSet::null(),
                 commands: vk::CommandPool::null(),
@@ -134,24 +142,8 @@ impl Vulkan {
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
                 None,
             )?;
-            let code = ash::util::read_spv(&mut Cursor::new(SPIRV))?;
-            let shader = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let shader_stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(stage)
-                .module(shader)
-                .name(c"main");
-            let info = [vk::ComputePipelineCreateInfo::default()
-                .layout(self.layout)
-                .stage(shader_stage)];
-            let result = device.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
-            device.destroy_shader_module(shader, None);
-            self.pipeline = result.map_err(|(partial, error)| {
-                for p in partial {
-                    device.destroy_pipeline(p, None);
-                }
-                error
-            })?[0];
+            self.pipeline = create_pipeline(device, self.layout, SPIRV)?;
+            self.scene_pipeline = create_pipeline(device, self.layout, SCENE_SPIRV)?;
             let sizes = [vk::DescriptorPoolSize {
                 ty: storage,
                 descriptor_count: 1,
@@ -211,10 +203,55 @@ impl Vulkan {
             .map(|(p, &v)| p.shader_record(v))
             .collect();
         let buffer = HostBuffer::new(&self.device, &self.memory, bytes)?;
-        // The queue is idle between batches. The host mapping covers the whole
-        // allocation so non-coherent flush/invalidate ranges end on a valid boundary.
         unsafe {
-            ptr::copy_nonoverlapping(records.as_ptr(), buffer.mapped, records.len());
+            ptr::copy_nonoverlapping(records.as_ptr(), buffer.mapped.cast(), records.len());
+        }
+        self.dispatch(self.pipeline, &buffer, bytes, [groups, 1])?;
+        unsafe {
+            ptr::copy_nonoverlapping(buffer.mapped.cast(), records.as_mut_ptr(), records.len());
+        }
+        for (dest, record) in output.iter_mut().zip(records) {
+            *dest = record[7];
+        }
+        Ok(())
+    }
+
+    /// Draw ordered back-to-front layers and return a tightly packed, top-down BGRA frame.
+    /// The returned pixels are ready for presentation and stay valid while borrowed.
+    pub fn compose(&mut self, clear: u32, layers: &[Layer<'_>]) -> Result<&[u8]> {
+        let limit = self.limits.max_storage_buffer_range;
+        let upload = Upload::new(layers, limit)?;
+        if self
+            .frame_buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.size < upload.bytes)
+        {
+            let capacity = upload.bytes.next_power_of_two().min(u64::from(limit));
+            self.frame_buffer = Some(HostBuffer::new(&self.device, &self.memory, capacity)?);
+        }
+        let buffer = self.frame_buffer.as_ref().unwrap();
+        unsafe { upload.write(clear, buffer.mapped) };
+        self.dispatch(
+            self.scene_pipeline,
+            buffer,
+            upload.bytes,
+            [FRAME_WIDTH.div_ceil(8), FRAME_HEIGHT.div_ceil(8)],
+        )?;
+        // Each in-bounds invocation wrote its pixel. dispatch synchronized the queue
+        // and host, and this borrow prevents another call from writing the mapping.
+        Ok(unsafe { slice::from_raw_parts(buffer.mapped.add(FRAME_OFFSET), FRAME_BYTES) })
+    }
+
+    fn dispatch(
+        &self,
+        pipeline: vk::Pipeline,
+        buffer: &HostBuffer,
+        bytes: u64,
+        groups: [u32; 2],
+    ) -> Result<()> {
+        // Both paths finish their submission before reusing the descriptor and commands.
+        // The mapping covers the allocation, including the last non-coherent atom.
+        unsafe {
             if !buffer.coherent {
                 self.device.flush_mapped_memory_ranges(&[buffer.range()])?;
             }
@@ -239,7 +276,7 @@ impl Vulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
             self.device
-                .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+                .cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.device.cmd_bind_descriptor_sets(
                 self.cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -248,7 +285,7 @@ impl Vulkan {
                 &[self.set],
                 &[],
             );
-            self.device.cmd_dispatch(self.cmd, groups, 1, 1);
+            self.device.cmd_dispatch(self.cmd, groups[0], groups[1], 1);
             let barrier = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)];
@@ -271,12 +308,35 @@ impl Vulkan {
                 self.device
                     .invalidate_mapped_memory_ranges(&[buffer.range()])?;
             }
-            ptr::copy_nonoverlapping(buffer.mapped, records.as_mut_ptr(), records.len());
-        }
-        for (dest, record) in output.iter_mut().zip(records) {
-            *dest = record[7];
         }
         Ok(())
+    }
+}
+
+fn create_pipeline(
+    device: &Device,
+    layout: vk::PipelineLayout,
+    spirv: &[u8],
+) -> Result<vk::Pipeline> {
+    let code = ash::util::read_spv(&mut Cursor::new(spirv))?;
+    unsafe {
+        let shader = device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader)
+            .name(c"main");
+        let info = [vk::ComputePipelineCreateInfo::default()
+            .layout(layout)
+            .stage(stage)];
+        let result = device.create_compute_pipelines(vk::PipelineCache::null(), &info, None);
+        device.destroy_shader_module(shader, None);
+        Ok(result.map_err(|(partial, error)| {
+            for p in partial {
+                device.destroy_pipeline(p, None);
+            }
+            error
+        })?[0])
     }
 }
 
@@ -286,6 +346,8 @@ impl Drop for Vulkan {
             self.device.destroy_command_pool(self.commands, None);
             self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);
+            self.frame_buffer.take();
+            self.device.destroy_pipeline(self.scene_pipeline, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device
@@ -295,17 +357,18 @@ impl Drop for Vulkan {
     }
 }
 
-struct HostBuffer<'a> {
-    device: &'a Device,
+struct HostBuffer {
+    device: Device,
+    size: u64,
     handle: vk::Buffer,
     allocation: vk::DeviceMemory,
-    mapped: *mut [u32; 8],
+    mapped: *mut u8,
     coherent: bool,
 }
 
-impl<'a> HostBuffer<'a> {
+impl HostBuffer {
     fn new(
-        device: &'a Device,
+        device: &Device,
         memory: &vk::PhysicalDeviceMemoryProperties,
         bytes: u64,
     ) -> Result<Self> {
@@ -318,7 +381,8 @@ impl<'a> HostBuffer<'a> {
                 None,
             )?;
             let mut buffer = Self {
-                device,
+                device: device.clone(),
+                size: bytes,
                 handle,
                 allocation: vk::DeviceMemory::null(),
                 mapped: ptr::null_mut(),
@@ -368,7 +432,7 @@ impl<'a> HostBuffer<'a> {
     }
 }
 
-impl Drop for HostBuffer<'_> {
+impl Drop for HostBuffer {
     fn drop(&mut self) {
         unsafe {
             if !self.mapped.is_null() {

@@ -1,4 +1,6 @@
+mod frame;
 mod vulkan;
+pub use frame::{compose_cpu, Layer, Rect, Surface, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH};
 pub use vulkan::Vulkan;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
