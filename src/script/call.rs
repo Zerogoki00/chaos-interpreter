@@ -2,7 +2,7 @@ use super::expression::{variable, Value, Variables};
 use super::source::{quoted_text, space, width};
 use super::vm::Action;
 use super::Frame;
-use crate::scene::{ColorArgs, Scene};
+use crate::scene::{ColorArgs, FadeArgs, Scene};
 use crate::vfs::display_bytes;
 use anyhow::{bail, ensure, Context, Result};
 
@@ -126,6 +126,19 @@ pub(super) fn dispatch_native(
             })
     };
     match name {
+        b"Fade" => {
+            let args = FadeArgs {
+                target: token(true).unwrap_or_default(),
+                duration: token(false),
+                opacity: token(false),
+                ease: token(false),
+                wait: token(false),
+            };
+            if let Some(scene) = scene {
+                scene.fade(&args)?;
+            }
+            Ok(Action::Fade(args))
+        }
         b"CreateColor" => {
             let args = ColorArgs {
                 name: token(true).unwrap_or_default(),

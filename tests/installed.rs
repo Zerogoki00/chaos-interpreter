@@ -19,6 +19,16 @@ fn native_call_fields(action: &Action) -> String {
             "\tCreateColor\t{}",
             args.operands().map(display_bytes).join("\t")
         ),
+        Action::Fade(args) => format!(
+            "\tFade\t{}\t{}",
+            display_bytes(&args.target),
+            args.parameters()
+                .into_iter()
+                .flatten()
+                .map(display_bytes)
+                .collect::<Vec<_>>()
+                .join("\t")
+        ),
         Action::CreateSound {
             name,
             category,
@@ -63,7 +73,7 @@ fn native_call_fields(action: &Action) -> String {
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn boot_dispatch_and_scene_match_x86_through_the_load_box_rectangles() -> Result<()> {
+fn boot_dispatch_and_scene_match_x86_through_the_load_box_fades_and_locks() -> Result<()> {
     let root = game_dir();
     let vfs = Vfs::mount(&root)?;
     let ctx = ScriptContext::boot(&vfs)?;
@@ -125,7 +135,24 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_rectangles() -> Result
                     assert_eq!(sound.loop_points_ms, Some((2981, 43832)));
                     assert!(sounds.get(b"CH01").is_none());
                 }
-                if let Action::Request { target, .. } = &step.action {
+                if ctx.frame(step.frame).name == b"LoadBox" {
+                    // Native state on return from each statement, including wait=true at 1276.
+                    let expected = match step.pc {
+                        1214 => Some([(255, false), (255, false)]),
+                        1244 => Some([(0, false), (255, false)]),
+                        1276 => Some([(0, false), (0, false)]),
+                        1307 => Some([(0, true), (0, false)]),
+                        1333 => Some([(0, true), (0, true)]),
+                        _ => None,
+                    };
+                    if let Some(expected) = expected {
+                        let actual = [b"@box11", b"@box12"].map(|target| {
+                            let rect = vm.scene().unwrap().rectangle(target).unwrap();
+                            (rect.opacity, rect.locked)
+                        });
+                        assert_eq!(actual, expected, "{row}");
+                    }
+                } else if let Action::Request { target, .. } = &step.action {
                     let sound = vm
                         .sounds()
                         .unwrap()
@@ -142,7 +169,7 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_rectangles() -> Result
             Err(e) => {
                 assert!(
                     rows.peek().is_none()
-                        && format!("{e:#}").contains("native handler Fade is pending"),
+                        && format!("{e:#}").contains("native handler LoadFont is pending"),
                     "unexpected stop at {row}: {e:#}"
                 );
                 let (frame, pc) = vm.position().context("lost the calling frame")?;
@@ -157,7 +184,7 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_rectangles() -> Result
     assert_eq!(vm.variables.get(b"$BOX_Init"), Some(&Value::Number(1.)));
     let scene = vm.scene().unwrap();
     assert_eq!(scene.rectangles().len(), 2);
-    // SHA-256 of each original x86 surface's visible BGRA rows at the first Fade.
+    // SHA-256 of each original x86 surface's visible BGRA rows at LoadFont.
     for (rect, (name, y, height, hash)) in scene.rectangles().iter().zip([
         (
             "box11",
@@ -174,10 +201,10 @@ fn boot_dispatch_and_scene_match_x86_through_the_load_box_rectangles() -> Result
     ]) {
         assert_eq!(rect.name, name.as_bytes());
         assert_eq!(rect.alias.as_deref(), Some(name.as_bytes()));
-        assert!(!rect.locked);
+        assert!(rect.locked);
         assert_eq!(
             (rect.priority, rect.x, rect.y, rect.opacity),
-            (20000, 0, y, 255)
+            (20000, 0, y, 0)
         );
         let surface = &rect.surface;
         assert_eq!(

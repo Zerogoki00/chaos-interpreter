@@ -3,7 +3,7 @@ use super::expression::{evaluate, variable};
 pub use super::expression::{Value, Variables};
 use super::source::{closing_brace, comment, space, spaces, width};
 use super::{FrameId, Kind, ScriptContext};
-use crate::scene::{ColorArgs, Scene};
+use crate::scene::{ColorArgs, FadeArgs, Scene};
 use crate::sound::Sounds;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
@@ -17,6 +17,7 @@ pub enum Action {
     Return,
     Skip,
     CreateColor(ColorArgs),
+    Fade(FadeArgs),
     CreateSound {
         name: Vec<u8>,
         category: Vec<u8>,

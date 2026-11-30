@@ -136,6 +136,13 @@ fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Result<
                         "CreateColor({name:?}, {priority}, {x}, {y}, {width}, {height}, {color})"
                     )
                 }
+                Action::Fade(args) => {
+                    let mut operands = vec![format!("{:?}", display_bytes(&args.target))];
+                    for value in args.parameters().into_iter().flatten() {
+                        operands.push(display_bytes(value).into_owned());
+                    }
+                    format!("Fade({})", operands.join(", "))
+                }
                 Action::CreateSound {
                     name,
                     category,

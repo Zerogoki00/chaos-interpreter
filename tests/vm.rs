@@ -266,11 +266,12 @@ chapter main {
 
 #[test]
 fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
-    let ctx = context(b"\nchapter main { Fade(\"object\", 0, 0); }\n")?;
+    let ctx = context(b"\nchapter main { LoadFont(\"font\"); }\n")?;
     let mut vm = Vm::new(&ctx);
     let message = format!("{:#}", vm.step().unwrap_err());
     assert!(
-        message.contains("test.nss / main at byte 16") && message.contains("native handler Fade")
+        message.contains("test.nss / main at byte 16")
+            && message.contains("native handler LoadFont")
     );
     Ok(())
 }
@@ -542,6 +543,105 @@ chapter main {{
         assert_eq!(scene.rectangle(b"@box11").unwrap().name, b"box11");
         assert_eq!(scene.sounds().get(b"@box12").unwrap().name, b"box12");
         assert!(vm.variables.get(b"$done").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn instant_fades_apply_to_each_matching_sprite_before_the_caller_resumes() -> Result<()> {
+    let ctx = context(
+        br##"
+chapter main {
+    CreateColor("a", 0, 0, 0, 8, 2, #abcd);
+    CreateColor("b", 0, 0, 0, 8, 2, WHITE);
+    CreateSound("audio", SILENT, "unused");
+    Request("a", Lock);
+    SetAlias("@", "group");
+    $level=500;
+    Fade("a", 0, $level, null, false);
+    Fade("@group", 0, @-200, ignored, TrUe);
+    Fade("a", 0ms, 1600tail);
+    Fade("a", 25, 1000);
+    Fade("b", 0, "500");
+    Fade("audio", 0);
+    Fade("missing", 0);
+    Fade();
+    $done=1;
+}
+"##,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut snapshots = Vec::new();
+    while let Some(step) = vm.step()? {
+        if let Action::Fade(_) = &step.action {
+            let scene = vm.scene().unwrap();
+            snapshots.push([b"a", b"b"].map(|name| scene.rectangle(name).unwrap().opacity));
+        }
+    }
+    assert_eq!(
+        snapshots,
+        [
+            [127, 255],
+            [75, 204],
+            [255, 204],
+            [255, 204],
+            [255, 0],
+            [255, 0],
+            [255, 0],
+            [255, 0]
+        ]
+    );
+    let scene = vm.scene().unwrap();
+    let a = scene.rectangle(b"a").unwrap();
+    assert!(a.locked);
+    assert_eq!(a.surface.argb, 0xddaabbcc);
+    assert_eq!(scene.sounds().get(b"audio").unwrap().volume, 1000);
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.)));
+    Ok(())
+}
+
+#[test]
+fn pending_fades_preserve_the_call_site_and_scene_on_retry() -> Result<()> {
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    for (args, diagnostic) in [
+        (r#""@", 25, 1000, null, false"#, "timed Fade"),
+        ("\"a\", \x0b25, 0", "timed Fade"),
+        (r#""@", 0, 0, null, +1"#, "Fade wait"),
+        (r#""missing", 10, 0, null, true"#, "Fade wait"),
+        (r#""@", 0, @$delta"#, "relative Fade variable"),
+        (r#""*", 0, 0"#, "wildcard selection"),
+        (r#""a""#, "missing Fade argument 2"),
+        (r#""a", 0"#, "missing Fade argument 3"),
+    ] {
+        let script = format!(
+            r#"
+chapter main {{
+                CreateColor("a", 0, 0, 0, 4, 1, WHITE);
+                CreateColor("b", 0, 0, 0, 4, 1, BLACK);
+                Fade("b", 0, {half});
+                Fade({args});
+                $done=1;
+            }}"#,
+            half = "\x0b500"
+        );
+        let ctx = context(script.as_bytes())?;
+        let mut vm = Vm::with_vfs(&ctx, &vfs);
+        for _ in 0..3 {
+            vm.step()?.unwrap();
+        }
+        let pc = script.rfind("Fade(").unwrap();
+        for _ in 0..2 {
+            let err = format!("{:#}", vm.step().unwrap_err());
+            assert!(err.contains(diagnostic), "{err}");
+            assert_eq!(vm.position().unwrap().1, pc);
+            let scene = vm.scene().unwrap();
+            assert_eq!(scene.rectangle(b"a").unwrap().opacity, 255);
+            assert_eq!(scene.rectangle(b"b").unwrap().opacity, 127);
+            assert!(vm.variables.get(b"$done").is_none());
+        }
     }
     Ok(())
 }

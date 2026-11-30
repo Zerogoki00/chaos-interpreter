@@ -1,3 +1,4 @@
+use super::{decimal, integer_token};
 use anyhow::{bail, ensure, Result};
 
 /// Operands after NSS argument binding. Only the object name uses string mode.
@@ -77,31 +78,6 @@ pub struct ColorRect {
     pub y: i32,
     pub surface: SolidSurface,
     pub opacity: u8,
-}
-
-// The x86 reader validates all bytes, then atol consumes only the signed decimal prefix.
-fn integer_token(s: &[u8]) -> Option<i32> {
-    (!s.is_empty()
-        && s.iter()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-')))
-    .then(|| decimal(s))
-}
-
-fn decimal(s: &[u8]) -> i32 {
-    let s = s.trim_ascii_start();
-    let negative = s.starts_with(b"-");
-    let digits = s
-        .strip_prefix(b"-")
-        .or_else(|| s.strip_prefix(b"+"))
-        .unwrap_or(s);
-    let mut result = 0i32;
-    for &c in digits.iter().take_while(|c| c.is_ascii_digit()) {
-        let digit = i32::from(c - b'0');
-        result = result
-            .saturating_mul(10)
-            .saturating_add(if negative { -digit } else { digit });
-    }
-    result
 }
 
 #[derive(Clone, Copy)]

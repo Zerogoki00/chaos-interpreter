@@ -1,9 +1,11 @@
 mod color;
+mod fade;
 
 use crate::sound::Sounds;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
 pub use color::{ColorArgs, ColorRect, SolidSurface};
+pub use fade::FadeArgs;
 
 pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -> bool {
     match target.strip_prefix(b"@") {
@@ -201,4 +203,32 @@ pub(crate) fn exact_target(target: &[u8]) -> Result<()> {
         display_bytes(target)
     );
     Ok(())
+}
+
+// The native integer-token check accepts signs anywhere. Its caller then uses atol.
+fn integer_token(s: &[u8]) -> Option<i32> {
+    (!s.is_empty()
+        && s.iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-')))
+    .then(|| decimal(s))
+}
+
+fn decimal(mut s: &[u8]) -> i32 {
+    // The CRT also treats vertical tab as leading whitespace.
+    while let Some((b' ' | b'\t'..=b'\r', rest)) = s.split_first() {
+        s = rest;
+    }
+    let negative = s.starts_with(b"-");
+    let digits = s
+        .strip_prefix(b"-")
+        .or_else(|| s.strip_prefix(b"+"))
+        .unwrap_or(s);
+    let mut result = 0i32;
+    for &c in digits.iter().take_while(|c| c.is_ascii_digit()) {
+        let digit = i32::from(c - b'0');
+        result = result
+            .saturating_mul(10)
+            .saturating_add(if negative { -digit } else { digit });
+    }
+    result
 }

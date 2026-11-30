@@ -279,4 +279,8 @@ slot	frame	byte_pc	native_call_and_arguments_if_captured
 1	LoadBox	1126	CreateColor	box12	20000	0	470	800	130	"BLACK"
 1	LoadBox	1184	SetAlias	box11	box11
 1	LoadBox	1214	SetAlias	box12	box12
-1	LoadBox	1244
+1	LoadBox	1244	Fade	box11	0	0	null	false
+1	LoadBox	1276	Fade	box12	0	0	null	true
+1	LoadBox	1307	Request	box11	Lock
+1	LoadBox	1333	Request	box12	Lock
+1	LoadBox	1361
