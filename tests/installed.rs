@@ -83,13 +83,13 @@ fn native_call_fields(action: &Action) -> String {
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn fresh_boot_matches_x86_through_the_two_jpeg_logos() -> Result<()> {
+fn fresh_boot_matches_x86_through_the_four_logo_textures() -> Result<()> {
     compare_boot(None)
 }
 
 #[test]
 #[ignore = "requires the analyzed game installation"]
-fn boot_with_saved_play_speed_matches_x86_through_the_two_jpeg_logos() -> Result<()> {
+fn boot_with_saved_play_speed_matches_x86_through_the_four_logo_textures() -> Result<()> {
     compare_boot(Some((1., 7.)))
 }
 
@@ -108,19 +108,33 @@ fn assert_play_speeds(vm: &Vm<'_>, backup: Option<f64>, speed: Option<f64>) {
     }
 }
 
-fn check_boot_logo_jpegs(scene: &Scene<'_>, root: &Path) -> Result<()> {
-    assert_eq!(scene.textures().len(), 2);
+fn check_boot_logo_textures(scene: &Scene<'_>, root: &Path) -> Result<()> {
+    assert_eq!(scene.textures().len(), 4);
     // Hash all visible BGRA bytes from the registered x86 sprite surfaces.
-    for (name, source, pixels_sha256) in [
+    for (name, source, has_alpha, pixels_sha256) in [
         (
             "タイトルニトロプラス",
             "cg/sys/title/boot_nitroplus.jpg",
+            false,
             "a4d8ec4516354aec3557dea6ffaa1cb4443b9f94515044087084bdad240fc278",
         ),
         (
             "タイトル5GK",
             "cg/sys/title/boot_5gk.jpg",
+            false,
             "830812390dd31f1141066b5e8f23b0437e665491526e792d8c8715d6df5a2d86",
+        ),
+        (
+            "タイトルCW",
+            "cg/sys/title/boot_CW.png",
+            true,
+            "bb73c5fd5c0f0a603525c15d1b6352bbe65b703cd24b3e70f90bf877719a3388",
+        ),
+        (
+            "タイトル注意事項",
+            "cg/sys/title/注意事項.jpg",
+            false,
+            "830cff181c047b3d325141877a6c327e0a94eac80762769d5a7ae8ed551b27ca",
         ),
     ] {
         let guest_name = guest_bytes(name)?;
@@ -144,7 +158,7 @@ fn check_boot_logo_jpegs(scene: &Scene<'_>, root: &Path) -> Result<()> {
             (surface.width, surface.height, surface.stride),
             (800, 600, 3200)
         );
-        assert!(!surface.has_alpha);
+        assert_eq!(surface.has_alpha, has_alpha, "{name}");
         assert_eq!(surface.pixels.len(), 600 * 3200);
         assert_eq!(
             format!("{:x}", Sha256::digest(&surface.pixels)),
@@ -335,7 +349,7 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
                 assert!(rows.peek().is_none(), "unexpected stop at {row}: {e:#}");
                 assert_eq!(
                     e.root_cause().to_string(),
-                    "PNG texture decoding is pending",
+                    r#"scene hierarchy and wildcard selection are pending for "タイトル*""#,
                     "{row}"
                 );
                 let (frame, pc) = vm.position().context("lost the calling frame")?;
@@ -366,7 +380,7 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
         );
     }
     let scene = vm.scene().unwrap();
-    check_boot_logo_jpegs(scene, &root)?;
+    check_boot_logo_textures(scene, &root)?;
     assert!(scene.font(&font_name).unwrap().locked);
     assert_eq!(scene.rectangles().len(), 3);
     // Native scene and SHA-256 of each rectangle's visible BGRA rows at the first PNG.

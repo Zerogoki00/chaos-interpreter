@@ -690,7 +690,7 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
     for (source, reason) in [
         ("SCREEN", "SCREEN capture is pending"),
         ("VIDEO", "VIDEO capture is pending"),
-        ("png", "PNG texture decoding is pending"),
+        ("png", "reading PNG header"),
         ("bmp", "BMP texture decoding is pending"),
         ("npsi", "NPSI texture decoding is pending"),
         ("truncated", "reading JPEG header"),

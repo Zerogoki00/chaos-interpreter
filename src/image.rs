@@ -1,3 +1,5 @@
+mod png;
+
 use anyhow::{bail, ensure, Context, Result};
 use turbojpeg::{Colorspace, Decompressor, Image, PixelFormat};
 
@@ -13,6 +15,30 @@ pub struct ImageSurface {
     pub has_alpha: bool,
 }
 
+impl ImageSurface {
+    fn allocate(width: i32, height: i32, backing_width: i64, has_alpha: bool) -> Result<Self> {
+        // The native allocator reserves two guard rows and adds up to 127 bytes of padding.
+        ensure!(
+            backing_width * (i64::from(height) + 2) <= (i64::from(u32::MAX) - 127) / 4,
+            "image surface exceeds the native address space"
+        );
+        let stride = width as usize * 4;
+        let len = stride * height as usize;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(len)
+            .context("allocating image surface")?;
+        pixels.resize(len, 0);
+        Ok(Self {
+            width,
+            height,
+            stride,
+            pixels,
+            has_alpha,
+        })
+    }
+}
+
 /// A file that none of the native image readers recognize has no surface.
 pub(crate) fn decode_image(bytes: &[u8]) -> Result<Option<ImageSurface>> {
     if bytes.starts_with(b"NPSI\xc4\xbb\xf2\xf1") {
@@ -23,7 +49,7 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Result<Option<ImageSurface>> {
         return decode_jpeg(bytes).map(Some);
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        bail!("PNG texture decoding is pending");
+        return png::decode(bytes);
     }
     if bytes.starts_with(b"BM") {
         bail!("BMP texture decoding is pending");
@@ -45,40 +71,23 @@ fn decode_jpeg(bytes: &[u8]) -> Result<ImageSurface> {
     );
     let width = i32::try_from(header.width)?;
     let height = i32::try_from(header.height)?;
-    // The x86 allocator reserves two guard rows, aligns their width to four pixels,
-    // and adds up to 127 bytes of padding. The JPEG reader itself writes packed rows.
+    // The JPEG reader writes packed rows into an allocation rounded to four pixels.
     let padded_width = (i64::from(width) + 3) & !3;
-    ensure!(
-        padded_width * (i64::from(height) + 2) <= (i64::from(u32::MAX) - 127) / 4,
-        "JPEG surface exceeds the native address space"
-    );
-    let stride = header.width * 4;
-    let len = stride * header.height;
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(len)
-        .context("allocating JPEG surface")?;
-    pixels.resize(len, 0);
+    let mut surface = ImageSurface::allocate(width, height, padded_width, false)?;
     // TurboJPEG's accurate integer IDCT and fancy chroma upsampling match IJG 6b.
     decoder
         .decompress(
             bytes,
             Image {
-                pixels: &mut pixels,
+                pixels: &mut surface.pixels,
                 width: header.width,
                 height: header.height,
-                pitch: stride,
+                pitch: surface.stride,
                 format: PixelFormat::BGRA,
             },
         )
         .context("decoding JPEG pixels")?;
-    Ok(ImageSurface {
-        width,
-        height,
-        stride,
-        pixels,
-        has_alpha: false,
-    })
+    Ok(surface)
 }
 
 #[cfg(test)]
