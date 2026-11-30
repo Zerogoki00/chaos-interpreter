@@ -1,9 +1,14 @@
-use super::super::{frame::visible_draws, Layer, Surface, FRAME_BYTES};
+use super::super::{
+    frame::{sample_coordinate, visible_draws},
+    Layer, Rect, Surface, FRAME_BYTES,
+};
+use crate::render::{FRAME_HEIGHT, FRAME_WIDTH};
 use anyhow::{ensure, Context, Result};
+use ash::{vk, Device};
 use std::{collections::HashMap, ptr};
 
-// Matches the scalar word layout of Scene and readDraw in shaders/scene.comp.
-const RECORD_WORDS: u32 = 11;
+// Each draw has bounds, three surface descriptors, mode/opacity/alpha and transition data.
+const RECORD_WORDS: u32 = 21;
 pub(super) const FRAME_OFFSET: usize = 8;
 const DATA_OFFSET: usize = FRAME_OFFSET + FRAME_BYTES;
 
@@ -14,11 +19,43 @@ struct Image<'a> {
     stride: usize,
 }
 
+struct Images<'a> {
+    rows: Vec<Image<'a>>,
+    offsets: HashMap<(*const u8, u32, u32, usize), u32>,
+    end: u32,
+    limit: u32,
+}
+
+impl<'a> Images<'a> {
+    fn insert(&mut self, image: Image<'a>) -> Result<u32> {
+        let key = (
+            image.pixels.as_ptr(),
+            image.width,
+            image.height,
+            image.stride,
+        );
+        if let Some(&offset) = self.offsets.get(&key) {
+            return Ok(offset);
+        }
+        let offset = self.end;
+        self.end = image
+            .width
+            .checked_mul(image.height)
+            .and_then(|size| offset.checked_add(size))
+            .filter(|&end| end <= self.limit)
+            .context("scene exceeds storage buffer limit")?;
+        self.offsets.insert(key, offset);
+        self.rows.push(image);
+        Ok(offset)
+    }
+}
+
 pub(super) struct Upload<'a> {
     records: Vec<[u32; RECORD_WORDS as usize]>,
     maps: Vec<u32>,
     images: Vec<Image<'a>>,
     pub bytes: u64,
+    ordered: Vec<u32>,
 }
 
 impl<'a> Upload<'a> {
@@ -29,83 +66,159 @@ impl<'a> Upload<'a> {
             .context("too many scene draws")?;
         let mut maps_end = record_words;
         for d in &draws {
-            if matches!(d.layer.surface, Surface::Bgra { .. }) {
-                maps_end = maps_end
-                    .checked_add(d.right - d.left + d.bottom - d.top)
-                    .context("too many scene coordinates")?;
-            }
+            let surfaces = [
+                Some(d.layer.surface),
+                d.layer.mask.map(|m| m.surface),
+                d.layer.transition.as_ref().map(|t| t.surface),
+            ];
+            let images = surfaces
+                .iter()
+                .filter(|s| matches!(s, Some(Surface::Bgra { .. })))
+                .count() as u32;
+            let coords = (d.right - d.left + d.bottom - d.top) * images;
+            let levels = if d.layer.transition.is_some() { 256 } else { 0 };
+            maps_end = maps_end
+                .checked_add(coords + levels)
+                .context("too many scene coordinates")?;
         }
-        // The final word offset of each region has to fit both a shader uint and
-        // the device's advertised descriptor range.
         let max_words = limit
             .checked_sub(DATA_OFFSET as u32)
             .context("logical frame exceeds storage buffer limit")?
             / 4;
         ensure!(maps_end <= max_words, "scene exceeds storage buffer limit");
-        let mut upload = Self {
-            records: Vec::with_capacity(draws.len()),
-            maps: Vec::with_capacity((maps_end - record_words) as usize),
-            images: Vec::new(),
-            bytes: 0,
+        let mut images = Images {
+            rows: Vec::new(),
+            offsets: HashMap::new(),
+            end: maps_end,
+            limit: max_words,
         };
-        let mut offsets = HashMap::new();
-        let mut end = maps_end;
+        let mut maps = Vec::with_capacity((maps_end - record_words) as usize);
+        let mut records = Vec::with_capacity(draws.len());
+        let mut ordered = Vec::new();
         for d in draws {
-            let (source, x_map, y_map, image) = match d.layer.surface {
-                Surface::Solid(color) => (color, 0, 0, 0),
-                Surface::Bgra {
-                    pixels,
-                    width,
-                    height,
-                    stride,
-                } => {
-                    let key = (pixels.as_ptr(), width, height, stride);
-                    let source = match offsets.get(&key) {
-                        Some(&offset) => offset,
-                        None => {
-                            let offset = end;
-                            end = width
-                                .checked_mul(height)
-                                .and_then(|size| end.checked_add(size))
-                                .filter(|&words| words <= max_words)
-                                .context("scene exceeds storage buffer limit")?;
-                            upload.images.push(Image {
-                                pixels,
-                                width,
-                                height,
-                                stride,
-                            });
-                            offsets.insert(key, offset);
-                            offset
-                        }
-                    };
-                    let x_map = record_words + upload.maps.len() as u32;
-                    upload
-                        .maps
-                        .extend((d.left..d.right).map(|x| d.source_x(x, width)));
-                    let y_map = record_words + upload.maps.len() as u32;
-                    upload
-                        .maps
-                        .extend((d.top..d.bottom).map(|y| d.source_y(y, height) * width));
-                    (source, x_map, y_map, 1)
+            if d.ordered_mask() {
+                ordered.push(records.len() as u32);
+            }
+            let mut descriptor = |source: Option<(Surface<'a>, Rect)>| -> Result<[u32; 4]> {
+                let Some((surface, rect)) = source else {
+                    return Ok([0, 0, 0, 2]);
+                };
+                match surface {
+                    Surface::Solid(color) => Ok([color, 0, 0, 0]),
+                    Surface::Bgra {
+                        pixels,
+                        width,
+                        height,
+                        stride,
+                    } => {
+                        let base = images.insert(Image {
+                            pixels,
+                            width,
+                            height,
+                            stride,
+                        })?;
+                        let x_map = record_words + maps.len() as u32;
+                        maps.extend(
+                            (d.left..d.right)
+                                .map(|x| sample_coordinate(x, rect.x, rect.width, width)),
+                        );
+                        let y_map = record_words + maps.len() as u32;
+                        maps.extend(
+                            (d.top..d.bottom)
+                                .map(|y| sample_coordinate(y, rect.y, rect.height, height) * width),
+                        );
+                        Ok([base, x_map, y_map, 1])
+                    }
                 }
             };
-            upload.records.push([
-                d.left,
-                d.top,
-                d.right,
-                d.bottom,
-                source,
-                x_map,
-                y_map,
-                image,
+            let source = descriptor(Some((d.layer.surface, d.layer.destination)))?;
+            let mask = descriptor(d.layer.mask.map(|m| (m.surface, m.destination)))?;
+            let transition = descriptor(
+                d.layer
+                    .transition
+                    .as_ref()
+                    .map(|t| (t.surface, d.layer.destination)),
+            )?;
+            let mut record = [0; RECORD_WORDS as usize];
+            record[..4].copy_from_slice(&[d.left, d.top, d.right, d.bottom]);
+            record[4..8].copy_from_slice(&source);
+            record[8..12].copy_from_slice(&mask);
+            record[12..16].copy_from_slice(&transition);
+            let levels = if let Some(t) = &d.layer.transition {
+                let offset = record_words + maps.len() as u32;
+                maps.extend(t.levels.iter().map(|&v| u32::from(v)));
+                offset
+            } else {
+                0
+            };
+            record[16..].copy_from_slice(&[
                 d.layer.mode as u32,
                 d.layer.opacity.into(),
                 d.layer.has_alpha.into(),
+                levels,
+                d.unscaled_x().into(),
             ]);
+            records.push(record);
         }
-        upload.bytes = DATA_OFFSET as u64 + u64::from(end) * 4;
-        Ok(upload)
+        let bytes = DATA_OFFSET as u64 + u64::from(images.end) * 4;
+        Ok(Self {
+            records,
+            maps,
+            images: images.rows,
+            ordered,
+            bytes,
+        })
+    }
+
+    /// Each regular range stays pixel-parallel. Only the native MMX carry path needs
+    /// to see the complete output of earlier layers and walk its covered pairs in order.
+    pub unsafe fn dispatch(
+        &self,
+        device: &Device,
+        cmd: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+    ) {
+        let stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+        let mut first_pass = true;
+        let mut pass = |first: u32, end: u32, ordered: bool| unsafe {
+            if !first_pass {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    stage,
+                    stage,
+                    vk::DependencyFlags::empty(),
+                    &barrier,
+                    &[],
+                    &[],
+                );
+            }
+            first_pass = false;
+            let params = [first, end, u32::from(ordered)];
+            let bytes = std::slice::from_raw_parts(params.as_ptr().cast(), 12);
+            device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+            let (x, y) = if ordered {
+                (1, 1)
+            } else {
+                (FRAME_WIDTH.div_ceil(8), FRAME_HEIGHT.div_ceil(8))
+            };
+            device.cmd_dispatch(cmd, x, y, 1);
+        };
+        let mut start = 0;
+        for &index in &self.ordered {
+            // An empty first range clears the framebuffer when the first draw needs the carry.
+            if start == 0 || start < index {
+                pass(start, index, false);
+            }
+            pass(index, index + 1, true);
+            start = index + 1;
+        }
+        let end = self.records.len() as u32;
+        if start == 0 || start < end {
+            pass(start, end, false);
+        }
     }
 
     /// The mapped buffer must have at least self.bytes writable bytes and no GPU users.

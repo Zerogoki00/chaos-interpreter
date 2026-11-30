@@ -1,9 +1,9 @@
 mod pixels;
+mod player;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nss_emulator::render::Vulkan;
-use nss_emulator::script::vm::{Action, Vm};
 use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,14 @@ struct Cli {
 enum Command {
     /// Load the configured NSS entry and list its file slots and frames.
     Boot,
-    /// Execute NSS until an unsupported operation, the step limit, or the end of the script.
+    /// Open an interactive Vulkan window and run the configured game.
+    #[cfg(target_os = "linux")]
+    Play {
+        /// Print guest instructions and selected cases at their source byte offsets.
+        #[arg(long)]
+        trace: bool,
+    },
+    /// Execute NSS with a virtual clock until input, the step limit, or script end.
     Run {
         /// Maximum number of semantic steps.
         #[arg(long, default_value_t = 10000)]
@@ -50,7 +57,13 @@ fn main() -> Result<()> {
         Command::Run { steps, trace } => {
             let vfs = Vfs::mount(&cli.game_dir)?;
             let context = ScriptContext::boot(&vfs)?;
-            run(&context, &vfs, steps, trace)?;
+            player::run(&context, &vfs, steps, trace)?;
+        }
+        #[cfg(target_os = "linux")]
+        Command::Play { trace } => {
+            let vfs = Vfs::mount(&cli.game_dir)?;
+            let context = ScriptContext::boot(&vfs)?;
+            player::play(&context, &vfs, trace)?;
         }
         Command::VerifyPixels { cpu_only } => {
             let capture = pixels::NativePixels::load()?;
@@ -103,118 +116,6 @@ fn main() -> Result<()> {
                 Sha256::digest(&bytes)
             );
         }
-    }
-    Ok(())
-}
-
-fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Result<()> {
-    let mut vm = Vm::with_vfs(context, vfs);
-    for _ in 0..limit {
-        let Some(step) = vm.step()? else { break };
-        if trace {
-            let name = display_bytes(&context.frame(step.frame).name);
-            let path = display_bytes(&context.files[step.frame.slot].path);
-            let effect = match step.action {
-                Action::Assign(key, value) => format!("{} = {value}", display_bytes(&key)),
-                Action::Call(callee) => {
-                    format!("call {}", display_bytes(&context.frame(callee).name))
-                }
-                Action::Branch(taken) => format!("branch {taken}"),
-                Action::Return => "return".into(),
-                Action::Skip => "skip".into(),
-                Action::Request { target, verb } => {
-                    format!(
-                        "Request({:?}, {:?})",
-                        display_bytes(&target),
-                        display_bytes(&verb)
-                    )
-                }
-                Action::CreateColor(args) => {
-                    let [name, priority, x, y, width, height, color] =
-                        args.operands().map(display_bytes);
-                    format!(
-                        "CreateColor({name:?}, {priority}, {x}, {y}, {width}, {height}, {color})"
-                    )
-                }
-                Action::CreateTexture(args) => {
-                    let [name, priority, x, y, image] = args.operands().map(display_bytes);
-                    format!("CreateTexture({name:?}, {priority}, {x}, {y}, {image:?})")
-                }
-                Action::LoadFont(args) => {
-                    let [name, face, size, fill, outline, weight, direction, roster] =
-                        args.operands().map(display_bytes);
-                    format!("LoadFont({name:?}, {face:?}, {size}, {fill}, {outline}, {weight}, {direction}, {roster:?})")
-                }
-                Action::Fade(args) => {
-                    let mut operands = vec![format!("{:?}", display_bytes(&args.target))];
-                    for value in args.parameters().into_iter().flatten() {
-                        operands.push(display_bytes(value).into_owned());
-                    }
-                    format!("Fade({})", operands.join(", "))
-                }
-                Action::CreateSound {
-                    name,
-                    category,
-                    path,
-                } => {
-                    let source = match vm.sounds().and_then(|sounds| sounds.get(&name)) {
-                        Some(sound) => sound
-                            .asset
-                            .as_ref()
-                            .map_or_else(|| "silent".into(), ToString::to_string),
-                        None => "no object".into(),
-                    };
-                    format!(
-                        "CreateSound({:?}, {}, {:?})  object source: {source}",
-                        display_bytes(&name),
-                        display_bytes(&category),
-                        display_bytes(&path)
-                    )
-                }
-                Action::SetVolume {
-                    target,
-                    duration_ms,
-                    volume,
-                    ease,
-                } => {
-                    let ease = ease
-                        .as_deref()
-                        .map(|value| format!(", {}", display_bytes(value)))
-                        .unwrap_or_default();
-                    format!(
-                        "SetVolume({:?}, {duration_ms}, {volume}{ease})",
-                        display_bytes(&target)
-                    )
-                }
-                Action::SetAlias { target, alias } => {
-                    format!(
-                        "SetAlias({:?}, {:?})",
-                        display_bytes(&target),
-                        display_bytes(&alias)
-                    )
-                }
-                Action::SetLoopPoint {
-                    target,
-                    start_ms,
-                    end_ms,
-                } => {
-                    format!(
-                        "SetLoopPoint({:?}, {start_ms}, {end_ms})",
-                        display_bytes(&target)
-                    )
-                }
-            };
-            println!("{path} / {name} @{}  {effect}", step.pc);
-        }
-    }
-    if let Some((id, pc)) = vm.position() {
-        println!(
-            "Paused after {limit} steps in {} / {} at byte {pc}.",
-            display_bytes(&context.files[id.slot].path),
-            display_bytes(&context.frame(id).name)
-        );
-    } else {
-        println!("NSS execution complete.");
     }
     Ok(())
 }

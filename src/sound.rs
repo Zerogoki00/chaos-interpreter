@@ -1,4 +1,8 @@
-use crate::scene::{exact_target, matches_target};
+use crate::scene::{
+    exact_target, matches_target,
+    time::{Ease, Tween},
+    Kind, Node,
+};
 use crate::vfs::{Asset, Vfs};
 use anyhow::{ensure, Result};
 
@@ -27,20 +31,34 @@ impl Category {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Playback {
+    Stopped,
+    Playing,
+    Paused,
+}
+
 pub struct Sound<'a> {
-    pub name: Vec<u8>,
-    pub alias: Option<Vec<u8>>,
-    /// A locked scene object survives a same-name creation.
-    pub locked: bool,
+    pub(crate) node: crate::scene::Node,
     pub category: Category,
     pub asset: Option<Asset<'a>>,
     pub volume: i32,
     pub loop_points_ms: Option<(i32, i32)>,
+    pub playback: Playback,
+    pub looping: bool,
+    pub disused: bool,
+    volume_action: Option<Tween<1>>,
 }
 
 impl Sound<'_> {
     fn matches(&self, target: &[u8]) -> bool {
         matches_target(&self.name, self.alias.as_deref(), target)
+    }
+    pub(crate) fn set_volume(&mut self, now: u64, duration: i32, volume: i32, ease: Ease) {
+        self.volume_action = Tween::new(now, duration, [self.volume], [volume], ease);
+        if self.volume_action.is_none() {
+            self.volume = volume;
+        }
     }
 }
 
@@ -65,12 +83,6 @@ impl<'a> Sounds<'a> {
     /// Look up the first matching sound in creation order.
     pub fn get(&self, target: &[u8]) -> Option<&Sound<'a>> {
         self.objects.iter().find(|sound| sound.matches(target))
-    }
-
-    fn matching_mut<'s>(&'s mut self, target: &'s [u8]) -> impl Iterator<Item = &'s mut Sound<'a>> {
-        self.objects
-            .iter_mut()
-            .filter(move |sound| sound.matches(target))
     }
 
     fn find_asset(&self, path: &[u8]) -> Result<Option<Asset<'a>>> {
@@ -112,9 +124,11 @@ impl<'a> Sounds<'a> {
             Some(asset)
         };
         Ok(Some(Sound {
-            name: name.into(),
-            alias: None,
-            locked: false,
+            node: Node::new(name, Kind::Sound, 0, 0, 0),
+            playback: Playback::Stopped,
+            looping: false,
+            disused: false,
+            volume_action: None,
             category,
             asset,
             volume: 1000,
@@ -122,33 +136,18 @@ impl<'a> Sounds<'a> {
         }))
     }
 
-    pub(crate) fn set_volume(
-        &mut self,
-        target: &[u8],
-        duration_ms: i32,
-        volume: i32,
-    ) -> Result<()> {
-        exact_target(target)?;
-        for sound in self.matching_mut(target) {
-            ensure!(
-                duration_ms == 0,
-                "timed SetVolume is pending ({duration_ms} ms)"
-            );
-            sound.volume = volume;
+    pub(crate) fn advance_to(&mut self, now: u64) {
+        for sound in &mut self.objects {
+            if let Some([v]) = Tween::advance(&mut sound.volume_action, now) {
+                sound.volume = v;
+            }
         }
-        Ok(())
     }
+}
 
-    pub(crate) fn set_loop_point(
-        &mut self,
-        target: &[u8],
-        start_ms: i32,
-        end_ms: i32,
-    ) -> Result<()> {
-        exact_target(target)?;
-        for sound in self.matching_mut(target) {
-            sound.loop_points_ms = Some((start_ms, end_ms));
-        }
-        Ok(())
+impl std::ops::Deref for Sound<'_> {
+    type Target = crate::scene::Node;
+    fn deref(&self) -> &Self::Target {
+        &self.node
     }
 }

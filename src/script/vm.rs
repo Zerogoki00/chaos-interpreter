@@ -1,3 +1,6 @@
+mod scheduler;
+mod select;
+
 use super::call::{argument, arguments, dispatch_native, formal_value, native, unquoted};
 use super::expression::{assign, test_condition, variable};
 pub use super::expression::{Value, Variables};
@@ -7,6 +10,7 @@ use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene, TextureArgs};
 use crate::sound::Sounds;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
+use scheduler::{Process, Wait};
 use std::collections::HashMap;
 
 #[derive(Debug, PartialEq)]
@@ -16,6 +20,12 @@ pub enum Action {
     Call(FrameId),
     Return,
     Skip,
+    Command {
+        name: Vec<u8>,
+        args: Vec<Vec<u8>>,
+    },
+    Select,
+    SelectedCase(Vec<u8>),
     CreateColor(ColorArgs),
     CreateTexture(TextureArgs),
     Fade(FadeArgs),
@@ -58,12 +68,30 @@ struct Activation {
     pc: usize,
     // The native frame has one saved while condition and one closing brace.
     active_loop: Option<(usize, usize)>,
+    case_exit: Option<(usize, usize)>,
+    selecting: Option<(select::Selection, Vec<u8>)>,
+}
+
+impl Activation {
+    fn new(id: FrameId, pc: usize) -> Self {
+        Self {
+            id,
+            pc,
+            active_loop: None,
+            case_exit: None,
+            selecting: None,
+        }
+    }
 }
 
 pub struct Vm<'a> {
     context: &'a ScriptContext,
-    stack: Vec<Activation>,
+    processes: Vec<Process>,
     locals: HashMap<FrameId, Vec<Vec<u8>>>,
+    running: usize,
+    next_process: usize,
+    now_ms: u64,
+    pointer_position: Option<(i32, i32)>,
     scene: Option<Scene<'a>>,
     pub variables: Variables,
 }
@@ -72,15 +100,14 @@ impl<'a> Vm<'a> {
     /// Inspect script execution, leaving a decoded host call at its source PC.
     pub fn new(context: &'a ScriptContext) -> Self {
         let id = context.entry;
-        let entry = Activation {
-            id,
-            pc: context.frame(id).body,
-            active_loop: None,
-        };
         Self {
             context,
-            stack: vec![entry],
+            processes: vec![Process::new(None, id, context.frame(id).body)],
+            running: 0,
             locals: HashMap::new(),
+            next_process: 0,
+            now_ms: 0,
+            pointer_position: None,
             scene: None,
             variables: Variables::default(),
         }
@@ -103,19 +130,49 @@ impl<'a> Vm<'a> {
     }
 
     pub fn position(&self) -> Option<(FrameId, usize)> {
-        self.stack.last().map(|a| (a.id, a.pc))
+        self.processes[0].stack.last().map(|a| (a.id, a.pc))
     }
 
     pub fn step(&mut self) -> Result<Option<Step>> {
-        let Some(top) = self.stack.last_mut() else {
+        self.apply_process_events()?;
+        self.wake_ready();
+        let count = self.processes.len();
+        let Some(running) = (0..count)
+            .map(|i| (self.next_process + i) % count)
+            .find(|&i| self.processes[i].runnable())
+        else {
             return Ok(None);
         };
+        self.running = running;
+        let result = self.step_current()?;
+        self.apply_process_events()?;
+        self.next_process = (running + 1) % self.processes.len();
+        Ok(Some(result))
+    }
+
+    fn step_current(&mut self) -> Result<Step> {
+        let process = &mut self.processes[self.running];
+        let top = process.stack.last_mut().unwrap();
         let id = top.id;
         let file = &self.context.files[id.slot];
         let frame = &file.frames[id.frame];
         let s = &file.bytes[..=frame.end];
         let pc = loop {
             let p = top.pc;
+            if let Some((selection, _)) = &top.selecting {
+                if p >= selection.close {
+                    top.pc = selection.pc;
+                    top.selecting = None;
+                    continue;
+                }
+            }
+            if let Some((case_end, resume)) = top.case_exit {
+                if p >= case_end {
+                    top.case_exit = None;
+                    top.pc = resume;
+                    continue;
+                }
+            }
             if let Some((condition, end)) = top.active_loop {
                 if p >= end {
                     top.pc = condition;
@@ -124,12 +181,15 @@ impl<'a> Vm<'a> {
                 }
             }
             if p >= frame.end {
-                self.stack.pop();
-                return Ok(Some(Step {
+                process.stack.pop();
+                if process.stack.is_empty() {
+                    process.initializing = false;
+                }
+                return Ok(Step {
                     frame: id,
                     pc: frame.end,
                     action: Action::Return,
-                }));
+                });
             }
             let next = spaces(s, p);
             if next != p {
@@ -153,16 +213,17 @@ impl<'a> Vm<'a> {
                 display_bytes(&frame.name)
             )
         })?;
-        Ok(Some(Step {
+        Ok(Step {
             frame: id,
             pc,
             action,
-        }))
+        })
     }
 
     fn dispatch(&mut self, id: FrameId, pc: usize, s: &[u8]) -> Result<Action> {
         let frame = self.context.frame(id);
-        let top = self.stack.last_mut().unwrap();
+        let process = &mut self.processes[self.running];
+        let top = process.stack.last_mut().unwrap();
         if let Some(&(start, end)) = frame.skips.iter().find(|(start, _)| *start == pc) {
             ensure!(
                 !s[start..].starts_with(b"<"),
@@ -198,12 +259,49 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Action::Branch(taken))
             }
+            b"begin:" => {
+                top.pc = end;
+                if process.initializing && process.stack.len() == 1 && frame.begin == end {
+                    process.initializing = false;
+                    process.wait = Some(Wait::Start);
+                }
+                Ok(Action::Skip)
+            }
+            b"select" => {
+                let selection = select::selection(s, pc, next)?;
+                process.wait = Some(Wait::Choice(selection));
+                if let (Some(point), Some(scene)) = (self.pointer_position, self.scene.as_mut()) {
+                    scene.pointer(Some(point));
+                }
+                Ok(Action::Select)
+            }
+            b"case" => {
+                let locals = self.locals.get(&id).map(Vec::as_slice).unwrap_or_default();
+                let case = select::case(s, next, frame, process, locals, &self.variables)?;
+                let top = process.stack.last_mut().unwrap();
+                if top
+                    .selecting
+                    .as_ref()
+                    .is_some_and(|(_, choice)| *choice == case.name)
+                {
+                    let (selection, _) = top.selecting.take().unwrap();
+                    top.case_exit = Some((case.close, selection.close + 1));
+                    top.pc = case.body + 1;
+                    Ok(Action::SelectedCase(case.name))
+                } else {
+                    top.pc = case.close + 1;
+                    Ok(Action::Skip)
+                }
+            }
             b"else" => {
                 top.pc = skip_else(s, next)?;
                 Ok(Action::Skip)
             }
             b"return" => {
-                self.stack.pop();
+                process.stack.pop();
+                if process.stack.is_empty() {
+                    process.initializing = false;
+                }
                 Ok(Action::Return)
             }
             b"break" => {
@@ -222,6 +320,7 @@ impl<'a> Vm<'a> {
     fn call(&mut self, caller: FrameId, name: &[u8], s: &[u8], open: usize) -> Result<Action> {
         let (mut args, end) = arguments(s, open)?;
         let source = self.context.frame(caller);
+        let process = &self.processes[self.running];
         let locals = self
             .locals
             .get(&caller)
@@ -231,11 +330,32 @@ impl<'a> Vm<'a> {
             |string_mode, vars: &Variables| argument(&mut args, string_mode, source, locals, vars);
         let resume = end + usize::from(s.get(end) == Some(&b';'));
         if native(name) {
+            let mut index = 0;
             let action = dispatch_native(name, self.scene.as_mut(), |string_mode| {
-                resolve(string_mode, &self.variables).map(|(value, _)| value)
+                let value = resolve(string_mode, &self.variables).map(|(value, _)| {
+                    let is_target = index == 0 && !matches!(name, b"Wait" | b"WaitKey")
+                        || index == 1 && name == b"SetNextFocus";
+                    if is_target {
+                        process.qualify(value)
+                    } else {
+                        value
+                    }
+                });
+                index += 1;
+                value
             })?;
-            if self.scene.is_some() {
-                self.stack.last_mut().unwrap().pc = resume;
+            if let Some(scene) = &mut self.scene {
+                if let Action::Command { name, args } = &action {
+                    match name.as_slice() {
+                        b"Wait" | b"WaitKey" => {}
+                        // The native handler advances without registering an object
+                        // when it cannot find the requested cut or function.
+                        b"CreateProcess"
+                            if Self::process_frame(self.context, &args[4]).is_none() => {}
+                        _ => scene.execute_command(name, args)?,
+                    }
+                }
+                self.finish_command(&action, resume);
             }
             return Ok(action);
         }
@@ -249,7 +369,7 @@ impl<'a> Vm<'a> {
                     let id = FrameId { slot, frame };
                     (f.kind == Kind::Function
                         && f.name == name
-                        && !self.stack.iter().any(|a| a.id == id))
+                        && !self.processes.iter().any(|p| p.busy(id, f.end)))
                     .then_some(id)
                 })
             })
@@ -280,12 +400,9 @@ impl<'a> Vm<'a> {
             }
         }
         self.locals.insert(target, bound);
-        self.stack.last_mut().unwrap().pc = resume;
-        self.stack.push(Activation {
-            id: target,
-            pc: callee.body,
-            active_loop: None,
-        });
+        let process = &mut self.processes[self.running];
+        process.stack.last_mut().unwrap().pc = resume;
+        process.stack.push(Activation::new(target, callee.body));
         Ok(Action::Call(target))
     }
 }

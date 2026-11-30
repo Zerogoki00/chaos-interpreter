@@ -197,6 +197,12 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
     let backup_after_branch = Some(old_speed.unwrap_or(3.));
     let mut rows = rows.into_iter().peekable();
     while let Some(row) = rows.next() {
+        // The last native row records dispatch at the first wildcard Fade,
+        // before it hides the four registered logos.
+        let checkpoint = rows.peek().is_none();
+        if checkpoint {
+            check_boot_logo_textures(vm.scene().unwrap(), &root)?;
+        }
         let result = loop {
             match vm.step() {
                 Ok(Some(step)) if step.action == Action::Return => continue,
@@ -205,7 +211,6 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
         };
         let (frame, pc, fields) = match result {
             Ok(Some(step)) => {
-                assert!(rows.peek().is_some(), "expected boot to stop at {row}");
                 match (ctx.frame(step.frame).name.as_slice(), step.pc) {
                     (b"main", 1030) => assert_play_speeds(&vm, old_backup, old_speed),
                     (b"main", 1212) => {
@@ -343,21 +348,21 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
                         display_bytes(target)
                     );
                 }
-                (step.frame, step.pc, native_call_fields(&step.action))
+                let fields = if checkpoint {
+                    assert!(matches!(step.action, Action::Fade(_)), "{row}");
+                    assert!(vm
+                        .scene()
+                        .unwrap()
+                        .textures()
+                        .iter()
+                        .all(|t| t.opacity == 0));
+                    String::new()
+                } else {
+                    native_call_fields(&step.action)
+                };
+                (step.frame, step.pc, fields)
             }
-            Err(e) => {
-                assert!(rows.peek().is_none(), "unexpected stop at {row}: {e:#}");
-                assert_eq!(
-                    e.root_cause().to_string(),
-                    r#"scene hierarchy and wildcard selection are pending for "タイトル*""#,
-                    "{row}"
-                );
-                let (frame, pc) = vm.position().context("lost the calling frame")?;
-                let retry = vm.step().unwrap_err();
-                assert_eq!(format!("{retry:#}"), format!("{e:#}"));
-                assert_eq!(vm.position(), Some((frame, pc)));
-                (frame, pc, String::new())
-            }
+            Err(e) => return Err(e).with_context(|| format!("native prefix row {row}")),
             Ok(None) => anyhow::bail!("boot ended before {row}"),
         };
         let name = display_bytes(&ctx.frame(frame).name);
@@ -380,7 +385,6 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
         );
     }
     let scene = vm.scene().unwrap();
-    check_boot_logo_textures(scene, &root)?;
     assert!(scene.font(&font_name).unwrap().locked);
     assert_eq!(scene.rectangles().len(), 3);
     // Native scene and SHA-256 of each rectangle's visible BGRA rows at the first PNG.

@@ -2,7 +2,13 @@
 
 A Rust implementation of the NitroplusSystem2.0 engine used by ChäoS;HEAd. Point the runner at an existing game installation. Game assets are read in place.
 
-Linux builds require Rust, pkg-config, and the libjpeg-turbo 3 development files providing the `libturbojpeg` pkg-config module. The executable links to `libturbojpeg.so.0` and loads the Vulkan driver when rendering.
+Linux builds require Rust, pkg-config, SDL3 and libjpeg-turbo 3 development files. To play, start the release binary from this repository with the game directory as its argument. Vulkan uses the installed system driver.
+
+~~~sh
+cargo run --release --locked -- --game-dir .. play
+~~~
+
+The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Add `--trace` after `play` to see guest calls and source locations. Both input paths enter the Start case. At byte 56616 its next texture reads `SCREEN`; the player reports this source location and exits. Screen capture, audible playback and the opening movie are the next steps toward chapter one.
 
 ## Boot and script indexing
 
@@ -22,7 +28,7 @@ cargo run -- --game-dir .. run
 cargo run -- --game-dir .. run --steps 349 --trace
 ~~~
 
-The bootstrap VM runs plain assignments, numeric `+=`, braced conditionals and loops, script function calls, and the scene commands used to set up the boot sounds, rectangles, font and logo textures. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints each step at its source byte offset and shows the resolved asset for each sound.
+The headless runner executes the same script and scene commands as the windowed player. It advances time to the next guest deadline and reports the source location when the foreground script waits for a selection. The VM runs assignments, braced conditionals and loops, functions, process actions and menu choices. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints each step at its source byte offset and shows the resolved asset for each sound.
 
 In the analyzed installation, `CreateSound("CH00", BGM, "sound/bgm/CH00")` resolves to `sound/bgm/ch00.ogg`. Before the caller starts `CH01`, `@CH00` names the same object as `CH00`, its volume is zero, and its loop points are 2,981 and 43,832 ms. Boot locks all 33 sounds by alias, returns to `SystemInit`, sets `$BOX_Init`, and enters `LoadBox`.
 
@@ -32,9 +38,9 @@ In the analyzed installation, `CreateSound("CH00", BGM, "sound/bgm/CH00")` resol
 
 In a fresh run, `#play_speed_plus += 0` creates a numeric zero. The following branch sets the backup to 3. A second reference run starts with `#play_speed_plus = 1` and `#SYSTEM_play_speed = 7` seeded in memory. That branch copies 7 into the backup before boot resets the active speed to 3. The numeric operator consumes one operand. With `$n = 5`, `$n += 2*3` stores 7 and the full expression yields 21. Writing `$n += (2*3)` stores 11. [Expression tests](tests/vm.rs) · [Installed boot test](tests/installed.rs)
 
-Both runs create and fade the black 1280 × 720 title rectangle, then take the uncleared-game path through `TitleCongratulations`. `TitleLogo` loads the Nitroplus, 5GK, CW and warning textures from the game mount. All four register at (0, 0) with priority 100, opacity 255 and an 800 × 600 surface. The CW PNG uses per-pixel alpha. The installed test compares every decoded pixel with the original x86 engine. The next call fades `タイトル*` at byte 11905 of `nss/boot.nss`. The bounded command above shows the 349 completed VM steps in a fresh run, including script returns. [Boot dispatch capture](fixtures/boot_dispatch.tsv) · [Installed comparisons](tests/installed.rs)
+Both runs create and fade the black 1280 × 720 title rectangle, then take the uncleared-game path through `TitleCongratulations`. `TitleLogo` loads the Nitroplus, 5GK, CW and warning textures from the game mount. All four register at (0, 0) with priority 100, opacity 255 and an 800 × 600 surface. The CW PNG uses per-pixel alpha. The installed test compares every decoded pixel with the original x86 engine. The next call fades `タイトル*` at byte 11905 of `nss/boot.nss`. The full run continues through the timed logos and title scene to `TitleSelect` at byte 56158. The bounded command above shows the 349 completed VM steps in a fresh run, including script returns. [Boot dispatch capture](fixtures/boot_dispatch.tsv) · [Installed comparisons](tests/installed.rs)
 
-The headless sound handler tries the supplied path, then the same path with `.wav` and `.ogg`, through the game asset resolver. It stores the resolved file or archive member, an absolute volume, and optional loop points. It applies zero-duration volume changes. Sounds, rectangles, fonts and textures share names, aliases and locks. A bare `@` selects every object without an alias. `Request(target, Lock)` protects an object from a later same-name creation. Volume and alias changes still apply while a sound is locked. `UnLock` allows replacement again. Audio decoding, playback, and timed volume changes are pending.
+The headless sound handler tries the supplied path, then the same path with `.wav` and `.ogg`, through the game asset resolver. It stores the resolved file or archive member, an absolute volume, and optional loop points. The scene clock applies instantaneous and timed volume changes. Sounds, rectangles, fonts and textures share names, aliases and locks. A bare `@` selects every object without an alias. `Request(target, Lock)` protects an object from a later same-name creation. Volume and alias changes still apply while a sound is locked. `UnLock` allows replacement again. Play, stop and loop requests update guest-visible sound state. Audio output requires the future mixer.
 
 The fresh reference trace covers 312 original x86 statement locations through the first wildcard fade and records the bound arguments for 166 completed scene calls. The seeded trace covers 313 locations. Its play-speed branch visits bytes 1343 and 1390 in place of byte 1472. The capture recorded keyword dispatch at `0x45C50E`, supplied heap, clock and event services, followed native frame handoffs, and bypassed read-text tracking and system-property reactions. It used stand-ins for the audio constructor, volume and loop-point calls. The original scene code attached the sounds, assigned aliases and dispatched locks. For the rectangles it ran the original surface fill, sprite registration and fade callback at `0x43F650`. The installed comparison checks rectangle opacity, locks and surface pixel digests. [Boot dispatch capture](fixtures/boot_dispatch.tsv) · [Scene comparisons](tests/installed.rs)
 
@@ -43,6 +49,12 @@ For the font capture, FreeType supplied glyph metrics and grayscale outlines fro
 For the JPEG reference, the original image loader read the installed file bytes through a whole-file callback, decoded them with its built-in IJG decoder and registered each sprite. The surface has tightly packed top-down BGRA rows with opaque alpha bytes. The compositor treats these surfaces as opaque sources. Linux uses libjpeg-turbo's integer decoding. An odd-width synthetic fixture also checks row packing and channel order. [Image decoder](src/image.rs) · [Texture scene state](src/scene/texture.rs)
 
 For noninterlaced PNG color images, the original loader applies the file gamma, preserves palette transparency and rounds odd widths up to the next even pixel. The extra pixel is transparent black. The fixtures cover odd-width RGB, palette alpha, and the installed title logo, copyright, button art and mask. [PNG decoder and comparisons](src/image/png.rs)
+
+## Title reference
+
+The reference comes from the installed x86 game running in a private Wine prefix on an 800 × 600 client surface. A read-only observer recorded the original script locations and scene nodes. The fresh menu contains Start, Load, Config and Exit. A pointer over Start at (110, 88) activates its hover artwork. With the pointer outside the buttons, Down, Down, Up, Up moves focus through Load, Config, Load and Start. Both a click and Return reach `case タイトル開始` at byte 56174 and its first `CreateSE` at byte 56204. At the midpoint of the 5,000 ms mosaic transition, the installed comparison checks all 800 × 600 BGRA pixels against the x86 transition output. The native idle frame has SHA-256 `f1faf1592e13660d4703633fe42ca39a891ab5d19ee5514bd38055f33209dd0d` over its 480,000 top-down RGB pixels. [Installed title comparison](tests/title.rs)
+
+The scheduler uses a monotonic clock in milliseconds. The tests cover source locations, logical pixels and selected animation samples. Exact timing of every original animation tick remains open.
 
 ## Asset lookup
 
@@ -62,7 +74,7 @@ cargo run --release -- verify-pixels
 
 This command exercises the scalar Rust compositor and an offscreen Vulkan compute pipeline on the 9,072 captured normal, additive, and subtractive sprite pixels. Each record retains its scanline partner or odd-tail position. The runner seeds the GPU result words with the inverse of the expected pixels, waits for the dispatch, and compares the readback against the x86 results. Use the --cpu-only flag on machines without a Vulkan driver.
 
-The library also exposes an 800 × 600 frame compositor. Pass an ordered slice of `render::Layer` to `Vulkan::compose` and present the returned top-down BGRA bytes. Layers accept a solid fill or a borrowed BGRA surface, a destination rectangle, a screen-space clip, the source alpha flag, opacity and blend mode. Scaling uses nearest-neighbor sampling. `render::compose_cpu` writes the same frame into a caller-provided buffer. [Frame comparisons](tests/render_frame.rs)
+The library also exposes an 800 × 600 frame compositor. Pass an ordered slice of `render::Layer` to `Vulkan::compose` and present the returned top-down BGRA bytes. Layers carry a solid fill or a borrowed BGRA surface, destination rectangle, screen-space clip, alpha mode, opacity and blend mode. Title flashes use per-channel parent masks. The mosaic transition indexes a 256-entry lookup table with the map’s green channel. An unscaled opaque additive or subtractive mask can carry a result between pixel pairs. The original x86 blitter can also inherit a register value on entry. The emulator initializes that value to zero for reproducible rendering. Scaling uses nearest-neighbor sampling. `render::compose_cpu` writes the same frame into a caller-provided buffer. [Frame comparisons](tests/render_frame.rs)
 
 The backend requests Vulkan 1.1 and loads Vulkan when the GPU path runs. The checked-in SPIR-V keeps the shader compiler out of the normal build. Rebuild and validate both shaders after changing their shared integer blend functions. [Vulkan application version](https://docs.vulkan.org/refpages/latest/refpages/source/VkApplicationInfo.html)
 
@@ -75,15 +87,15 @@ spirv-val --target-env vulkan1.1 shaders/scene.spv
 
 ## Linux window and input
 
-Linux builds use SDL3 development files discoverable through `pkg-config`. The window API accepts tightly packed, top-down 800 × 600 BGRA frames. It uses a Vulkan 1.1 instance and presents through SDL's Vulkan swapchain. Resizing preserves the game aspect ratio and fills the margins with black.
+Linux builds use SDL3 development files discoverable through `pkg-config`. The window API accepts tightly packed, top-down 800 × 600 BGRA frames. It selects a Vulkan 1.1 adapter with graphics and presentation support on the actual window surface and presents through SDL’s swapchain. Resizing preserves the game aspect ratio and fills the margins with black.
 
-`GameWindow::poll_input` returns monotonic elapsed time, pointer movement, primary clicks, keyboard presses and quit requests. Mouse coordinates address the original game pixels. Positions in the margins have no game coordinate. Arrow keys retain their direction, and Return, keypad Enter and Space produce a confirm press. The `run` and verification commands operate headlessly. [Window interface](src/window.rs)
+`GameWindow::poll_input` returns monotonic elapsed time, pointer movement, primary clicks, keyboard presses and quit requests. Mouse coordinates address the original game pixels. Positions in the margins have no game coordinate. Arrow keys follow the script’s focus links and move the pointer to the destination hit sprite. Return, keypad Enter and Space produce a confirm press. The `run` and verification commands operate headlessly. [Window interface](src/window.rs)
 
 ## Testing
 
 ~~~sh
 cargo test
-cargo test --test installed -- --ignored
+cargo test --test installed --test title -- --ignored
 ~~~
 
 The installed tests default to the parent directory. Set the environment variable `NSS_GAME_DIR` to select another installation of the analyzed translation. With that installation and a Vulkan 1.1 device available, `cargo test -- --include-ignored` runs the entire suite.

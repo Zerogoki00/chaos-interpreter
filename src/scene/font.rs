@@ -33,9 +33,7 @@ impl FontArgs {
 
 #[derive(Debug)]
 pub struct Font {
-    pub name: Vec<u8>,
-    pub alias: Option<Vec<u8>>,
-    pub locked: bool,
+    pub(crate) node: crate::scene::Node,
     pub face: Vec<u8>,
     pub size: i32,
     pub fill_rgb: u32,
@@ -80,7 +78,7 @@ impl Scene<'_> {
         );
         let (fill_rgb, _) = read_color(&args.fill, false)?;
         let (outline_rgb, _) = read_color(&args.outline, false)?;
-        if self.locked(&args.name) {
+        if !self.can_create(&args.name) {
             return Ok(());
         }
 
@@ -100,11 +98,9 @@ impl Scene<'_> {
             glyphs.push(FontGlyph { code, handle });
             bytes = rest;
         }
-        self.remove(&args.name);
+        let node = self.register(&args.name, super::Kind::Font, 0, 0, 0);
         self.fonts.push(Font {
-            name: args.name.clone(),
-            alias: None,
-            locked: false,
+            node,
             face: face.into(),
             size,
             fill_rgb,
@@ -153,5 +149,12 @@ fn direction(token: &[u8]) -> u32 {
         b"RIGHTUP" => 0x1010,
         b"AROUND" => 0x1111,
         _ => 0,
+    }
+}
+
+impl std::ops::Deref for Font {
+    type Target = crate::scene::Node;
+    fn deref(&self) -> &Self::Target {
+        &self.node
     }
 }

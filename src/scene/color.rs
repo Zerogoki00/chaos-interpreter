@@ -64,14 +64,8 @@ pub struct SolidSurface {
 
 #[derive(Debug)]
 pub struct ColorRect {
-    pub name: Vec<u8>,
-    pub alias: Option<Vec<u8>>,
-    pub locked: bool,
-    pub priority: i32,
-    pub x: i32,
-    pub y: i32,
+    pub(crate) node: crate::scene::Node,
     pub surface: SolidSurface,
-    pub opacity: u8,
 }
 
 // LoadFont supplies only the RGB output pointer to the native color reader.
@@ -170,4 +164,11 @@ fn hex_value(s: &[u8]) -> u32 {
         value = (value << 4) | u32::from(digit);
     }
     value
+}
+
+impl std::ops::Deref for ColorRect {
+    type Target = crate::scene::Node;
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
 }

@@ -4,7 +4,7 @@ use super::vm::Action;
 use super::Frame;
 use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene, TextureArgs};
 use crate::vfs::display_bytes;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 
 /// Stop at an unquoted ASCII delimiter on a CP932 character boundary.
 pub(super) fn unquoted(s: &[u8], mut p: usize, delimiters: &[u8]) -> usize {
@@ -213,7 +213,7 @@ pub(super) fn dispatch_native(
             let volume = integer(2, token(false))?;
             let ease = token(false);
             if let Some(scene) = scene {
-                scene.sounds.set_volume(&target, duration_ms, volume)?;
+                scene.set_volume(&target, duration_ms, volume, ease.as_deref());
             }
             Ok(Action::SetVolume {
                 target,
@@ -246,8 +246,35 @@ pub(super) fn dispatch_native(
                 end_ms,
             })
         }
-        _ => bail!("native handler {} is pending", display_bytes(name)),
+        _ => {
+            let modes = command_modes(name)
+                .with_context(|| format!("native handler {} is pending", display_bytes(name)))?;
+            let args = modes
+                .iter()
+                .map(|&mode| token(mode).unwrap_or_default())
+                .collect();
+            Ok(Action::Command {
+                name: name.into(),
+                args,
+            })
+        }
     }
+}
+
+// True selects the native string reader for this operand.
+fn command_modes(name: &[u8]) -> Option<&'static [bool]> {
+    Some(match name {
+        b"Move" | b"Zoom" => &[true, false, false, false, false, false],
+        b"DrawTransition" => &[true, false, false, false, false, false, true, false],
+        b"LoadImage" => &[true, true],
+        b"CreateMask" => &[true, false, false, false, true, false],
+        b"CreateChoice" | b"Delete" => &[true],
+        b"CreateProcess" => &[true, false, false, false, true],
+        b"SetNextFocus" => &[true, true, false],
+        b"SetLoop" => &[true, false],
+        b"Wait" | b"WaitKey" => &[false],
+        _ => return None,
+    })
 }
 
 // Native spellings take priority over script functions, including unimplemented commands.

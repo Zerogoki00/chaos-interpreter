@@ -17,7 +17,7 @@ sha2 = "0.10"
 turbojpeg = { version = "1.5.1", default-features = false, features = ["pkg-config"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-sdl3 = { version = "0.23", features = ["use-pkg-config"] }
+sdl3 = { version = "0.23", features = ["ash", "use-pkg-config"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -2,7 +2,7 @@ mod frame;
 
 use super::{
     instance::{VulkanInstance, API},
-    Layer, SpritePixel, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH,
+    Layer, SpritePixel, FRAME_BYTES,
 };
 use anyhow::{ensure, Context, Result};
 use ash::{vk, Device};
@@ -105,8 +105,11 @@ impl Vulkan {
                 None,
             )?;
             let layouts = [self.set_layout];
+            let push = [vk::PushConstantRange::default().stage_flags(stage).size(12)];
             self.layout = device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layouts)
+                    .push_constant_ranges(&push),
                 None,
             )?;
             self.pipeline = create_pipeline(device, self.layout, SPIRV)?;
@@ -173,7 +176,9 @@ impl Vulkan {
         unsafe {
             ptr::copy_nonoverlapping(records.as_ptr(), buffer.mapped.cast(), records.len());
         }
-        self.dispatch(self.pipeline, &buffer, bytes, [groups, 1])?;
+        self.dispatch(self.pipeline, &buffer, bytes, |device, cmd| unsafe {
+            device.cmd_dispatch(cmd, groups, 1, 1)
+        })?;
         unsafe {
             ptr::copy_nonoverlapping(buffer.mapped.cast(), records.as_mut_ptr(), records.len());
         }
@@ -202,7 +207,7 @@ impl Vulkan {
             self.scene_pipeline,
             buffer,
             upload.bytes,
-            [FRAME_WIDTH.div_ceil(8), FRAME_HEIGHT.div_ceil(8)],
+            |device, cmd| unsafe { upload.dispatch(device, cmd, self.layout) },
         )?;
         // Each in-bounds invocation wrote its pixel. dispatch synchronized the queue
         // and host, and this borrow prevents another call from writing the mapping.
@@ -214,7 +219,7 @@ impl Vulkan {
         pipeline: vk::Pipeline,
         buffer: &HostBuffer,
         bytes: u64,
-        groups: [u32; 2],
+        record: impl FnOnce(&Device, vk::CommandBuffer),
     ) -> Result<()> {
         // Both paths finish their submission before reusing the descriptor and commands.
         // The mapping covers the allocation, including the last non-coherent atom.
@@ -252,7 +257,7 @@ impl Vulkan {
                 &[self.set],
                 &[],
             );
-            self.device.cmd_dispatch(self.cmd, groups[0], groups[1], 1);
+            record(&self.device, self.cmd);
             let barrier = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)];

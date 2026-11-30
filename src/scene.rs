@@ -1,22 +1,36 @@
 mod color;
 mod fade;
 mod font;
+mod hierarchy;
+mod input;
+mod layers;
+mod node;
 mod position;
 mod texture;
+pub(crate) mod time;
 
-use crate::sound::Sounds;
+use crate::sound::{Playback, Sounds};
 use crate::vfs::{display_bytes, Vfs};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 pub use color::{ColorArgs, ColorRect, SolidSurface};
 pub use fade::FadeArgs;
 pub use font::{Font, FontArgs, FontGlyph};
+use hierarchy::{Content, Extra, Transition};
+pub use input::ProcessEvent;
+pub(crate) use node::Kind;
+pub use node::Node;
+use node::{parent, path_matches, segment_matches, within};
 use position::sprite_position;
+use std::collections::HashMap;
 pub use texture::{Texture, TextureArgs};
+use time::{Ease, Tween};
 
 pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -> bool {
     match target.strip_prefix(b"@") {
-        Some(wanted) => alias.unwrap_or_default() == wanted,
-        None => !target.is_empty() && name == target,
+        Some(wanted) => {
+            !wanted.contains(&b'/') && segment_matches(alias.unwrap_or_default(), wanted)
+        }
+        None => path_matches(name, target),
     }
 }
 
@@ -26,30 +40,14 @@ pub struct Scene<'a> {
     rectangles: Vec<ColorRect>,
     textures: Vec<Texture<'a>>,
     fonts: Vec<Font>,
+    extras: Vec<Extra<'a>>,
+    last_order: u64,
     last_glyph_handle: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Sound,
-    Rectangle,
-    Texture,
-    Font,
-}
-
-/// The fields shared by the targets of root-scene commands.
-struct ObjectMut<'a> {
-    name: &'a [u8],
-    alias: &'a mut Option<Vec<u8>>,
-    locked: &'a mut bool,
-    opacity: Option<&'a mut u8>,
-    kind: Kind,
-}
-
-impl ObjectMut<'_> {
-    fn matches(&self, target: &[u8]) -> bool {
-        matches_target(self.name, self.alias.as_deref(), target)
-    }
+    now: u64,
+    focus: Option<Vec<u8>>,
+    events: Vec<ProcessEvent>,
+    links: HashMap<(Vec<u8>, Vec<u8>), Vec<u8>>,
+    transitions: HashMap<Vec<u8>, Transition>,
 }
 
 impl<'a> Scene<'a> {
@@ -60,91 +58,159 @@ impl<'a> Scene<'a> {
             rectangles: Vec::new(),
             textures: Vec::new(),
             fonts: Vec::new(),
+            extras: Vec::new(),
+            last_order: 0,
             last_glyph_handle: 0,
+            now: 0,
+            focus: None,
+            events: Vec::new(),
+            links: HashMap::new(),
+            transitions: HashMap::new(),
         }
     }
 
     pub fn sounds(&self) -> &Sounds<'a> {
         &self.sounds
     }
-
     pub fn rectangles(&self) -> &[ColorRect] {
         &self.rectangles
     }
-
     pub fn rectangle(&self, target: &[u8]) -> Option<&ColorRect> {
-        self.rectangles
-            .iter()
-            .find(|rect| matches_target(&rect.name, rect.alias.as_deref(), target))
+        self.rectangles.iter().find(|n| self.matches(n, target))
     }
-
     pub fn textures(&self) -> &[Texture<'a>] {
         &self.textures
     }
-
     pub fn texture(&self, target: &[u8]) -> Option<&Texture<'a>> {
-        self.textures
-            .iter()
-            .find(|texture| matches_target(&texture.name, texture.alias.as_deref(), target))
+        self.textures.iter().find(|n| self.matches(n, target))
     }
-
     pub fn fonts(&self) -> &[Font] {
         &self.fonts
     }
-
     pub fn font(&self, target: &[u8]) -> Option<&Font> {
-        self.fonts
+        self.fonts.iter().find(|n| self.matches(n, target))
+    }
+
+    fn nodes(&self) -> impl Iterator<Item = &Node> {
+        self.sounds
+            .objects
             .iter()
-            .find(|font| matches_target(&font.name, font.alias.as_deref(), target))
+            .map(|s| &s.node)
+            .chain(self.rectangles.iter().map(|r| &r.node))
+            .chain(self.textures.iter().map(|t| &t.node))
+            .chain(self.fonts.iter().map(|f| &f.node))
+            .chain(self.extras.iter().map(|e| &e.node))
     }
 
-    fn objects_mut(&mut self) -> impl Iterator<Item = ObjectMut<'_>> + use<'_, 'a> {
-        let sounds = self.sounds.objects.iter_mut().map(|sound| ObjectMut {
-            name: &sound.name,
-            alias: &mut sound.alias,
-            locked: &mut sound.locked,
-            opacity: None,
-            kind: Kind::Sound,
-        });
-        let rectangles = self.rectangles.iter_mut().map(|rect| ObjectMut {
-            name: &rect.name,
-            alias: &mut rect.alias,
-            locked: &mut rect.locked,
-            opacity: Some(&mut rect.opacity),
-            kind: Kind::Rectangle,
-        });
-        let textures = self.textures.iter_mut().map(|texture| ObjectMut {
-            name: &texture.name,
-            alias: &mut texture.alias,
-            locked: &mut texture.locked,
-            opacity: Some(&mut texture.opacity),
-            kind: Kind::Texture,
-        });
-        let fonts = self.fonts.iter_mut().map(|font| ObjectMut {
-            name: &font.name,
-            alias: &mut font.alias,
-            locked: &mut font.locked,
-            opacity: None,
-            kind: Kind::Font,
-        });
-        sounds.chain(rectangles).chain(textures).chain(fonts)
+    fn nodes_mut(&mut self) -> impl Iterator<Item = &mut Node> + use<'_, 'a> {
+        self.sounds
+            .objects
+            .iter_mut()
+            .map(|s| &mut s.node)
+            .chain(self.rectangles.iter_mut().map(|r| &mut r.node))
+            .chain(self.textures.iter_mut().map(|t| &mut t.node))
+            .chain(self.fonts.iter_mut().map(|f| &mut f.node))
+            .chain(self.extras.iter_mut().map(|e| &mut e.node))
     }
 
-    fn locked(&mut self, name: &[u8]) -> bool {
-        self.objects_mut().any(|o| o.name == name && *o.locked)
+    fn node(&self, name: &[u8]) -> Option<&Node> {
+        self.nodes().find(|n| n.name == name)
+    }
+    fn dimensions(&self, node: &Node) -> (i32, i32) {
+        match node.kind {
+            Kind::Texture => self
+                .textures
+                .iter()
+                .find(|s| s.name == node.name)
+                .map_or((0, 0), |s| (s.surface.width, s.surface.height)),
+            Kind::Rectangle => self
+                .rectangles
+                .iter()
+                .find(|s| s.name == node.name)
+                .map_or((0, 0), |s| (s.surface.width, s.surface.height)),
+            Kind::Mask => self
+                .extras
+                .iter()
+                .find(|e| e.node.name == node.name)
+                .and_then(|e| match &e.content {
+                    Content::Mask { image, .. } => {
+                        Some((image.surface.width, image.surface.height))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            _ => (0, 0),
+        }
+    }
+
+    fn node_mut(&mut self, name: &[u8]) -> Option<&mut Node> {
+        self.nodes_mut().find(|n| n.name == name)
+    }
+
+    fn matches(&self, n: &Node, target: &[u8]) -> bool {
+        if matches_target(&n.name, n.alias.as_deref(), target) {
+            return true;
+        }
+        // An @alias can stand for a parent path. Resolve the named descendant below it.
+        if let Some(token) = target.strip_prefix(b"@") {
+            if let Some(slash) = token.iter().position(|&b| b == b'/') {
+                return self.nodes().any(|a| {
+                    segment_matches(a.alias.as_deref().unwrap_or_default(), &token[..slash])
+                        && n.name
+                            .strip_prefix(a.name.as_slice())
+                            .and_then(|suffix| suffix.strip_prefix(b"/"))
+                            .is_some_and(|suffix| path_matches(suffix, &token[slash + 1..]))
+                });
+            }
+        }
+        false
+    }
+
+    fn selected(&self, target: &[u8]) -> Vec<Vec<u8>> {
+        let mut matches: Vec<_> = self.nodes().filter(|n| self.matches(n, target)).collect();
+        matches.sort_unstable_by_key(|n| (n.priority, n.order));
+        matches.into_iter().map(|node| node.name.clone()).collect()
+    }
+
+    fn can_create(&self, name: &[u8]) -> bool {
+        !name.is_empty()
+            && !self.node(name).is_some_and(|n| n.locked)
+            && parent(name).is_none_or(|p| self.node(p).is_some())
+    }
+
+    fn register(&mut self, name: &[u8], kind: Kind, priority: i32, x: i32, y: i32) -> Node {
+        self.remove(name);
+        self.last_order += 1;
+        let mut node = Node::new(name, kind, priority, x, y);
+        node.order = self.last_order;
+        node
     }
 
     fn remove(&mut self, name: &[u8]) {
-        self.sounds.objects.retain(|s| s.name != name);
-        self.rectangles.retain(|r| r.name != name);
-        self.textures.retain(|t| t.name != name);
-        self.fonts.retain(|f| f.name != name);
+        for extra in &self.extras {
+            if matches!(extra.content, Content::Process { .. }) && within(&extra.node.name, name) {
+                self.events.push(ProcessEvent::Stop {
+                    object: extra.node.name.clone(),
+                });
+            }
+        }
+        self.sounds.objects.retain(|s| !within(&s.name, name));
+        self.rectangles.retain(|r| !within(&r.name, name));
+        self.textures.retain(|t| !within(&t.name, name));
+        self.fonts.retain(|f| !within(&f.name, name));
+        self.extras.retain(|e| !within(&e.node.name, name));
+        self.transitions.retain(|n, _| !within(n, name));
+        self.links
+            .retain(|(from, _), to| !within(from, name) && !within(to, name));
+        if self.focus.as_ref().is_some_and(|f| within(f, name)) {
+            self.focus = None;
+        }
     }
 
     pub(crate) fn create_sound(&mut self, name: &[u8], category: &[u8], path: &[u8]) -> Result<()> {
-        if let Some(sound) = self.sounds.load(name, category, path)? {
-            if !self.locked(name) {
-                self.remove(name);
+        if let Some(mut sound) = self.sounds.load(name, category, path)? {
+            if self.can_create(name) {
+                sound.node = self.register(name, Kind::Sound, 0, 0, 0);
                 self.sounds.objects.push(sound);
             }
         }
@@ -155,33 +221,37 @@ impl<'a> Scene<'a> {
         let Some(surface) = args.surface()? else {
             return Ok(());
         };
-        if args.name.is_empty() {
-            return Ok(());
-        }
         exact_target(&args.name)?;
-        ensure!(
-            !args.name.starts_with(b"@"),
-            "creating a rectangle by alias is pending"
-        );
-        if self.locked(&args.name) {
+        if !self.can_create(&args.name) {
             return Ok(());
         }
-        // A failed placement discards the new node after the old node has been removed.
         let position = sprite_position(&args.x, &args.y, surface.width, surface.height)?;
-        self.remove(&args.name);
         if let Some((x, y)) = position {
-            self.rectangles.push(ColorRect {
-                name: args.name.clone(),
-                alias: None,
-                locked: false,
-                priority: args.priority_value(),
-                x,
-                y,
-                surface,
-                opacity: 255,
-            });
+            let node = self.register(&args.name, Kind::Rectangle, args.priority_value(), x, y);
+            self.rectangles.push(ColorRect { node, surface });
+        } else {
+            self.remove(&args.name);
         }
         Ok(())
+    }
+
+    pub(crate) fn set_volume(
+        &mut self,
+        target: &[u8],
+        duration: i32,
+        volume: i32,
+        ease: Option<&[u8]>,
+    ) {
+        let names = self.selected(target);
+        let ease = Ease::parse(ease.unwrap_or_default());
+        for sound in self
+            .sounds
+            .objects
+            .iter_mut()
+            .filter(|s| names.contains(&s.name))
+        {
+            sound.set_volume(self.now, duration, volume, ease);
+        }
     }
 
     pub(crate) fn set_loop_point(
@@ -190,95 +260,164 @@ impl<'a> Scene<'a> {
         start_ms: i32,
         end_ms: i32,
     ) -> Result<()> {
+        let names = self.selected(target);
         ensure!(
-            !self
-                .objects_mut()
-                .any(|o| o.matches(target) && o.kind != Kind::Sound),
+            !names
+                .iter()
+                .any(|n| self.node(n).unwrap().kind != Kind::Sound),
             "SetLoopPoint requires a sound target"
         );
-        self.sounds.set_loop_point(target, start_ms, end_ms)
+        for sound in self
+            .sounds
+            .objects
+            .iter_mut()
+            .filter(|s| names.contains(&s.name))
+        {
+            sound.loop_points_ms = Some((start_ms, end_ms));
+        }
+        Ok(())
     }
 
     pub(crate) fn set_alias(&mut self, target: &[u8], alias: Option<&[u8]>) -> Result<()> {
         if target.is_empty() {
             return Ok(());
         }
-        exact_target(target)?;
         let alias = alias.context("missing SetAlias argument 2")?;
-        // The native handler uses @alias as a selector to clear owners before looking up the target.
-        exact_target(alias)?;
-        for object in self.objects_mut() {
-            if object.alias.as_deref() == Some(alias) {
-                *object.alias = None;
+        for node in self.nodes_mut() {
+            if segment_matches(node.alias.as_deref().unwrap_or_default(), alias) {
+                node.alias = None;
             }
         }
-        for object in self.objects_mut().filter(|o| o.matches(target)) {
-            *object.alias = (!alias.is_empty()).then(|| alias.into());
+        let names = self.selected(target);
+        for node in self.nodes_mut().filter(|n| names.contains(&n.name)) {
+            node.alias = (!alias.is_empty()).then(|| alias.into());
         }
         Ok(())
     }
 
     pub(crate) fn request(&mut self, target: &[u8], verb: Option<&[u8]>) -> Result<()> {
-        exact_target(target)?;
-        let word = verb.and_then(|bytes| bytes.split(|b| matches!(b, b' ' | b'\t' | 0)).next());
-        for object in self.objects_mut().filter(|o| o.matches(target)) {
-            let word = word.context("missing Request argument 2")?;
+        let names = self.selected(target);
+        if names.is_empty() {
+            return Ok(());
+        }
+        let word = verb
+            .context("missing Request argument 2")?
+            .split(|b| matches!(b, b' ' | b'\t' | 0))
+            .next()
+            .unwrap_or_default();
+        for name in names {
+            let Some(node) = self.node_mut(&name) else {
+                continue;
+            };
             match word {
-                b"Lock" => *object.locked = true,
-                b"UnLock" => *object.locked = false,
-                b"Play" | b"Stop" | b"Pause" | b"Resume" | b"CompulsorySuspend"
-                | b"EntrustSuspend"
-                    if object.kind == Kind::Sound =>
-                {
-                    bail!("sound request {} is pending", display_bytes(word))
+                b"Lock" => node.locked = true,
+                b"UnLock" => node.locked = false,
+                b"NormalRender" => node.mode = crate::render::BlendMode::Normal,
+                b"AddRender" => node.mode = crate::render::BlendMode::Add,
+                b"SubRender" => node.mode = crate::render::BlendMode::Subtract,
+                b"Erase" if node.drawable() => node.erased = true,
+                b"Enter" if node.drawable() => node.erased = false,
+                b"Start" | b"Stop" if node.kind == Kind::Process => {
+                    self.process_request(&name, word == b"Start")
                 }
-                // Native type-5 color surfaces ignore Smoothing.
-                b"NormalRender" | b"AddRender" | b"SubRender" | b"UnSmoothing"
-                    if object.kind == Kind::Rectangle =>
-                {
-                    bail!("rectangle request {} is pending", display_bytes(word))
+                b"Pause" if node.kind == Kind::Process => {
+                    self.events.push(ProcessEvent::Pause { object: name })
                 }
-                b"NormalRender" | b"AddRender" | b"SubRender" | b"Smoothing" | b"UnSmoothing"
-                    if object.kind == Kind::Texture =>
-                {
-                    bail!("texture request {} is pending", display_bytes(word))
+                b"Resume" if node.kind == Kind::Process => {
+                    self.events.push(ProcessEvent::Resume { object: name })
                 }
-                // Font nodes keep the common request callback, which ignores these verbs.
-                b"Erase" | b"Enter" if object.kind == Kind::Font => {}
-                b"Erase" | b"Enter" | b"Disused" | b"Hideable" => {
-                    let kind = match object.kind {
-                        Kind::Sound => "sound",
-                        Kind::Rectangle => "rectangle",
-                        Kind::Texture => "texture",
-                        Kind::Font => "font",
-                    };
-                    bail!("{kind} request {} is pending", display_bytes(word))
+                b"Play" | b"Stop" | b"Pause" | b"Resume" | b"Disused"
+                    if node.kind == Kind::Sound =>
+                {
+                    let sound = self
+                        .sounds
+                        .objects
+                        .iter_mut()
+                        .find(|s| s.name == name)
+                        .unwrap();
+                    match word {
+                        b"Play" | b"Resume" => sound.playback = Playback::Playing,
+                        b"Stop" => sound.playback = Playback::Stopped,
+                        b"Pause" => sound.playback = Playback::Paused,
+                        _ => sound.disused = true,
+                    }
+                }
+                b"Smoothing" | b"UnSmoothing" if node.kind == Kind::Texture => {
+                    anyhow::bail!("texture request {} is pending", display_bytes(word))
+                }
+                b"CompulsorySuspend" | b"EntrustSuspend" if node.kind == Kind::Sound => {
+                    anyhow::bail!("sound request {} is pending", display_bytes(word))
                 }
                 _ => {}
             }
         }
         Ok(())
     }
+
+    pub fn advance_to(&mut self, ms: u64) {
+        let now = self.now.max(ms);
+        if now > self.now {
+            self.finish_leaves();
+        }
+        self.now = now;
+        self.sounds.advance_to(now);
+        for node in self.nodes_mut() {
+            if let Some([v]) = Tween::advance(&mut node.fade, now) {
+                node.opacity = v as u8;
+            }
+            if let Some([x, y]) = Tween::advance(&mut node.movement, now) {
+                node.x = x;
+                node.y = y;
+            }
+            if let Some(zoom) = Tween::advance(&mut node.scaling, now) {
+                node.zoom = zoom;
+            }
+        }
+        // After a reveal to full opacity the native callback restores the sprite blitter.
+        // Other endpoints keep the last mask lookup table until replaced.
+        self.transitions
+            .retain(|_, t| t.time.left(now) > 0 || t.to < 1000);
+    }
+
+    pub fn action_left(&self, target: &[u8], command: &[u8]) -> u64 {
+        self.nodes()
+            .filter(|n| self.matches(n, target))
+            .map(|n| {
+                match command {
+                    b"Fade" | b"WaitFade" => n.fade.map(|t| t.left(self.now)),
+                    b"Move" | b"WaitMove" => n.movement.map(|t| t.left(self.now)),
+                    b"Zoom" | b"WaitZoom" => n.scaling.map(|t| t.left(self.now)),
+                    b"DrawTransition" => {
+                        self.transitions.get(&n.name).map(|t| t.time.left(self.now))
+                    }
+                    _ => None,
+                }
+                .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
-pub(crate) fn exact_target(target: &[u8]) -> Result<()> {
+// Creation takes a literal qualified name. Command selectors are handled separately.
+pub(crate) fn exact_target(name: &[u8]) -> Result<()> {
     ensure!(
-        !target.contains(&b'*') && !target.contains(&b'/'),
-        "scene hierarchy and wildcard selection are pending for {:?}",
-        display_bytes(target)
+        !name.starts_with(b"@") && !name.contains(&b'*'),
+        "invalid scene creation name {:?}",
+        display_bytes(name)
     );
     Ok(())
 }
 
 // The native integer-token check accepts signs anywhere. Its caller then uses atol.
-fn integer_token(s: &[u8]) -> Option<i32> {
+pub(crate) fn integer_token(s: &[u8]) -> Option<i32> {
     (!s.is_empty()
         && s.iter()
             .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-')))
     .then(|| decimal(s))
 }
 
-fn decimal(mut s: &[u8]) -> i32 {
+pub(crate) fn decimal(mut s: &[u8]) -> i32 {
     // The CRT also treats vertical tab as leading whitespace.
     while let Some((b' ' | b'\t'..=b'\r', rest)) = s.split_first() {
         s = rest;
@@ -297,3 +436,6 @@ fn decimal(mut s: &[u8]) -> i32 {
     }
     result
 }
+
+#[cfg(test)]
+mod tests;

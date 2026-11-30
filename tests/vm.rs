@@ -1,7 +1,6 @@
 use anyhow::Result;
 use nss_emulator::script::vm::{Action, Value, Vm};
 use nss_emulator::script::ScriptContext;
-use nss_emulator::sound::{Category, Sound};
 use nss_emulator::vfs::Vfs;
 use std::fs;
 use tempfile::tempdir;
@@ -307,7 +306,7 @@ function SetVolume() { $shadow=1; }
 }
 
 #[test]
-fn timed_volume_stays_at_the_call_without_mutating_the_sound() -> Result<()> {
+fn timed_volume_advances_on_the_guest_clock_while_the_caller_continues() -> Result<()> {
     let ctx = context(
         br#"
 chapter main {
@@ -320,14 +319,13 @@ chapter main {
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
     let mut vm = Vm::with_vfs(&ctx, &vfs);
-    vm.step()?;
-    let first = format!("{:#}", vm.step().unwrap_err());
-    let position = vm.position();
-    assert!(first.contains("timed SetVolume") && first.contains("test.nss / main at byte"));
-    assert_eq!(format!("{:#}", vm.step().unwrap_err()), first);
-    assert_eq!(vm.position(), position);
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$later"), Some(&Value::Number(1.)));
     assert_eq!(vm.sounds().unwrap().get(b"a").unwrap().volume, 1000);
-    assert!(vm.variables.get(b"$later").is_none());
+    vm.advance_to(50)?;
+    assert_eq!(vm.sounds().unwrap().get(b"a").unwrap().volume, 600);
+    vm.advance_to(100)?;
+    assert_eq!(vm.sounds().unwrap().get(b"a").unwrap().volume, 200);
     Ok(())
 }
 
@@ -388,7 +386,7 @@ function Request() { $shadow=1; }
 }
 
 #[test]
-fn playback_request_on_a_sound_stays_at_its_pc() -> Result<()> {
+fn playback_request_advances_the_caller_and_preserves_the_sound_lock() -> Result<()> {
     let ctx = context(
         br#"
 chapter main {
@@ -402,29 +400,22 @@ chapter main {
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
     let mut vm = Vm::with_vfs(&ctx, &vfs);
-    vm.step()?;
-    vm.step()?;
-    let error = format!("{:#}", vm.step().unwrap_err());
-    let pc = vm.position();
-    assert!(
-        error.contains("sound request Play is pending")
-            && error.contains("test.nss / main at byte")
-    );
-    assert_eq!(format!("{:#}", vm.step().unwrap_err()), error);
-    assert_eq!(vm.position(), pc);
-    assert!(vm.sounds().unwrap().get(b"a").unwrap().locked);
-    assert!(vm.variables.get(b"$later").is_none());
+    run_to_end(&mut vm)?;
+    let sound = vm.sounds().unwrap().get(b"a").unwrap();
+    assert!(sound.locked);
+    assert_eq!(sound.playback, nss_emulator::sound::Playback::Playing);
+    assert_eq!(vm.variables.get(b"$later"), Some(&Value::Number(1.0)));
     Ok(())
 }
 
 #[test]
 fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
-    let ctx = context(b"\nchapter main { WaitKey(); }\n")?;
+    let ctx = context(b"\nchapter main { WaitText(); }\n")?;
     let mut vm = Vm::new(&ctx);
     let message = format!("{:#}", vm.step().unwrap_err());
     assert!(
         message.contains("test.nss / main at byte 16")
-            && message.contains("native handler WaitKey")
+            && message.contains("native handler WaitText")
     );
     Ok(())
 }
@@ -802,25 +793,10 @@ chapter main {
             }
             Action::Assign(key, _) if key == b"$sound" => {
                 assert!(scene.rectangle(b"bar").is_none());
-                let expected = Sound {
-                    name: b"bar".into(),
-                    alias: None,
-                    locked: true,
-                    category: Category::Silent,
-                    asset: None,
-                    volume: 1000,
-                    loop_points_ms: None,
-                };
-                let Sound {
-                    name,
-                    alias,
-                    locked,
-                    ..
-                } = scene.sounds().get(b"bar").unwrap();
-                assert_eq!(
-                    (name, alias, *locked),
-                    (&expected.name, &expected.alias, expected.locked)
-                );
+                let sound = scene.sounds().get(b"bar").unwrap();
+                assert_eq!(sound.name, b"bar");
+                assert!(sound.alias.is_none());
+                assert!(sound.locked);
                 checkpoints += 1;
             }
             _ => {}
@@ -838,7 +814,7 @@ chapter main {
 }
 
 #[test]
-fn wildcard_alias_selection_parks_before_clearing_current_owners() -> Result<()> {
+fn wildcard_alias_assignment_clears_each_previous_owner() -> Result<()> {
     for target in ["box12", "missing"] {
         let script = format!(
             r#"
@@ -856,21 +832,14 @@ chapter main {{
         let root = tempdir()?;
         let vfs = Vfs::mount(root.path())?;
         let mut vm = Vm::with_vfs(&ctx, &vfs);
-        for _ in 0..4 {
-            vm.step()?.unwrap();
-        }
-        let err = format!("{:#}", vm.step().unwrap_err());
-        assert!(
-            err.contains("wildcard selection") && err.contains("box*"),
-            "{err}"
-        );
-        let pc = script.rfind("SetAlias(").unwrap();
-        assert_eq!(vm.position().unwrap().1, pc);
-        assert_eq!(format!("{:#}", vm.step().unwrap_err()), err);
+        run_to_end(&mut vm)?;
         let scene = vm.scene().unwrap();
-        assert_eq!(scene.rectangle(b"@box11").unwrap().name, b"box11");
-        assert_eq!(scene.sounds().get(b"@box12").unwrap().name, b"box12");
-        assert!(vm.variables.get(b"$done").is_none());
+        assert!(scene.rectangle(b"box11").unwrap().alias.is_none());
+        assert_eq!(
+            scene.sounds().get(b"box12").unwrap().alias.as_deref(),
+            (target == "box12").then_some(b"box*".as_slice())
+        );
+        assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.)));
     }
     Ok(())
 }
@@ -935,12 +904,7 @@ fn pending_fades_preserve_the_call_site_and_scene_on_retry() -> Result<()> {
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
     for (args, diagnostic) in [
-        (r#""@", 25, 1000, null, false"#, "timed Fade"),
-        ("\"a\", \x0b25, 0", "timed Fade"),
-        (r#""@", 0, 0, null, +1"#, "Fade wait"),
-        (r#""missing", 10, 0, null, true"#, "Fade wait"),
         (r#""@", 0, @$delta"#, "relative Fade variable"),
-        (r#""*", 0, 0"#, "wildcard selection"),
         (r#""a""#, "missing Fade argument 2"),
         (r#""a", 0"#, "missing Fade argument 3"),
     ] {
@@ -1184,5 +1148,246 @@ chapter main {
     assert_eq!(bar.name, b"bar");
     assert!(bar.locked);
     assert!(scene.sounds().get(b"@both").unwrap().locked);
+    Ok(())
+}
+
+#[test]
+fn timed_actions_wait_once_and_the_key_only_wakes_existing_calls() -> Result<()> {
+    let script = br#"
+chapter main {
+    CreateColor("sprite", 0, 0, 0, 4, 1, BLACK);
+    Fade("sprite", 100, 0, null, 40);
+    $after_timeout=1;
+    Wait(10);
+    WaitKey(0);
+    WaitKey();
+    WaitKey(20);
+    Fade("sprite", 100, 1000, null, true);
+    $done=1;
+}
+"#;
+    let ctx = context(script)?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let fade_pc = script.windows(5).position(|w| w == b"Fade(").unwrap();
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.position().unwrap().1, fade_pc);
+    assert_eq!(vm.next_deadline(), Some(40));
+    vm.key_pressed();
+    vm.advance_to(39)?;
+    assert!(vm.step()?.is_none());
+    let opacity = vm.scene().unwrap().rectangle(b"sprite").unwrap().opacity;
+    assert!((1..255).contains(&opacity));
+    vm.advance_to(40)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(
+        vm.variables.get(b"$after_timeout"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(vm.next_deadline(), Some(50));
+    vm.advance_to(50)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.next_deadline(), None);
+    vm.confirm();
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.next_deadline(), Some(70));
+    assert!(vm.step()?.is_none());
+    vm.advance_to(70)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.next_deadline(), Some(170));
+    vm.advance_to(170)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.)));
+    assert_eq!(
+        vm.scene().unwrap().rectangle(b"sprite").unwrap().opacity,
+        255
+    );
+    assert!(vm.advance_to(169).is_err());
+    Ok(())
+}
+
+#[test]
+fn process_initializers_run_to_begin_and_workers_share_the_clock_and_variables() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateProcess("p", 0, 0, 0, "NotAFunction");
+    CreateProcess("p", 0, 0, 0, "Worker");
+    $before=$setup;
+    Request("p", Start);
+    Wait(10);
+    Request("p", Stop);
+    $done=$count;
+}
+function Worker() {
+    Prep();
+    begin:
+    while(true) {
+        $count += 1;
+        Wait(6);
+    }
+}
+function Prep() { Wait(2); $setup=3; }
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.next_deadline(), Some(2));
+    assert!(vm.variables.get(b"$before").is_none());
+    vm.advance_to(2)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$before"), Some(&Value::Number(3.)));
+    assert_eq!(vm.next_deadline(), Some(8));
+    vm.advance_to(8)?;
+    run_to_end(&mut vm)?;
+    vm.advance_to(12)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(2.)));
+    assert_eq!(vm.next_deadline(), None);
+    Ok(())
+}
+
+#[test]
+fn a_select_parks_at_its_pc_and_enters_only_the_chosen_case() -> Result<()> {
+    let script = br#"
+chapter main {
+    CreateChoice("a");
+    CreateChoice("b");
+    CreateColor("a/MouseUsual/hit", 1, 0, 0, 8, 8, WHITE);
+    CreateColor("b/MouseUsual/hit", 1, 16, 0, 8, 8, WHITE);
+    SetNextFocus("a/MouseUsual/hit","b/MouseUsual/hit",RIGHT);
+    WaitKey();
+    select { case a: { $picked=1; } if($blocked == 0) { case "b": { $picked=2; } } case never: { $picked=3; } }
+    $done=1;
+}
+"#;
+    let ctx = context(script)?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    vm.pointer(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    vm.click(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    let source = std::str::from_utf8(script)?;
+    assert_eq!(vm.position().unwrap().1, source.find("select {").unwrap());
+    assert!(vm.step()?.is_none());
+    vm.click(Some((200, 200)));
+    assert!(vm.waiting_for_choice());
+    vm.navigate(b"RIGHT");
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"b".as_slice()));
+    vm.confirm();
+    assert_eq!(vm.step()?.unwrap().action, Action::Skip);
+    assert_eq!(vm.step()?.unwrap().action, Action::Branch(true));
+    let step = vm.step()?.unwrap();
+    assert_eq!(step.pc, source.find("case \"b\"").unwrap());
+    assert_eq!(step.action, Action::SelectedCase(b"b".into()));
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$picked"), Some(&Value::Number(2.)));
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.)));
+    Ok(())
+}
+
+#[test]
+fn seeded_random_uses_the_guest_crt_sequence_and_zero_preserves_it() -> Result<()> {
+    let ctx = context(b"\nchapter main { $a=Random(10); $zero=Random(0); $b=Random(100); }\n")?;
+    let mut vm = Vm::new(&ctx);
+    vm.variables.set_random_seed(1);
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$a"), Some(&Value::Number(1.)));
+    assert_eq!(vm.variables.get(b"$zero"), Some(&Value::Number(0.)));
+    assert_eq!(vm.variables.get(b"$b"), Some(&Value::Number(67.)));
+    Ok(())
+}
+
+#[test]
+fn active_frames_are_busy_across_processes_and_a_rebound_entry_retires_its_worker() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateProcess("old", 0, 0, 0, "F");
+    Request("old",Start);
+    Wait(1);
+    F();
+    CreateProcess("new", 0, 0, 0, "F");
+    Wait(20);
+    $before=$count;
+    Request("new",Start);
+}
+function F() { Wait(10); $count += 1; }
+function F() { $sibling=1; }
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    vm.advance_to(1)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$sibling"), Some(&Value::Number(1.)));
+    assert_eq!(vm.next_deadline(), Some(21));
+    vm.advance_to(21)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$before"), Some(&Value::Number(0.)));
+    vm.advance_to(31)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$count"), Some(&Value::Number(1.)));
+    Ok(())
+}
+
+#[test]
+fn a_paused_process_keeps_its_stack_and_resumes_an_expired_wait() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateProcess("worker", 0, 0, 0, "Worker");
+    Request("worker",Start);
+    Wait(1);
+    Request("worker",Pause);
+    Wait(20);
+    $before=$count;
+    Request("worker",Resume);
+}
+function Worker() { $start+=1; Helper(); $count+=1; }
+function Helper() { Wait(10); }
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    vm.advance_to(1)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.next_deadline(), Some(21));
+    vm.advance_to(21)?;
+    assert!(vm.variables.get(b"$count").is_none());
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$before"), Some(&Value::Number(0.)));
+    assert_eq!(vm.variables.get(b"$start"), Some(&Value::Number(1.)));
+    assert_eq!(vm.variables.get(b"$count"), Some(&Value::Number(1.)));
+    Ok(())
+}
+
+#[test]
+fn an_unresolved_process_entry_preserves_the_previous_scene_object() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateColor("same", 7, 0, 0, 8, 4, RED);
+    CreateProcess("same", 0, 0, 0, "Missing");
+    $continued=1;
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$continued"), Some(&Value::Number(1.)));
+    assert_eq!(vm.scene().unwrap().rectangle(b"same").unwrap().priority, 7);
     Ok(())
 }

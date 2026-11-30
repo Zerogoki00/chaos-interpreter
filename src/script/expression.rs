@@ -41,6 +41,7 @@ impl fmt::Display for Value {
 pub struct Variables {
     common: HashMap<Vec<u8>, Value>,
     scenario: HashMap<Vec<u8>, Value>,
+    random_seed: u32,
 }
 
 pub(super) fn variable(name: &[u8]) -> bool {
@@ -48,6 +49,11 @@ pub(super) fn variable(name: &[u8]) -> bool {
 }
 
 impl Variables {
+    /// Seed the guest CRT random stream for a repeatable replay.
+    pub fn set_random_seed(&mut self, seed: u32) {
+        self.random_seed = seed;
+    }
+
     pub(super) fn check_slots<'n>(&self, names: impl Iterator<Item = &'n [u8]>) -> Result<()> {
         let new: HashSet<_> = names
             .filter(|name| variable(name) && self.get(name).is_none())
@@ -131,6 +137,7 @@ struct Parser<'s, 'v> {
     rest: &'s [u8],
     vars: &'v mut Variables,
     in_addend: bool,
+    random_seed: u32,
     // An update is visible to later operands. A failed VM step can be retried at the same PC.
     writes: Vec<(&'s [u8], Value)>,
 }
@@ -139,6 +146,7 @@ impl<'s, 'v> Parser<'s, 'v> {
     fn new(rest: &'s [u8], vars: &'v mut Variables) -> Self {
         Self {
             rest,
+            random_seed: vars.random_seed,
             vars,
             in_addend: false,
             writes: Vec::new(),
@@ -162,6 +170,7 @@ impl<'s, 'v> Parser<'s, 'v> {
         );
         self.vars
             .check_slots(self.writes.iter().map(|(key, _)| *key))?;
+        self.vars.random_seed = self.random_seed;
         for (name, value) in self.writes {
             self.vars.set(name, value)?;
         }
@@ -281,6 +290,17 @@ impl<'s, 'v> Parser<'s, 'v> {
                 && !self.rest.starts_with(b"--"),
             "multiple unary prefixes are pending"
         );
+        if self.eat(b"Random(") {
+            let bound = self.logical()?.number()? as i32;
+            ensure!(self.eat(b")"), "unclosed Random argument");
+            ensure!(bound >= 0, "negative Random bound");
+            if bound == 0 {
+                return Ok(Value::Number(0.0));
+            }
+            self.random_seed = self.random_seed.wrapping_mul(214013).wrapping_add(2531011);
+            let sample = (self.random_seed >> 16) & 0x7fff;
+            return Ok(Value::Number(f64::from(sample % bound as u32)));
+        }
         if self.eat(b"(") {
             let value = self.logical()?;
             ensure!(self.eat(b")"), "unclosed expression parenthesis");

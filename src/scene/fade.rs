@@ -1,4 +1,8 @@
-use super::{decimal, exact_target, integer_token, Scene};
+use super::{
+    decimal,
+    time::{Ease, Tween},
+    Scene,
+};
 use anyhow::{ensure, Context, Result};
 
 /// Bound Fade operands. Only the target uses the NSS string reader.
@@ -27,22 +31,17 @@ impl Scene<'_> {
         if args.target.is_empty() {
             return Ok(());
         }
-        exact_target(&args.target)?;
         let duration = decimal(
             args.duration
                 .as_deref()
                 .context("missing Fade argument 2")?,
         );
-        let wait = args.wait.as_deref().unwrap_or_default();
-        // A numeric nonzero wait enters the native wait routine even at zero duration.
-        let needs_wait = (wait.eq_ignore_ascii_case(b"true") && duration != 0)
-            || integer_token(wait).is_some_and(|n| n != 0);
-        ensure!(!needs_wait, "Fade wait is pending");
-
+        let names = self.selected(&args.target);
+        let now = self.now;
+        let ease = Ease::parse(args.ease.as_deref().unwrap_or_default());
         let mut targets = self
-            .objects_mut()
-            .filter(|object| object.matches(&args.target))
-            .filter_map(|object| object.opacity)
+            .nodes_mut()
+            .filter(|n| n.drawable() && names.contains(&n.name))
             .peekable();
         if targets.peek().is_none() {
             return Ok(());
@@ -54,19 +53,17 @@ impl Scene<'_> {
             "relative Fade variable lookup is pending"
         );
         let value = decimal(relative.unwrap_or(token));
-        for current in targets {
+        for node in targets {
             let level = if relative.is_some() {
-                // The native callback starts each offset from the stored sprite byte.
-                value.wrapping_add(i32::from(*current) * 1000 / 255)
+                value.wrapping_add(i32::from(node.opacity) * 1000 / 255)
             } else {
                 value
             };
-            let opacity = (level.clamp(0, 1000) * 255 / 1000) as u8;
-            ensure!(
-                duration == 0 || *current == opacity,
-                "timed Fade is pending"
-            );
-            *current = opacity;
+            let opacity = level.clamp(0, 1000) * 255 / 1000;
+            node.fade = Tween::new(now, duration, [i32::from(node.opacity)], [opacity], ease);
+            if node.fade.is_none() {
+                node.opacity = opacity as u8;
+            }
         }
         Ok(())
     }

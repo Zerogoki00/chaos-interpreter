@@ -1,7 +1,9 @@
 use super::{decimal, exact_target, sprite_position, Scene};
+use super::{hierarchy::Content, Kind};
 use crate::image::{decode_image, ImageSurface};
 use crate::vfs::{display_bytes, Asset};
 use anyhow::{bail, ensure, Context, Result};
+use std::rc::Rc;
 
 /// Bound CreateTexture operands. The name and image source use string mode.
 #[derive(Debug, PartialEq)]
@@ -20,71 +22,95 @@ impl TextureArgs {
 }
 
 pub struct Texture<'a> {
-    pub name: Vec<u8>,
-    pub alias: Option<Vec<u8>>,
-    pub locked: bool,
-    pub priority: i32,
-    pub x: i32,
-    pub y: i32,
+    pub(crate) node: crate::scene::Node,
     pub asset: Asset<'a>,
-    pub surface: ImageSurface,
-    pub opacity: u8,
+    pub surface: std::rc::Rc<ImageSurface>,
 }
 
-impl Scene<'_> {
-    pub(crate) fn create_texture(&mut self, args: &TextureArgs) -> Result<()> {
-        let source = args.source.as_slice();
+pub(super) struct LoadedImage<'a> {
+    pub asset: Asset<'a>,
+    pub surface: Rc<ImageSurface>,
+}
+
+impl<'a> LoadedImage<'a> {
+    fn shared(&self) -> Self {
+        let asset = match &self.asset {
+            Asset::Loose(path) => Asset::Loose(path.clone()),
+            Asset::Packed(archive, member) => Asset::Packed(archive, member),
+        };
+        Self {
+            asset,
+            surface: Rc::clone(&self.surface),
+        }
+    }
+}
+
+impl<'a> Scene<'a> {
+    pub(super) fn image_source(&self, source: &[u8]) -> Result<Option<LoadedImage<'a>>> {
         if source.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         ensure!(
             !matches!(source, b"SCREEN" | b"VIDEO"),
             "CreateTexture {} capture is pending",
             display_bytes(source)
         );
+        let named = || {
+            self.extras.iter().find_map(|e| {
+                if !self.matches(&e.node, source) {
+                    return None;
+                }
+                match &e.content {
+                    Content::Image(resource) => Some(resource.shared()),
+                    _ => None,
+                }
+            })
+        };
+        if source.contains(&b'/') {
+            if let Some(image) = named() {
+                return Ok(Some(image));
+            }
+        }
         let Some(asset) = self.vfs.find(source)? else {
-            // The native file and named-image lookups can both miss without replacing the target.
-            return Ok(());
+            return Ok(named());
         };
         let bytes = asset.read_all()?;
         let Some(surface) =
             decode_image(&bytes).with_context(|| format!("loading texture {asset}"))?
         else {
-            return Ok(());
+            return Ok(named());
         };
-
-        // A successful load records some CGs in the common variable table before registration.
         if records_gallery_progress(source) {
             bail!(
                 "CreateTexture gallery progress is pending for {}",
                 display_bytes(source)
             );
         }
-        if args.name.is_empty() {
+        Ok(Some(LoadedImage {
+            asset,
+            surface: Rc::new(surface),
+        }))
+    }
+
+    pub(crate) fn create_texture(&mut self, args: &TextureArgs) -> Result<()> {
+        let Some(image) = self.image_source(&args.source)? else {
             return Ok(());
-        }
+        };
         exact_target(&args.name)?;
-        ensure!(
-            !args.name.starts_with(b"@"),
-            "creating a texture by alias is pending"
-        );
-        if self.locked(&args.name) {
+        if !self.can_create(&args.name) {
             return Ok(());
         }
-        let position = sprite_position(&args.x, &args.y, surface.width, surface.height)?;
-        self.remove(&args.name);
+        let position =
+            sprite_position(&args.x, &args.y, image.surface.width, image.surface.height)?;
         if let Some((x, y)) = position {
+            let node = self.register(&args.name, Kind::Texture, decimal(&args.priority), x, y);
             self.textures.push(Texture {
-                name: args.name.clone(),
-                alias: None,
-                locked: false,
-                priority: decimal(&args.priority),
-                x,
-                y,
-                asset,
-                surface,
-                opacity: 255,
+                node,
+                asset: image.asset,
+                surface: image.surface,
             });
+        } else {
+            self.remove(&args.name);
         }
         Ok(())
     }
@@ -106,4 +132,11 @@ fn records_gallery_progress(source: &[u8]) -> bool {
     };
     let basename = source[..end].rsplit(|&b| b == b'/').next().unwrap();
     basename.starts_with(b"ev") || basename.starts_with(b"bg")
+}
+
+impl std::ops::Deref for Texture<'_> {
+    type Target = crate::scene::Node;
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
 }

@@ -1,9 +1,12 @@
 //! Linux presentation and input for the native 800 × 600 game canvas.
 
+mod adapter;
+
 use crate::render::{
     instance::{VulkanInstance, API},
     FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH,
 };
+use adapter::Surface;
 use anyhow::{ensure, Context, Result};
 use ash::vk::{self, Handle};
 use sdl3::{
@@ -50,11 +53,12 @@ pub struct WindowInput {
 }
 
 pub struct GameWindow {
-    // The canvas owns the texture, swapchain, device and surface. Drop it
-    // before the borrowed Vulkan instance. The SDL window keeps its Vulkan
+    // Drop the texture and swapchain before the surface and instance.
+    // The SDL window keeps its Vulkan
     // loader available until instance destruction, including on setup failure.
     frame: NonNull<render::SDL_Texture>,
     canvas: WindowCanvas,
+    _surface: Surface,
     _instance: VulkanInstance,
     _window: Arc<WindowContext>,
     events: EventPump,
@@ -84,17 +88,14 @@ impl GameWindow {
             .subsystem()
             .vulkan_get_proc_address_function()
             .context("SDL Vulkan loader has no vkGetInstanceProcAddr")?;
-        let functions = ash::StaticFn::load(|name| {
-            if name == c"vkGetInstanceProcAddr" {
-                get_proc as *const () as *const _
-            } else {
-                ptr::null()
-            }
-        });
+        let functions = ash::StaticFn {
+            get_instance_proc_addr: get_proc,
+        };
         let entry = unsafe { ash::Entry::from_static_fn(functions) };
         let instance = VulkanInstance::new(entry, &extensions)?;
+        let surface = Surface::new(&window, &instance)?;
         let mut canvas =
-            create_canvas(window, &instance).context("creating the Vulkan renderer")?;
+            create_canvas(window, &instance, &surface).context("creating the Vulkan renderer")?;
         let device_name = device_name(&canvas, &instance)?;
         canvas.set_logical_size(
             FRAME_WIDTH,
@@ -125,6 +126,7 @@ impl GameWindow {
         Ok(Self {
             frame,
             canvas,
+            _surface: surface,
             _instance: instance,
             _window: window_context,
             events,
@@ -211,6 +213,27 @@ impl GameWindow {
         })
     }
 
+    /// Move the system pointer to a native game pixel after keyboard focus changes.
+    pub fn warp_pointer(&mut self, point: (i32, i32)) -> Result<()> {
+        ensure!(
+            (0..FRAME_WIDTH as i32).contains(&point.0)
+                && (0..FRAME_HEIGHT as i32).contains(&point.1),
+            "pointer target outside the game canvas"
+        );
+        let (mut x, mut y) = (0.0, 0.0);
+        unsafe {
+            checked(render::SDL_RenderCoordinatesToWindow(
+                self.canvas.raw(),
+                point.0 as f32 + 0.5,
+                point.1 as f32 + 0.5,
+                &mut x,
+                &mut y,
+            ))?;
+            sdl3::sys::mouse::SDL_WarpMouseInWindow(self.canvas.window().raw(), x, y);
+        }
+        Ok(())
+    }
+
     fn native_point(&self, x: f32, y: f32) -> Result<Option<(i32, i32)>> {
         let (mut native_x, mut native_y) = (0.0, 0.0);
         // SDL applies the current output pixel density and the same letterbox
@@ -230,7 +253,11 @@ impl GameWindow {
     }
 }
 
-fn create_canvas(window: Window, instance: &VulkanInstance) -> Result<WindowCanvas> {
+fn create_canvas(
+    window: Window,
+    instance: &VulkanInstance,
+    surface: &Surface,
+) -> Result<WindowCanvas> {
     unsafe {
         let props = properties::SDL_CreateProperties();
         ensure!(props != 0, "{}", sdl3::get_error());
@@ -255,12 +282,42 @@ fn create_canvas(window: Window, instance: &VulkanInstance) -> Result<WindowCanv
             render::SDL_PROP_RENDERER_CREATE_PRESENT_VSYNC_NUMBER,
             1,
         ))?;
-        let renderer = NonNull::new(render::SDL_CreateRendererWithProperties(props))
-            .ok_or_else(sdl3::get_error)?;
-        Ok(WindowCanvas::from_window_and_renderer(
-            window,
-            renderer.as_ptr(),
-        ))
+        checked(properties::SDL_SetNumberProperty(
+            props,
+            render::SDL_PROP_RENDERER_CREATE_VULKAN_SURFACE_NUMBER,
+            surface.handle.as_raw() as i64,
+        ))?;
+        let adapters = surface.adapters(instance)?;
+        ensure!(
+            !adapters.is_empty(),
+            "no Vulkan 1.1 device can present to this window"
+        );
+        let mut last_error = None;
+        for adapter in adapters {
+            checked(properties::SDL_SetPointerProperty(
+                props,
+                render::SDL_PROP_RENDERER_CREATE_VULKAN_PHYSICAL_DEVICE_POINTER,
+                adapter.device.as_raw() as usize as *mut _,
+            ))?;
+            checked(properties::SDL_SetNumberProperty(
+                props,
+                render::SDL_PROP_RENDERER_CREATE_VULKAN_GRAPHICS_QUEUE_FAMILY_INDEX_NUMBER,
+                i64::from(adapter.graphics),
+            ))?;
+            checked(properties::SDL_SetNumberProperty(
+                props,
+                render::SDL_PROP_RENDERER_CREATE_VULKAN_PRESENT_QUEUE_FAMILY_INDEX_NUMBER,
+                i64::from(adapter.present),
+            ))?;
+            if let Some(renderer) = NonNull::new(render::SDL_CreateRendererWithProperties(props)) {
+                return Ok(WindowCanvas::from_window_and_renderer(
+                    window,
+                    renderer.as_ptr(),
+                ));
+            }
+            last_error = Some(sdl3::get_error());
+        }
+        Err(last_error.unwrap().into())
     }
 }
 

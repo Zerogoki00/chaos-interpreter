@@ -7,7 +7,7 @@ pub(crate) const API: u32 = vk::API_VERSION_1_1;
 /// Keeps the entry and its dispatch table available until instance destruction.
 pub(crate) struct VulkanInstance {
     pub(crate) instance: Instance,
-    _entry: Entry,
+    pub(crate) entry: Entry,
 }
 
 impl VulkanInstance {
@@ -30,10 +30,7 @@ impl VulkanInstance {
                 .application_info(&app)
                 .enabled_extension_names(&extension_names);
             let instance = entry.create_instance(&info, None)?;
-            Ok(Self {
-                instance,
-                _entry: entry,
-            })
+            Ok(Self { instance, entry })
         }
     }
 }
