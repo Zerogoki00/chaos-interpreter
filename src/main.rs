@@ -3,6 +3,7 @@ mod pixels;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nss_emulator::render::Vulkan;
+use nss_emulator::script::vm::{Action, Vm};
 use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
 use sha2::{Digest, Sha256};
@@ -22,6 +23,15 @@ struct Cli {
 enum Command {
     /// Load the configured NSS entry and list its file slots and frames.
     Boot,
+    /// Execute NSS until a host operation, the step limit, or the end of the script.
+    Run {
+        /// Maximum number of semantic steps.
+        #[arg(long, default_value_t = 10000)]
+        steps: usize,
+        /// Print the file, frame, raw byte PC, and effect of each step.
+        #[arg(long)]
+        trace: bool,
+    },
     /// Compare installed script bytes and index digests with the native reference.
     VerifyIndex,
     /// Replay the native sprite scanlines and compare offscreen readback.
@@ -37,6 +47,10 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Run { steps, trace } => {
+            let context = ScriptContext::boot(&Vfs::mount(&cli.game_dir)?)?;
+            run(&context, steps, trace)?;
+        }
         Command::VerifyPixels { cpu_only } => {
             let capture = pixels::NativePixels::load()?;
             println!("CPU: {} native pixels matched.", capture.check_cpu()?);
@@ -88,6 +102,54 @@ fn main() -> Result<()> {
                 Sha256::digest(&bytes)
             );
         }
+    }
+    Ok(())
+}
+
+fn run(context: &ScriptContext, limit: usize, trace: bool) -> Result<()> {
+    let mut vm = Vm::new(context);
+    for _ in 0..limit {
+        let Some(step) = vm.step()? else { break };
+        let name = display_bytes(&context.frame(step.frame).name);
+        let path = display_bytes(&context.files[step.frame.slot].path);
+        if let Action::CreateSound {
+            name: sound,
+            category,
+            path: asset,
+        } = &step.action
+        {
+            println!(
+                "{path} / {name} @{}  CreateSound({:?}, {}, {:?})",
+                step.pc,
+                display_bytes(sound),
+                display_bytes(category),
+                display_bytes(asset)
+            );
+            println!("Paused at the audio handler.");
+            return Ok(());
+        }
+        if trace {
+            let effect = match step.action {
+                Action::Assign(key, value) => format!("{} = {value}", display_bytes(&key)),
+                Action::Call(callee) => {
+                    format!("call {}", display_bytes(&context.frame(callee).name))
+                }
+                Action::Branch(taken) => format!("branch {taken}"),
+                Action::Return => "return".into(),
+                Action::Skip => "skip".into(),
+                Action::CreateSound { .. } => unreachable!(),
+            };
+            println!("{path} / {name} @{}  {effect}", step.pc);
+        }
+    }
+    if let Some((id, pc)) = vm.position() {
+        println!(
+            "Paused after {limit} steps in {} / {} at byte {pc}.",
+            display_bytes(&context.files[id.slot].path),
+            display_bytes(&context.frame(id).name)
+        );
+    } else {
+        println!("NSS execution complete.");
     }
     Ok(())
 }

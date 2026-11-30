@@ -1,0 +1,125 @@
+use anyhow::Result;
+use nss_emulator::script::vm::{Action, Value, Vm};
+use nss_emulator::script::ScriptContext;
+use nss_emulator::vfs::Vfs;
+use std::fs;
+use tempfile::tempdir;
+
+fn context(source: &[u8]) -> Result<ScriptContext> {
+    let root = tempdir()?;
+    fs::write(root.path().join("test.nss"), source)?;
+    ScriptContext::load(&Vfs::mount(root.path())?, b"test.nss", b"main")
+}
+
+fn run_to_end(vm: &mut Vm<'_>) -> Result<()> {
+    for _ in 0..100 {
+        if vm.step()?.is_none() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("test script did not terminate")
+}
+
+#[test]
+fn native_grouping_branches_and_loop_back_edges() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    $a = 1+2*3;
+    #a = 1+(2*3);
+    $b = 2<1<3;
+    $c = 0.5<0.9;
+    $d = 1||0&&0;
+    $e = (5.9%2.2)*10;
+    $f = 0.5==0.9;
+    while($i < 5) {
+        $i = $i+1;
+        if ($i == 3) { break; }
+    }
+    if(0) { $bad=1; }
+    else if (1) { $msg="yes,;{}"; }
+    else { $bad=2; }
+    if (1) { $ok=true; } else if(1) { $bad=3; } else { $bad=4; }
+}
+"#,
+    )?;
+    let mut vm = Vm::new(&ctx);
+    run_to_end(&mut vm)?;
+    for (name, value) in [
+        (b"$a".as_slice(), 9.),
+        (b"#a", 7.),
+        (b"$b", 0.),
+        (b"$c", 0.),
+        (b"$d", 0.),
+        (b"$e", 10.),
+        (b"$f", 1.),
+        (b"$i", 3.),
+        (b"$ok", 1.),
+    ] {
+        assert_eq!(vm.variables.get(name), Some(&Value::Number(value)));
+    }
+    assert_eq!(
+        vm.variables.get(b"$msg"),
+        Some(&Value::Text(b"yes,;{}".to_vec()))
+    );
+    assert_eq!(vm.variables.get(b"$bad"), None);
+    Ok(())
+}
+
+#[test]
+fn omitted_formals_and_duplicate_functions() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main { F("one,;two"); F(); Clear(42); Clear(); D(); }
+function F("name") { Remember("name"); }
+function Remember("$seen") { }
+function Clear("$tmp") { }
+function D() { D(); }
+function D() { $second = 1; }
+"#,
+    )?;
+    let mut vm = Vm::new(&ctx);
+    run_to_end(&mut vm)?;
+    assert_eq!(
+        vm.variables.get(b"$seen"),
+        Some(&Value::Text(b"one,;two".to_vec()))
+    );
+    assert_eq!(vm.variables.get(b"$tmp"), Some(&Value::Text(Vec::new())));
+    assert_eq!(vm.variables.get(b"$second"), Some(&Value::Number(1.)));
+    Ok(())
+}
+
+#[test]
+fn native_dispatch_precedes_a_script_function_and_parks_at_its_pc() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main { CreateSound("a", BGM, "p"); $later=1; }
+function CreateSound() { $shadow=1; }
+"#,
+    )?;
+    let mut vm = Vm::new(&ctx);
+    let first = vm.step()?.unwrap();
+    assert_eq!(
+        first.action,
+        Action::CreateSound {
+            name: b"a".into(),
+            category: b"BGM".into(),
+            path: b"p".into()
+        }
+    );
+    let second = vm.step()?.unwrap();
+    assert_eq!((first.pc, first.action), (second.pc, second.action));
+    assert!(vm.variables.get(b"$shadow").is_none() && vm.variables.get(b"$later").is_none());
+    Ok(())
+}
+
+#[test]
+fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
+    let ctx = context(b"\nchapter main { Fade(\"object\", 0, 0); }\n")?;
+    let mut vm = Vm::new(&ctx);
+    let message = format!("{:#}", vm.step().unwrap_err());
+    assert!(
+        message.contains("test.nss / main at byte 16") && message.contains("native handler Fade")
+    );
+    Ok(())
+}

@@ -1,6 +1,9 @@
+mod call;
+mod expression;
 mod index;
 mod source;
 pub mod verify;
+pub mod vm;
 
 use crate::vfs::{boot_path, display_bytes, Vfs};
 use anyhow::{ensure, Context, Result};
@@ -66,7 +69,7 @@ pub struct ScriptFile {
     pub frames: Vec<Frame>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameId {
     pub slot: usize,
     pub frame: usize,

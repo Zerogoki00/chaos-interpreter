@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use nss_emulator::script::vm::{Action, Value, Vm};
 use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::vfs::{guest_bytes, Asset, Vfs};
 use sha2::{Digest, Sha256};
@@ -8,6 +9,60 @@ fn game_dir() -> PathBuf {
     std::env::var_os("NSS_GAME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn boot_dispatch_matches_x86_through_the_first_sound_request() -> Result<()> {
+    let ctx = ScriptContext::boot(&Vfs::mount(&game_dir())?)?;
+    let mut vm = Vm::new(&ctx);
+    let mut rows = include_str!("../fixtures/boot_dispatch.tsv")
+        .lines()
+        .skip(1);
+    for _ in 0..100 {
+        let step = vm.step()?.context("boot ended early")?;
+        if step.action == Action::Return {
+            continue;
+        }
+        let row = format!(
+            "{}\t{}\t{}",
+            step.frame.slot,
+            std::str::from_utf8(&ctx.frame(step.frame).name)?,
+            step.pc
+        );
+        assert_eq!(Some(row.as_str()), rows.next());
+        if let Action::CreateSound {
+            name,
+            category,
+            path,
+        } = step.action
+        {
+            assert!(rows.next().is_none());
+            assert_eq!(
+                (name, category, path),
+                (
+                    b"CH00".to_vec(),
+                    b"BGM".to_vec(),
+                    b"sound/bgm/CH00".to_vec()
+                )
+            );
+            for (key, value) in [
+                (
+                    "#SYSTEM_product_code",
+                    Value::Text(b"CHAOS;HEAD TRIAL WEB VERSION2".into()),
+                ),
+                ("#SYSTEM_loading_image_x", Value::Number(1280.)),
+                ("$SYSTEM_spt_name", Value::Text(b"boot".into())),
+                ("$BGM_Init", Value::Number(1.)),
+                ("$音楽データ", Value::Text(b"CH00".into())),
+                ("$場所指定", Value::Text(b"sound/bgm/CH00".into())),
+            ] {
+                assert_eq!(vm.variables.get(&guest_bytes(key)?), Some(&value));
+            }
+            return Ok(());
+        }
+    }
+    anyhow::bail!("first sound request was not reached")
 }
 
 #[test]

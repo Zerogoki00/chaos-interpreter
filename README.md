@@ -13,6 +13,19 @@ The runner reads the startup path from the CP932 script section in system.ini. I
 
 The verification command checks the source identity and index digest of each of the 260 loose scripts as an independent root. The captured digests in [the reference manifest](fixtures/native_index.tsv) come from the original x86 indexer.
 
+## Execute the boot script
+
+~~~sh
+cargo run -- --game-dir .. run
+cargo run -- --game-dir .. run --steps 6 --trace
+~~~
+
+The bootstrap VM runs the opening assignments, braced conditionals and loops, and script function calls. It retains CP932 names, separate common and scenario variables, and per-function arguments across calls. The trace prints semantic steps at their raw source byte offsets. On this installation the VM reaches CreateSound("CH00", BGM, "sound/bgm/CH00") in CreateBGM3 at byte 16254 of nss/function.nss and pauses there.
+
+The [boot dispatch capture](fixtures/boot_dispatch.tsv) records 62 statement locations from the original x86 interpreter at its keyword dispatch site (0x45C50E). The comparison starts with empty variable tables and covers the first call to the sound constructor (0x40A460). The capture supplied heap and event services, followed frame handoffs, and bypassed read-text tracking and system-property reactions. The installed test also checks six resulting variables and all three sound arguments.
+
+The next milestone is to handle this sound request and continue boot toward the title choice. Audio playback, timed workers, presentation, and save/restore are pending. The VM reports unsupported statements with their file and byte offset.
+
 ## Asset lookup
 
 From this repository, with the game in its parent directory, inspect the asset returned for a guest path.
@@ -45,4 +58,4 @@ cargo test
 cargo test --test installed -- --ignored
 ~~~
 
-The installed tests default to the parent directory. Set the environment variable NSS_GAME_DIR to select another installation of the analyzed translation.
+The installed tests default to the parent directory. Set the environment variable `NSS_GAME_DIR` to select another installation of the analyzed translation. With that installation and a Vulkan 1.1 device available, `cargo test -- --include-ignored` runs the entire suite.
