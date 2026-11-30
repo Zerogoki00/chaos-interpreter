@@ -6,6 +6,7 @@ description = "A native Rust player in development for NitroplusSystem2 NSS scri
 
 [dependencies]
 anyhow = "1"
+ash = "0.38"
 clap = { version = "4.5", features = ["derive"] }
 encoding_rs = "0.8"
 flate2 = "1"

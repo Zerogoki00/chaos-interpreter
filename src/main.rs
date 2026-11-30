@@ -1,5 +1,8 @@
+mod pixels;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use nss_emulator::render::Vulkan;
 use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
 use sha2::{Digest, Sha256};
@@ -21,6 +24,12 @@ enum Command {
     Boot,
     /// Compare installed script bytes and index digests with the native reference.
     VerifyIndex,
+    /// Replay the native sprite scanlines and compare offscreen readback.
+    VerifyPixels {
+        /// Run only the scalar Rust compositor.
+        #[arg(long)]
+        cpu_only: bool,
+    },
     /// Resolve a guest filename and identify the bytes visible to the engine.
     Asset { path: String },
 }
@@ -28,6 +37,18 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::VerifyPixels { cpu_only } => {
+            let capture = pixels::NativePixels::load()?;
+            println!("CPU: {} native pixels matched.", capture.check_cpu()?);
+            if !cpu_only {
+                let mut gpu = Vulkan::new()?;
+                let count = capture.check_vulkan(&mut gpu)?;
+                println!(
+                    "Vulkan 1.1 on {}: {count} native pixels matched.",
+                    gpu.device_name()
+                );
+            }
+        }
         Command::Boot => {
             let vfs = Vfs::mount(&cli.game_dir)?;
             for archive in vfs.archives() {
