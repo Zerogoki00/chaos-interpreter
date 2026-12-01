@@ -8,7 +8,7 @@ Linux builds require Rust, pkg-config, SDL3 and libjpeg-turbo 3 development file
 cargo run --release --locked -- --game-dir .. play
 ~~~
 
-The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Add `--trace` after `play` to see guest calls and source locations. Both input paths enter the Start case. At byte 56616 its next texture reads `SCREEN`; the player reports this source location and exits. Screen capture, audible playback and the opening movie are the next steps toward chapter one.
+The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Add `--trace` after `play` to see guest calls and source locations. Both input paths enter Start, capture the menu as a texture at byte 56616 and run the following fade. The player then reports the pending `CreateMovie` for `dx/mv砂嵐.ngs` at byte 56728 of `TitleSelect` and exits.
 
 ## Boot and script indexing
 
@@ -53,6 +53,8 @@ For noninterlaced PNG color images, the original loader applies the file gamma, 
 ## Title reference
 
 The reference comes from the installed x86 game running in a private Wine prefix on an 800 × 600 client surface. A read-only observer recorded the original script locations and scene nodes. The fresh menu contains Start, Load, Config and Exit. A pointer over Start at (110, 88) activates its hover artwork. With the pointer outside the buttons, Down, Down, Up, Up moves focus through Load, Config, Load and Start. Both a click and Return reach `case タイトル開始` at byte 56174 and its first `CreateSE` at byte 56204. At the midpoint of the 5,000 ms mosaic transition, the installed comparison checks all 800 × 600 BGRA pixels against the x86 transition output. The native idle frame has SHA-256 `f1faf1592e13660d4703633fe42ca39a891ab5d19ee5514bd38055f33209dd0d` over its 480,000 top-down RGB pixels. [Installed title comparison](tests/title.rs)
+
+At Start, the exact source name `SCREEN` captures the current 800 × 600 canvas before the destination texture is registered. Each capture owns its pixels, so the next script statement can change the underlying scene without changing the captured image. The x86 observer read the texture at bytes 56728 and 57201, on either side of later scene updates. With the flash offscreen, both reads had SHA-256 `3e9de392def1070ccad67f2fc30eab74968662161d01dd48c731a7e32f6d0280` over the top-down BGRA bytes. In a second run, the flash mask was at (153, 5) when the guest captured it. The texture retained that frame as the mask moved to (−714, −545). [Start comparisons](tests/title.rs) · [Same-tick capture and replacement](tests/vm.rs)
 
 The scheduler uses a monotonic clock in milliseconds. The tests cover source locations, logical pixels and selected animation samples. Exact timing of every original animation tick remains open.
 

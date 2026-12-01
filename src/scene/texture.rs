@@ -2,7 +2,7 @@ use super::{decimal, exact_target, sprite_position, Scene};
 use super::{hierarchy::Content, Kind};
 use crate::image::{decode_image, ImageSurface};
 use crate::vfs::{display_bytes, Asset};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use std::rc::Rc;
 
 /// Bound CreateTexture operands. The name and image source use string mode.
@@ -21,47 +21,46 @@ impl TextureArgs {
     }
 }
 
-pub struct Texture<'a> {
-    pub(crate) node: crate::scene::Node,
-    pub asset: Asset<'a>,
-    pub surface: std::rc::Rc<ImageSurface>,
+/// Origin of a sprite's pixels, retained when it borrows a named image.
+#[derive(Clone)]
+pub enum TextureSource<'a> {
+    Asset(Asset<'a>),
+    Screen,
 }
 
-pub(super) struct LoadedImage<'a> {
-    pub asset: Asset<'a>,
+pub struct Texture<'a> {
+    pub(crate) node: crate::scene::Node,
+    pub source: TextureSource<'a>,
     pub surface: Rc<ImageSurface>,
 }
 
-impl<'a> LoadedImage<'a> {
-    fn shared(&self) -> Self {
-        let asset = match &self.asset {
-            Asset::Loose(path) => Asset::Loose(path.clone()),
-            Asset::Packed(archive, member) => Asset::Packed(archive, member),
-        };
-        Self {
-            asset,
-            surface: Rc::clone(&self.surface),
-        }
-    }
+#[derive(Clone)]
+pub(super) struct LoadedImage<'a> {
+    pub source: TextureSource<'a>,
+    pub surface: Rc<ImageSurface>,
 }
 
 impl<'a> Scene<'a> {
     pub(super) fn image_source(&self, source: &[u8]) -> Result<Option<LoadedImage<'a>>> {
-        if source.is_empty() {
-            return Ok(None);
+        match source {
+            b"" => return Ok(None),
+            b"SCREEN" => {
+                let surface = ImageSurface::capture_screen(&self.layers())?;
+                return Ok(Some(LoadedImage {
+                    source: TextureSource::Screen,
+                    surface: Rc::new(surface),
+                }));
+            }
+            b"VIDEO" => bail!("CreateTexture VIDEO capture is pending"),
+            _ => {}
         }
-        ensure!(
-            !matches!(source, b"SCREEN" | b"VIDEO"),
-            "CreateTexture {} capture is pending",
-            display_bytes(source)
-        );
         let named = || {
             self.extras.iter().find_map(|e| {
                 if !self.matches(&e.node, source) {
                     return None;
                 }
                 match &e.content {
-                    Content::Image(resource) => Some(resource.shared()),
+                    Content::Image(resource) => Some(resource.clone()),
                     _ => None,
                 }
             })
@@ -87,7 +86,7 @@ impl<'a> Scene<'a> {
             );
         }
         Ok(Some(LoadedImage {
-            asset,
+            source: TextureSource::Asset(asset),
             surface: Rc::new(surface),
         }))
     }
@@ -106,7 +105,7 @@ impl<'a> Scene<'a> {
             let node = self.register(&args.name, Kind::Texture, decimal(&args.priority), x, y);
             self.textures.push(Texture {
                 node,
-                asset: image.asset,
+                source: image.source,
                 surface: image.surface,
             });
         } else {

@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 pub const FRAME_WIDTH: u32 = 800;
 pub const FRAME_HEIGHT: u32 = 600;
 pub const FRAME_BYTES: usize = FRAME_WIDTH as usize * FRAME_HEIGHT as usize * 4;
+pub const FRAME_CLEAR: u32 = 0xff00_0000;
 
 /// A half-open rectangle in logical screen pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +37,7 @@ pub struct Mask<'a> {
 
 impl Mask<'_> {
     fn sample(&self, x: u32, y: u32) -> u32 {
-        let color = sample(self.surface, self.destination, x, y);
+        let color = sample(self.surface, self.destination, x, y, mask_x_coordinate);
         if color >> 24 == 0 {
             0
         } else {
@@ -115,7 +116,13 @@ pub(super) struct Draw<'a> {
 
 impl Draw<'_> {
     fn sample(&self, x: u32, y: u32) -> u32 {
-        sample(self.layer.surface, self.layer.destination, x, y)
+        sample(
+            self.layer.surface,
+            self.layer.destination,
+            x,
+            y,
+            sample_coordinate,
+        )
     }
 
     fn effects(&self, x: u32, y: u32, pixel: SpritePixel) -> u32 {
@@ -124,7 +131,13 @@ impl Draw<'_> {
         let dest = pixel.destination.to_le_bytes();
         let mut weight = [0; 4];
         if let Some(transition) = &self.layer.transition {
-            let map = sample(transition.surface, self.layer.destination, x, y);
+            let map = sample(
+                transition.surface,
+                self.layer.destination,
+                x,
+                y,
+                sample_coordinate,
+            );
             let level = u32::from(transition.levels[((map >> 8) & 255) as usize]);
             let mut opacity = (u32::from(pixel.opacity) * level) >> 8;
             if let Some(mask) = mask {
@@ -219,7 +232,15 @@ impl Draw<'_> {
     }
 }
 
-fn sample(surface: Surface<'_>, destination: Rect, x: u32, y: u32) -> u32 {
+pub(super) type CoordinateMap = fn(u32, i32, u32, u32) -> u32;
+
+fn sample(
+    surface: Surface<'_>,
+    destination: Rect,
+    x: u32,
+    y: u32,
+    horizontal: CoordinateMap,
+) -> u32 {
     match surface {
         Surface::Solid(color) => color,
         Surface::Bgra {
@@ -228,7 +249,7 @@ fn sample(surface: Surface<'_>, destination: Rect, x: u32, y: u32) -> u32 {
             height,
             stride,
         } => {
-            let sx = sample_coordinate(x, destination.x, destination.width, width);
+            let sx = horizontal(x, destination.x, destination.width, width);
             let sy = sample_coordinate(y, destination.y, destination.height, height);
             let i = sy as usize * stride + sx as usize * 4;
             u32::from_le_bytes(pixels[i..i + 4].try_into().unwrap())
@@ -239,6 +260,19 @@ fn sample(surface: Surface<'_>, destination: Rect, x: u32, y: u32) -> u32 {
 pub(super) fn sample_coordinate(pixel: u32, origin: i32, extent: u32, source_size: u32) -> u32 {
     let local = (i64::from(pixel) - i64::from(origin)) as u64;
     (local * u64::from(source_size) / u64::from(extent)) as u32
+}
+
+pub(super) fn mask_x_coordinate(x: u32, origin: i32, span: u32, width: u32) -> u32 {
+    let local = (i64::from(x) - i64::from(origin)) as u64;
+    let last = width - 1;
+    // The native quad's right vertex carries the last texel's U. At 0x471BC3 the
+    // rasterizer truncates its 16.16 increment, with a unit step for a 1:1 span.
+    let step = if span == width || span == last {
+        1 << 16
+    } else {
+        (u64::from(last) << 16) / u64::from(span)
+    };
+    ((local * step) >> 16) as u32
 }
 
 pub(super) fn visible_draws<'a>(layers: &[Layer<'a>]) -> Result<Vec<Draw<'a>>> {

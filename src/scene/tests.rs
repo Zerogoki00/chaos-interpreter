@@ -87,9 +87,10 @@ fn unrecognized_loose_file_falls_back_to_named_image_but_decode_errors_propagate
     ));
     fs::write(&card, jpeg)?;
     tex(&mut scene, b"button", b"card")?;
-    assert!(
-        matches!(&scene.texture(b"button").unwrap().asset, crate::vfs::Asset::Loose(path) if path == &card)
-    );
+    assert!(matches!(
+        &scene.texture(b"button").unwrap().source,
+        TextureSource::Asset(crate::vfs::Asset::Loose(path)) if path == &card
+    ));
     Ok(())
 }
 

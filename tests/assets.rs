@@ -1,4 +1,5 @@
 use anyhow::Result;
+use nss_emulator::scene::TextureSource;
 use nss_emulator::script::{vm::Vm, ScriptContext};
 use nss_emulator::sound::Category;
 use nss_emulator::vfs::{guest_bytes, Asset, Vfs};
@@ -94,7 +95,10 @@ fn texture_decodes_the_compressed_archive_member_before_a_loose_file() -> Result
     let mut vm = Vm::with_vfs(&ctx, &vfs);
     vm.step()?.unwrap();
     let logo = vm.scene().unwrap().texture(b"logo").unwrap();
-    assert!(matches!(logo.asset, Asset::Packed(_, member) if member.name == b"image.bin"));
+    assert!(matches!(
+        logo.source,
+        TextureSource::Asset(Asset::Packed(_, member)) if member.name == b"image.bin"
+    ));
     assert_eq!(
         (logo.surface.width, logo.surface.height, logo.surface.stride),
         (3, 2, 12)

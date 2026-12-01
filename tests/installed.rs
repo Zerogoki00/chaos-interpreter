@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use nss_emulator::scene::Scene;
+use nss_emulator::scene::{Scene, TextureSource};
 use nss_emulator::script::vm::{Action, Value, Vm};
 use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::sound::Category;
@@ -150,7 +150,7 @@ fn check_boot_logo_textures(scene: &Scene<'_>, root: &Path) -> Result<()> {
         );
         let path = root.join(source);
         assert!(
-            matches!(&texture.asset, Asset::Loose(p) if p == &path),
+            matches!(&texture.source, TextureSource::Asset(Asset::Loose(p)) if p == &path),
             "{source}"
         );
         let surface = &texture.surface;

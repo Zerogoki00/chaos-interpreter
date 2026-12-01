@@ -175,17 +175,20 @@ impl<'a> Scene<'a> {
                 let to = decimal(arg(3)?).clamp(0, 1000);
                 let edge = decimal(arg(4)?).clamp(0, 1000);
                 let ease = Ease::parse(arg(5)?);
-                let names = self.selected(name);
+                let mut names = self.selected(name);
+                names.retain(|path| self.node(path).is_some_and(Node::drawable));
                 if names.is_empty() {
                     return Ok(());
                 }
-                let Some(image) = self.image_source(arg(6)?)? else {
+                let source = arg(6)?;
+                if source == b"SCREEN" {
+                    // The native callback clears each target's old transition before its own capture.
+                    bail!("DrawTransition SCREEN capture per target is pending");
+                }
+                let Some(image) = self.image_source(source)? else {
                     return Ok(());
                 };
                 for path in names {
-                    if !self.node(&path).is_some_and(Node::drawable) {
-                        continue;
-                    }
                     self.transitions.remove(&path);
                     let first = from * 255 / 1000;
                     let last = to * 255 / 1000;

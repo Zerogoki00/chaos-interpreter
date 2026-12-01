@@ -2,7 +2,8 @@ mod frame;
 pub(crate) mod instance;
 mod vulkan;
 pub use frame::{
-    compose_cpu, Layer, Mask, Rect, Surface, Transition, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH,
+    compose_cpu, Layer, Mask, Rect, Surface, Transition, FRAME_BYTES, FRAME_CLEAR, FRAME_HEIGHT,
+    FRAME_WIDTH,
 };
 pub use vulkan::Vulkan;
 

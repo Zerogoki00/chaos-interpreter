@@ -155,6 +155,7 @@ impl Vfs {
     }
 }
 
+#[derive(Clone)]
 pub enum Asset<'a> {
     Loose(PathBuf),
     Packed(&'a Archive, &'a Member),

@@ -1,5 +1,5 @@
 use super::super::{
-    frame::{sample_coordinate, visible_draws},
+    frame::{mask_x_coordinate, sample_coordinate, visible_draws, CoordinateMap},
     Layer, Rect, Surface, FRAME_BYTES,
 };
 use crate::render::{FRAME_HEIGHT, FRAME_WIDTH};
@@ -99,7 +99,9 @@ impl<'a> Upload<'a> {
             if d.ordered_mask() {
                 ordered.push(records.len() as u32);
             }
-            let mut descriptor = |source: Option<(Surface<'a>, Rect)>| -> Result<[u32; 4]> {
+            let mut descriptor = |source: Option<(Surface<'a>, Rect)>,
+                                  horizontal: CoordinateMap|
+             -> Result<[u32; 4]> {
                 let Some((surface, rect)) = source else {
                     return Ok([0, 0, 0, 2]);
                 };
@@ -119,8 +121,7 @@ impl<'a> Upload<'a> {
                         })?;
                         let x_map = record_words + maps.len() as u32;
                         maps.extend(
-                            (d.left..d.right)
-                                .map(|x| sample_coordinate(x, rect.x, rect.width, width)),
+                            (d.left..d.right).map(|x| horizontal(x, rect.x, rect.width, width)),
                         );
                         let y_map = record_words + maps.len() as u32;
                         maps.extend(
@@ -131,13 +132,20 @@ impl<'a> Upload<'a> {
                     }
                 }
             };
-            let source = descriptor(Some((d.layer.surface, d.layer.destination)))?;
-            let mask = descriptor(d.layer.mask.map(|m| (m.surface, m.destination)))?;
+            let source = descriptor(
+                Some((d.layer.surface, d.layer.destination)),
+                sample_coordinate,
+            )?;
+            let mask = descriptor(
+                d.layer.mask.map(|m| (m.surface, m.destination)),
+                mask_x_coordinate,
+            )?;
             let transition = descriptor(
                 d.layer
                     .transition
                     .as_ref()
                     .map(|t| (t.surface, d.layer.destination)),
+                sample_coordinate,
             )?;
             let mut record = [0; RECORD_WORDS as usize];
             record[..4].copy_from_slice(&[d.left, d.top, d.right, d.bottom]);

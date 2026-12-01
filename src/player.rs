@@ -57,7 +57,7 @@ pub fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Res
 
 #[cfg(target_os = "linux")]
 pub fn play(context: &ScriptContext, vfs: &Vfs, trace: bool) -> Result<()> {
-    use nss_emulator::render::Vulkan;
+    use nss_emulator::render::{Vulkan, FRAME_CLEAR};
     use nss_emulator::window::{GameWindow, InputEvent, WindowKey};
     use std::time::{Duration, Instant};
 
@@ -102,7 +102,7 @@ pub fn play(context: &ScriptContext, vfs: &Vfs, trace: bool) -> Result<()> {
             return Ok(());
         }
         let layers = vm.scene().expect("game VM owns its scene").layers();
-        window.present(gpu.compose(0xff00_0000, &layers)?)?;
+        window.present(gpu.compose(FRAME_CLEAR, &layers)?)?;
         std::thread::sleep(Duration::from_micros(16_667).saturating_sub(frame_start.elapsed()));
     }
 }

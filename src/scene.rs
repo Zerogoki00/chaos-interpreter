@@ -22,7 +22,7 @@ pub use node::Node;
 use node::{parent, path_matches, segment_matches, within};
 use position::sprite_position;
 use std::collections::HashMap;
-pub use texture::{Texture, TextureArgs};
+pub use texture::{Texture, TextureArgs, TextureSource};
 use time::{Ease, Tween};
 
 pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -> bool {

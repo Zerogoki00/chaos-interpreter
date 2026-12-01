@@ -679,7 +679,6 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
     )?;
     let vfs = Vfs::mount(root.path())?;
     for (source, reason) in [
-        ("SCREEN", "SCREEN capture is pending"),
         ("VIDEO", "VIDEO capture is pending"),
         ("png", "reading PNG header"),
         ("bmp", "BMP texture decoding is pending"),
@@ -703,6 +702,49 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
             assert!(scene.textures().is_empty());
             assert!(vm.variables.get(b"$done").is_none());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_screen_transition_preserves_the_existing_action_on_retry() -> Result<()> {
+    let script = r#"
+chapter main {
+    CreateColor("sprite", 0, 0, 0, 4, 1, WHITE);
+    LoadImage("map", "SCREEN");
+    DrawTransition("missing", 0, 0, 1000, 100, LINEAR, "SCREEN", true);
+    DrawTransition("map", 0, 0, 1000, 100, LINEAR, "SCREEN", true);
+    DrawTransition("sprite", 120, 0, 1000, 100, LINEAR, "map.jpg", false);
+    DrawTransition("sprite", 0, 0, 1000, 100, LINEAR, "SCREEN", true);
+    $done=1;
+}
+"#;
+    let ctx = context(script.as_bytes())?;
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("map.jpg"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    for _ in 0..5 {
+        vm.step()?.unwrap();
+    }
+    let pc = script.rfind("DrawTransition").unwrap();
+    for _ in 0..2 {
+        let err = format!("{:#}", vm.step().unwrap_err());
+        assert!(
+            err.contains("DrawTransition SCREEN capture per target is pending"),
+            "{err}"
+        );
+        assert_eq!(vm.position().unwrap().1, pc);
+        assert_eq!(
+            vm.scene()
+                .unwrap()
+                .action_left(b"sprite", b"DrawTransition"),
+            120
+        );
+        assert!(vm.variables.get(b"$done").is_none());
     }
     Ok(())
 }
@@ -1389,5 +1431,56 @@ chapter main {
     run_to_end(&mut vm)?;
     assert_eq!(vm.variables.get(b"$continued"), Some(&Value::Number(1.)));
     assert_eq!(vm.scene().unwrap().rectangle(b"same").unwrap().priority, 7);
+    Ok(())
+}
+
+#[test]
+fn screen_textures_capture_each_statement_before_replacing_its_destination() -> Result<()> {
+    use nss_emulator::scene::TextureSource;
+
+    let ctx = context(
+        br#"
+chapter main {
+    CreateColor("first", 1, 0, 0, 4, 1, RED);
+    CreateColor("bottom", 1, 796, 599, 4, 1, BLUE);
+    CreateTexture("first", 2, 0, 0, "SCREEN");
+    CreateColor("tint", 3, 0, 0, 4, 1, #00ff0080);
+    CreateTexture("second", 4, 0, 0, "SCREEN");
+    Delete("tint");
+    Delete("bottom");
+    CreateTexture("file", 5, 0, 50, "screen");
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("SCREEN"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    run_to_end(&mut vm)?;
+
+    let scene = vm.scene().unwrap();
+    assert!(scene.rectangles().is_empty());
+    for (name, top) in [
+        (b"first".as_slice(), [0, 0, 255, 255]),
+        (b"second", [0, 127, 127, 255]),
+    ] {
+        let texture = scene.texture(name).unwrap();
+        assert!(matches!(texture.source, TextureSource::Screen));
+        let image = &texture.surface;
+        assert_eq!((image.width, image.height, image.stride), (800, 600, 3200));
+        assert_eq!(image.pixels.len(), 600 * 3200);
+        assert!(!image.has_alpha);
+        // Half-alpha green blended over red leaves alpha 191 on the canvas.
+        // The native SCREEN copy keeps the blended RGB and sets alpha to 255.
+        assert_eq!(&image.pixels[..4], &top);
+        assert_eq!(&image.pixels[16..20], &[0, 0, 0, 255]);
+        assert_eq!(image.pixels.last_chunk::<4>(), Some(&[255, 0, 0, 255]));
+    }
+    let file = scene.texture(b"file").unwrap();
+    assert!(matches!(file.source, TextureSource::Asset(_)));
+    assert_eq!((file.surface.width, file.surface.height), (3, 2));
     Ok(())
 }

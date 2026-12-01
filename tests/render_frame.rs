@@ -383,3 +383,59 @@ fn vulkan_matches_native_masked_and_transition_pixels() -> Result<()> {
         Ok(())
     })
 }
+
+fn compare_native_mask_coordinates(
+    render: impl FnOnce(u32, &[Layer<'_>], &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let mask_pixels = [0x11, 0x25, 0x40, 0x71, 0xb3]
+        .map(|blue| [blue, 0, 0, 255])
+        .concat();
+    // Original rows from the quad builder (0x471AA0), mask rasterizer (0x4134D0)
+    // and white sprite blit (0x4131D0). The first row advances past x = -2,
+    // then clips again at x = 1. Its 16.16 increment is 21845.
+    let cases = [
+        (5, 12, -2, 1, [0, 0x10, 0x24, 0x24, 0x24, 0x3f, 0x3f, 0x3f]),
+        (5, 5, 0, 0, [0x10, 0x24, 0x3f, 0x70, 0xb2, 0, 0, 0]),
+        (5, 4, 0, 0, [0x10, 0x24, 0x3f, 0x70, 0, 0, 0, 0]),
+        (1, 8, 0, 0, [0x10; 8]),
+        (5, 2, 0, 0, [0x10, 0x3f, 0, 0, 0, 0, 0, 0]),
+    ];
+    let mut draws = Vec::new();
+    for (y, &(width, span, origin, left, _)) in cases.iter().enumerate() {
+        let y = y as i32;
+        let mut draw = layer(Surface::Solid(0xffffffff), rect(0, y, 8, 1));
+        draw.clip = Some(rect(left, y, 8 - left as u32, 1));
+        draw.mask = Some(Mask {
+            surface: Surface::Bgra {
+                pixels: &mask_pixels,
+                width,
+                height: 1,
+                stride: width as usize * 4,
+            },
+            destination: rect(origin, y, span, 1),
+        });
+        draws.push(draw);
+    }
+    let mut frame = vec![0; FRAME_BYTES];
+    render(0xff000000, &draws, &mut frame)?;
+    for (y, (_, _, _, _, expected)) in cases.into_iter().enumerate() {
+        let pixels = std::array::from_fn(|x| pixel(&frame, x, y));
+        assert_eq!(pixels, expected.map(|blue| 0xff000000 | blue), "row {y}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_matches_native_horizontal_mask_sampling() -> Result<()> {
+    compare_native_mask_coordinates(compose_cpu)
+}
+
+#[test]
+#[ignore = "requires a Vulkan 1.1 compute device"]
+fn vulkan_matches_native_horizontal_mask_sampling() -> Result<()> {
+    let mut gpu = Vulkan::new()?;
+    compare_native_mask_coordinates(|clear, layers, frame| {
+        frame.copy_from_slice(gpu.compose(clear, layers)?);
+        Ok(())
+    })
+}

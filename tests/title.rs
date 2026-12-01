@@ -1,10 +1,40 @@
 use anyhow::{bail, Context, Result};
-use nss_emulator::render::{Vulkan, FRAME_WIDTH};
-use nss_emulator::script::vm::{Action, Value, Vm};
-use nss_emulator::script::ScriptContext;
+use nss_emulator::render::{Rect, Surface, Vulkan, FRAME_CLEAR, FRAME_WIDTH};
+use nss_emulator::scene::TextureSource;
+use nss_emulator::script::vm::{Action, Step, Value, Vm};
+use nss_emulator::script::{FrameId, ScriptContext};
 use nss_emulator::vfs::{guest_bytes, Vfs};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+struct StartCapture {
+    drawn_masks: &'static [Rect],
+    sha256: &'static str,
+}
+
+const RESTING_MASK: Rect = Rect {
+    x: 1080,
+    y: 570,
+    width: 1200,
+    height: 900,
+};
+// The x86 Start texture had these BGRA digests at bytes 56728 and 57201.
+const BETWEEN_FLASHES: StartCapture = StartCapture {
+    drawn_masks: &[RESTING_MASK; 2],
+    sha256: "3e9de392def1070ccad67f2fc30eab74968662161d01dd48c731a7e32f6d0280",
+};
+const DURING_FLASH: StartCapture = StartCapture {
+    drawn_masks: &[Rect {
+        x: -47,
+        y: -145,
+        ..RESTING_MASK
+    }],
+    sha256: "33c7d82f932c75f4e56b49f927a4ad0df5f60d2cfb93ac70bcea9f007f700eef",
+};
+
+// For the capture between flashes, the default seed starts an 800 ms mask move
+// at +1000 ms. Confirming at +1600 lets the 300 ms click fade run past its reset.
+const START_INPUT_DELAY_MS: u64 = 1600;
 
 fn game_dir() -> PathBuf {
     std::env::var_os("NSS_GAME_DIR")
@@ -27,7 +57,7 @@ fn reach_menu(
                 if let Some(gpu) = gpu.as_deref_mut() {
                     now += 2500;
                     vm.advance_to(now)?;
-                    let frame = gpu.compose(0xff000000, &vm.scene().unwrap().layers())?;
+                    let frame = gpu.compose(FRAME_CLEAR, &vm.scene().unwrap().layers())?;
                     // Replayed in x86: original decoded title background and mosaic, 0x446820 at
                     // half duration, then all 600 scanlines through transition blitter 0x417950.
                     assert_eq!(
@@ -62,29 +92,121 @@ fn run_ready(vm: &mut Vm<'_>) -> Result<()> {
     bail!("menu did not yield")
 }
 
-/// The original Start case and its first script call identify the branch independently of focus.
-fn check_start_branch(vm: &mut Vm<'_>, context: &ScriptContext) -> Result<()> {
-    let mut selected = false;
-    for _ in 0..256 {
-        let step = vm.step()?.context("missing selected case body")?;
-        if context.frame(step.frame).name != b"TitleSelect" {
-            continue;
-        }
-        match step.action {
-            Action::SelectedCase(name) => {
-                assert_eq!(step.pc, 56174);
-                assert_eq!(name, guest_bytes("タイトル開始")?);
-                selected = true;
-            }
-            Action::Call(frame) if selected => {
-                assert_eq!(step.pc, 56204);
-                assert_eq!(context.frame(frame).name, b"CreateSE");
-                return Ok(());
-            }
-            _ => {}
+fn advance_menu_to(vm: &mut Vm<'_>, target: u64) -> Result<()> {
+    for _ in 0..2048 {
+        let next = vm.next_deadline().unwrap_or(target).min(target);
+        vm.advance_to(next)?;
+        run_ready(vm)?;
+        if next == target {
+            return Ok(());
         }
     }
-    bail!("Start body did not call CreateSE")
+    bail!("menu did not reach the input time")
+}
+
+fn next_title_step(vm: &mut Vm<'_>, context: &ScriptContext) -> Result<Step> {
+    for _ in 0..2048 {
+        if let Some(step) = vm.step()? {
+            if context.frame(step.frame).name == b"TitleSelect" {
+                return Ok(step);
+            }
+        } else {
+            vm.advance_to(
+                vm.next_deadline()
+                    .context("Start case is waiting indefinitely")?,
+            )?;
+        }
+    }
+    bail!("TitleSelect did not resume within 2048 dispatches")
+}
+
+fn reach_start_capture(vm: &mut Vm<'_>, context: &ScriptContext) -> Result<(FrameId, Vec<u8>)> {
+    let selected = next_title_step(vm, context)?;
+    assert_eq!(selected.pc, 56174);
+    assert_eq!(
+        selected.action,
+        Action::SelectedCase(guest_bytes("タイトル開始")?.into_owned())
+    );
+    let se = next_title_step(vm, context)?;
+    assert_eq!(se.pc, 56204);
+    assert!(matches!(se.action, Action::Call(frame) if context.frame(frame).name == b"CreateSE"));
+    for _ in 0..32 {
+        let step = next_title_step(vm, context)?;
+        if let Action::CreateTexture(args) = step.action {
+            assert_eq!(step.pc, 56616);
+            assert_eq!(args.name, guest_bytes("タイトルブラー１")?);
+            assert_eq!(args.source, b"SCREEN");
+            return Ok((step.frame, args.name));
+        }
+    }
+    bail!("Start case did not create its screen texture")
+}
+
+fn check_start_capture(
+    vm: &mut Vm<'_>,
+    context: &ScriptContext,
+    reference: &StartCapture,
+    mut gpu: Option<&mut Vulkan>,
+) -> Result<()> {
+    let (frame, name) = reach_start_capture(vm, context)?;
+    let scene = vm.scene().unwrap();
+    let shot = scene
+        .texture(&name)
+        .context("missing Start screen texture")?;
+    assert!(matches!(shot.source, TextureSource::Screen));
+    assert_eq!(
+        (shot.priority, shot.x, shot.y, shot.opacity),
+        (1000, 0, 0, 255)
+    );
+    let image = &shot.surface;
+    assert_eq!((image.width, image.height, image.stride), (800, 600, 3200));
+    assert!(!image.has_alpha);
+    let captured = image.pixels.clone();
+    let layers = scene.layers();
+    let masks: Vec<_> = layers
+        .iter()
+        .filter_map(|layer| layer.mask.map(|mask| mask.destination))
+        .collect();
+    assert_eq!(masks, reference.drawn_masks);
+    assert_eq!(hex::encode(Sha256::digest(&captured)), reference.sha256);
+    if let Some(gpu) = gpu.as_deref_mut() {
+        // The new texture is on top. Redraw the original layers to exercise the GPU's
+        // live mask sampling, then apply the original screen copy's opaque alpha.
+        let (screen, original) = layers.split_last().unwrap();
+        assert!(
+            matches!(screen.surface, Surface::Bgra { pixels, .. } if std::ptr::eq(pixels, image.pixels.as_slice()))
+        );
+        let mut live = gpu.compose(FRAME_CLEAR, original)?.to_vec();
+        for pixel in live.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        assert_eq!(hex::encode(Sha256::digest(&live)), reference.sha256);
+    }
+    let color = guest_bytes("タイトルカラー")?;
+    assert_eq!(scene.rectangle(&color).unwrap().opacity, 0);
+
+    let fade = next_title_step(vm, context)?;
+    assert_eq!((fade.frame, fade.pc), (frame, 56678));
+    assert!(matches!(fade.action, Action::Fade(args) if args.target == color));
+    let scene = vm.scene().unwrap();
+    assert_eq!(scene.rectangle(&color).unwrap().opacity, 255);
+    assert!(
+        scene.texture(&name).unwrap().surface.pixels == captured,
+        "Start capture changed during Fade"
+    );
+    if let Some(gpu) = gpu {
+        let visible = gpu.compose(FRAME_CLEAR, &scene.layers())?;
+        assert!(
+            visible == captured,
+            "Vulkan did not draw the captured Start frame"
+        );
+    }
+    for _ in 0..2 {
+        let message = format!("{:#}", next_title_step(vm, context).unwrap_err());
+        assert!(message.contains("native handler CreateMovie"), "{message}");
+        assert_eq!(vm.position(), Some((frame, 56728)));
+    }
+    Ok(())
 }
 
 fn rgb(pixel: &[u8]) -> [u8; 3] {
@@ -99,7 +221,7 @@ fn native_idle_frame_mouse_highlight_and_start_case() -> Result<()> {
     let mut vm = Vm::with_vfs(&ctx, &vfs);
     let mut gpu = Vulkan::new()?;
     let now = reach_menu(&mut vm, &ctx, Some(&mut gpu))?;
-    let frame = gpu.compose(0xff000000, &vm.scene().unwrap().layers())?;
+    let frame = gpu.compose(FRAME_CLEAR, &vm.scene().unwrap().layers())?;
     let mut digest = Sha256::new();
     for pixel in frame.as_chunks::<4>().0 {
         digest.update(rgb(pixel));
@@ -120,7 +242,7 @@ fn native_idle_frame_mouse_highlight_and_start_case() -> Result<()> {
         .context("missing hover sprite")?;
     assert_eq!(over.opacity, 255);
     // Each RGB triplet was stable across four differently timed native hover captures.
-    let frame = gpu.compose(0xff000000, &scene.layers())?;
+    let frame = gpu.compose(FRAME_CLEAR, &scene.layers())?;
     let mut digest = Sha256::new();
     for (x, y) in [
         (99, 82),
@@ -147,8 +269,9 @@ fn native_idle_frame_mouse_highlight_and_start_case() -> Result<()> {
         hex::encode(digest.finalize()),
         "ee69f60d76ad5951dfcd2d9e33a5caad6651fe41add073a5d2af5d245e08c151"
     );
+    advance_menu_to(&mut vm, now + START_INPUT_DELAY_MS)?;
     vm.click(Some((110, 88)));
-    check_start_branch(&mut vm, &ctx)
+    check_start_capture(&mut vm, &ctx, &BETWEEN_FLASHES, Some(&mut gpu))
 }
 
 #[test]
@@ -157,8 +280,9 @@ fn native_keyboard_navigation_and_start_case_without_mouse_input() -> Result<()>
     let vfs = Vfs::mount(&game_dir())?;
     let ctx = ScriptContext::boot(&vfs)?;
     let mut vm = Vm::with_vfs(&ctx, &vfs);
-    reach_menu(&mut vm, &ctx, None)?;
+    let now = reach_menu(&mut vm, &ctx, None)?;
     assert_eq!(vm.scene().unwrap().focused_choice(), None);
+    advance_menu_to(&mut vm, now + START_INPUT_DELAY_MS)?;
     for (direction, name) in [
         (b"DOWN".as_slice(), "タイトル読込"),
         (b"DOWN", "タイトル設定"),
@@ -173,5 +297,21 @@ fn native_keyboard_navigation_and_start_case_without_mouse_input() -> Result<()>
         );
     }
     vm.confirm();
-    check_start_branch(&mut vm, &ctx)
+    check_start_capture(&mut vm, &ctx, &BETWEEN_FLASHES, None)
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation and a Vulkan 1.1 device"]
+fn native_start_capture_during_a_title_flash() -> Result<()> {
+    let vfs = Vfs::mount(&game_dir())?;
+    let ctx = ScriptContext::boot(&vfs)?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let now = reach_menu(&mut vm, &ctx, None)?;
+    // Seed 3 takes the two 500 ms sweeps of the first mask. The 300 ms click fade
+    // ends 271 ms into the second sweep at the x86 mask position (153, 5).
+    vm.variables.set_random_seed(3);
+    advance_menu_to(&mut vm, now + 1471)?;
+    vm.click(Some((110, 88)));
+    let mut gpu = Vulkan::new()?;
+    check_start_capture(&mut vm, &ctx, &DURING_FLASH, Some(&mut gpu))
 }

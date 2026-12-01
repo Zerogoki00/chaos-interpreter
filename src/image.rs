@@ -1,5 +1,6 @@
 mod png;
 
+use crate::render::{compose_cpu, Layer, FRAME_CLEAR, FRAME_HEIGHT, FRAME_WIDTH};
 use anyhow::{bail, ensure, Context, Result};
 use turbojpeg::{Colorspace, Decompressor, Image, PixelFormat};
 
@@ -16,6 +17,21 @@ pub struct ImageSurface {
 }
 
 impl ImageSurface {
+    pub(crate) fn capture_screen(layers: &[Layer<'_>]) -> Result<Self> {
+        let mut surface = Self::allocate(
+            FRAME_WIDTH as i32,
+            FRAME_HEIGHT as i32,
+            i64::from(FRAME_WIDTH),
+            false,
+        )?;
+        compose_cpu(FRAME_CLEAR, layers, &mut surface.pixels)?;
+        // The native SCREEN reader copies RGB from the canvas and sets each alpha byte to 255.
+        for pixel in surface.pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        Ok(surface)
+    }
+
     fn allocate(width: i32, height: i32, backing_width: i64, has_alpha: bool) -> Result<Self> {
         // The native allocator reserves two guard rows and adds up to 127 bytes of padding.
         ensure!(
