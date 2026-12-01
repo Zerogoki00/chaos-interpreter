@@ -8,7 +8,7 @@ Linux builds require Rust, pkg-config, libclang, and development files for SDL3,
 cargo run --release --locked -- --game-dir .. play
 ~~~
 
-The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Start captures the title, plays the static-noise movie through the mosaic and fades to black. The script then enters `nss/boot_開始スクリプト.nss`. The player reports the pending `ClearScore(LOCAL)` at byte 786 of `SelectStoryMode` and exits. Add `--trace` after `play` to see the guest calls. Audio output is a later milestone.
+The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Start captures the title, plays the static-noise movie through the mosaic and fades to black. The script then enters `nss/boot_開始スクリプト.nss`. The player reports the pending `ClearScore(LOCAL)` at byte 786 of `SelectStoryMode` and exits. Add `--trace` after `play` to see the guest calls. Audio output is a later milestone. [Script command status](SCRIPT_COMMANDS.md)
 
 ## Boot and script indexing
 
