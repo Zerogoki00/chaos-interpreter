@@ -32,7 +32,12 @@ impl ImageSurface {
         Ok(surface)
     }
 
-    fn allocate(width: i32, height: i32, backing_width: i64, has_alpha: bool) -> Result<Self> {
+    pub(crate) fn allocate(
+        width: i32,
+        height: i32,
+        backing_width: i64,
+        has_alpha: bool,
+    ) -> Result<Self> {
         // The native allocator reserves two guard rows and adds up to 127 bytes of padding.
         ensure!(
             backing_width * (i64::from(height) + 2) <= (i64::from(u32::MAX) - 127) / 4,

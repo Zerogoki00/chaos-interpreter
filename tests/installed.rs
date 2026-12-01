@@ -536,3 +536,43 @@ fn installed_archive_matches_reference_reader() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn start_movie_pictures_match_the_x86_sprite() -> Result<()> {
+    let path = game_dir().join("dx/mv砂嵐.ngs");
+    let mut movie = nss_emulator::movie::MovieDecoder::open(&path, false)?
+        .context("missing Start movie video stream")?;
+    assert_eq!((movie.surface().width, movie.surface().height), (800, 608));
+    let points = [(0, 0), (110, 88), (399, 299), (602, 471), (799, 607)];
+    let rows = include_str!("../fixtures/title_movie.tsv")
+        .lines()
+        .filter(|row| !row.starts_with('#'));
+    assert_eq!(rows.clone().count(), 24);
+    for row in rows {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [wall_ms, pts, pixels] = fields[..] else {
+            anyhow::bail!("invalid x86 movie sample {row}");
+        };
+        let pts: u64 = pts.parse()?;
+        let media_ms = pts.div_ceil(1000);
+        let when = format!("x86 wall time {wall_ms} ms, supplied media time {media_ms} ms");
+        movie.sample(media_ms, false)?;
+        assert_eq!(movie.frame_pts_us(), pts, "{when}");
+        let mut expected = [0; 20];
+        hex::decode_to_slice(pixels, &mut expected)?;
+        let surface = movie.surface();
+        for ((x, y), bgra) in points.into_iter().zip(expected.as_chunks::<4>().0) {
+            let offset = y * surface.stride + x * 4;
+            let actual = &surface.pixels[offset..offset + 4];
+            for c in 0..3 {
+                assert!(
+                    actual[c].abs_diff(bgra[c]) <= 3,
+                    "{when}, ({x}, {y}) BGRA {actual:?} vs {bgra:?}"
+                );
+            }
+            assert_eq!(actual[3], bgra[3], "{when}, ({x}, {y}) alpha");
+        }
+    }
+    Ok(())
+}

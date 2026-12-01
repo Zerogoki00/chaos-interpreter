@@ -4,6 +4,7 @@ mod font;
 mod hierarchy;
 mod input;
 mod layers;
+mod movie;
 mod node;
 mod position;
 mod texture;
@@ -17,11 +18,12 @@ pub use fade::FadeArgs;
 pub use font::{Font, FontArgs, FontGlyph};
 use hierarchy::{Content, Extra, Transition};
 pub use input::ProcessEvent;
+pub use movie::Movie;
 pub(crate) use node::Kind;
 pub use node::Node;
-use node::{parent, path_matches, segment_matches, within};
+use node::{parent, path_matches, segment_matches, within, ObjectId};
 use position::sprite_position;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 pub use texture::{Texture, TextureArgs, TextureSource};
 use time::{Ease, Tween};
 
@@ -36,27 +38,31 @@ pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -
 
 pub struct Scene<'a> {
     vfs: &'a Vfs,
+    manager: u64,
     pub(crate) sounds: Sounds<'a>,
     rectangles: Vec<ColorRect>,
     textures: Vec<Texture<'a>>,
+    movies: Vec<Movie>,
     fonts: Vec<Font>,
     extras: Vec<Extra<'a>>,
     last_order: u64,
     last_glyph_handle: u64,
     now: u64,
-    focus: Option<Vec<u8>>,
-    events: Vec<ProcessEvent>,
-    links: HashMap<(Vec<u8>, Vec<u8>), Vec<u8>>,
-    transitions: HashMap<Vec<u8>, Transition>,
+    focus: Option<ObjectId>,
+    events: Vec<(u64, ProcessEvent)>,
+    links: HashMap<(ObjectId, Vec<u8>), ObjectId>,
+    transitions: HashMap<ObjectId, Transition>,
 }
 
 impl<'a> Scene<'a> {
     pub fn new(vfs: &'a Vfs) -> Self {
         Self {
             vfs,
+            manager: 0,
             sounds: Sounds::new(vfs),
             rectangles: Vec::new(),
             textures: Vec::new(),
+            movies: Vec::new(),
             fonts: Vec::new(),
             extras: Vec::new(),
             last_order: 0,
@@ -76,19 +82,28 @@ impl<'a> Scene<'a> {
         &self.rectangles
     }
     pub fn rectangle(&self, target: &[u8]) -> Option<&ColorRect> {
-        self.rectangles.iter().find(|n| self.matches(n, target))
+        self.rectangles
+            .iter()
+            .find(|n| self.matches(n, target, None))
     }
     pub fn textures(&self) -> &[Texture<'a>] {
         &self.textures
     }
     pub fn texture(&self, target: &[u8]) -> Option<&Texture<'a>> {
-        self.textures.iter().find(|n| self.matches(n, target))
+        self.textures.iter().find(|n| self.matches(n, target, None))
+    }
+    pub fn movie(&self, target: &[u8]) -> Option<&Movie> {
+        self.movies.iter().find(|n| self.matches(n, target, None))
     }
     pub fn fonts(&self) -> &[Font] {
         &self.fonts
     }
     pub fn font(&self, target: &[u8]) -> Option<&Font> {
-        self.fonts.iter().find(|n| self.matches(n, target))
+        self.fonts.iter().find(|n| self.matches(n, target, None))
+    }
+
+    pub(crate) fn use_manager(&mut self, manager: u64) {
+        self.manager = manager;
     }
 
     fn nodes(&self) -> impl Iterator<Item = &Node> {
@@ -98,6 +113,7 @@ impl<'a> Scene<'a> {
             .map(|s| &s.node)
             .chain(self.rectangles.iter().map(|r| &r.node))
             .chain(self.textures.iter().map(|t| &t.node))
+            .chain(self.movies.iter().map(|m| &m.node))
             .chain(self.fonts.iter().map(|f| &f.node))
             .chain(self.extras.iter().map(|e| &e.node))
     }
@@ -109,29 +125,40 @@ impl<'a> Scene<'a> {
             .map(|s| &mut s.node)
             .chain(self.rectangles.iter_mut().map(|r| &mut r.node))
             .chain(self.textures.iter_mut().map(|t| &mut t.node))
+            .chain(self.movies.iter_mut().map(|m| &mut m.node))
             .chain(self.fonts.iter_mut().map(|f| &mut f.node))
             .chain(self.extras.iter_mut().map(|e| &mut e.node))
     }
 
-    fn node(&self, name: &[u8]) -> Option<&Node> {
-        self.nodes().find(|n| n.name == name)
+    fn node_at(&self, manager: u64, name: &[u8]) -> Option<&Node> {
+        self.nodes()
+            .find(|n| n.manager == manager && n.name == name)
+    }
+
+    fn node(&self, id: ObjectId) -> Option<&Node> {
+        self.nodes().find(|n| n.id == id)
     }
     fn dimensions(&self, node: &Node) -> (i32, i32) {
         match node.kind {
             Kind::Texture => self
                 .textures
                 .iter()
-                .find(|s| s.name == node.name)
+                .find(|s| s.id == node.id)
                 .map_or((0, 0), |s| (s.surface.width, s.surface.height)),
+            Kind::Movie => self
+                .movies
+                .iter()
+                .find(|m| m.id == node.id)
+                .map_or((0, 0), |m| (m.surface().width, m.surface().height)),
             Kind::Rectangle => self
                 .rectangles
                 .iter()
-                .find(|s| s.name == node.name)
+                .find(|s| s.id == node.id)
                 .map_or((0, 0), |s| (s.surface.width, s.surface.height)),
             Kind::Mask => self
                 .extras
                 .iter()
-                .find(|e| e.node.name == node.name)
+                .find(|e| e.node.id == node.id)
                 .and_then(|e| match &e.content {
                     Content::Mask { image, .. } => {
                         Some((image.surface.width, image.surface.height))
@@ -143,11 +170,16 @@ impl<'a> Scene<'a> {
         }
     }
 
-    fn node_mut(&mut self, name: &[u8]) -> Option<&mut Node> {
-        self.nodes_mut().find(|n| n.name == name)
+    fn node_mut(&mut self, id: ObjectId) -> Option<&mut Node> {
+        self.nodes_mut().find(|n| n.id == id)
     }
 
-    fn matches(&self, n: &Node, target: &[u8]) -> bool {
+    // Ordinary guest paths start at their manager root. Aliases start in the
+    // global display list. Host inspection can see names across all managers.
+    fn matches(&self, n: &Node, target: &[u8], manager: Option<u64>) -> bool {
+        if !target.starts_with(b"@") && manager.is_some_and(|m| m != n.manager) {
+            return false;
+        }
         if matches_target(&n.name, n.alias.as_deref(), target) {
             return true;
         }
@@ -155,7 +187,8 @@ impl<'a> Scene<'a> {
         if let Some(token) = target.strip_prefix(b"@") {
             if let Some(slash) = token.iter().position(|&b| b == b'/') {
                 return self.nodes().any(|a| {
-                    segment_matches(a.alias.as_deref().unwrap_or_default(), &token[..slash])
+                    a.manager == n.manager
+                        && segment_matches(a.alias.as_deref().unwrap_or_default(), &token[..slash])
                         && n.name
                             .strip_prefix(a.name.as_slice())
                             .and_then(|suffix| suffix.strip_prefix(b"/"))
@@ -166,43 +199,67 @@ impl<'a> Scene<'a> {
         false
     }
 
-    fn selected(&self, target: &[u8]) -> Vec<Vec<u8>> {
-        let mut matches: Vec<_> = self.nodes().filter(|n| self.matches(n, target)).collect();
-        matches.sort_unstable_by_key(|n| (n.priority, n.order));
-        matches.into_iter().map(|node| node.name.clone()).collect()
+    fn selected(&self, target: &[u8]) -> Vec<ObjectId> {
+        let mut matches: Vec<_> = self
+            .nodes()
+            .filter(|n| self.matches(n, target, Some(self.manager)))
+            .collect();
+        matches.sort_unstable_by_key(|n| (n.priority, n.id));
+        matches.into_iter().map(|node| node.id).collect()
     }
 
     fn can_create(&self, name: &[u8]) -> bool {
         !name.is_empty()
-            && !self.node(name).is_some_and(|n| n.locked)
-            && parent(name).is_none_or(|p| self.node(p).is_some())
+            && !self.node_at(self.manager, name).is_some_and(|n| n.locked)
+            && parent(name).is_none_or(|p| self.node_at(self.manager, p).is_some())
     }
 
     fn register(&mut self, name: &[u8], kind: Kind, priority: i32, x: i32, y: i32) -> Node {
         self.remove(name);
         self.last_order += 1;
         let mut node = Node::new(name, kind, priority, x, y);
-        node.order = self.last_order;
+        node.id = ObjectId(self.last_order);
+        node.manager = self.manager;
         node
     }
 
     fn remove(&mut self, name: &[u8]) {
+        if self.node_at(self.manager, name).is_some() {
+            self.remove_objects(self.manager, Some(name));
+        }
+    }
+
+    pub(crate) fn drop_manager(&mut self, manager: u64) {
+        self.remove_objects(manager, None);
+    }
+
+    fn remove_objects(&mut self, manager: u64, root: Option<&[u8]>) {
+        let removed: HashSet<_> = self
+            .nodes()
+            .filter(|n| n.manager == manager && root.is_none_or(|path| within(&n.name, path)))
+            .map(|n| n.id)
+            .collect();
         for extra in &self.extras {
-            if matches!(extra.content, Content::Process { .. }) && within(&extra.node.name, name) {
-                self.events.push(ProcessEvent::Stop {
-                    object: extra.node.name.clone(),
-                });
+            if removed.contains(&extra.node.id) && matches!(extra.content, Content::Process { .. })
+            {
+                self.events.push((
+                    extra.node.manager,
+                    ProcessEvent::Stop {
+                        object: extra.node.name.clone(),
+                    },
+                ));
             }
         }
-        self.sounds.objects.retain(|s| !within(&s.name, name));
-        self.rectangles.retain(|r| !within(&r.name, name));
-        self.textures.retain(|t| !within(&t.name, name));
-        self.fonts.retain(|f| !within(&f.name, name));
-        self.extras.retain(|e| !within(&e.node.name, name));
-        self.transitions.retain(|n, _| !within(n, name));
+        self.sounds.objects.retain(|s| !removed.contains(&s.id));
+        self.rectangles.retain(|r| !removed.contains(&r.id));
+        self.textures.retain(|t| !removed.contains(&t.id));
+        self.movies.retain(|m| !removed.contains(&m.id));
+        self.fonts.retain(|f| !removed.contains(&f.id));
+        self.extras.retain(|e| !removed.contains(&e.node.id));
+        self.transitions.retain(|id, _| !removed.contains(id));
         self.links
-            .retain(|(from, _), to| !within(from, name) && !within(to, name));
-        if self.focus.as_ref().is_some_and(|f| within(f, name)) {
+            .retain(|(from, _), to| !removed.contains(from) && !removed.contains(to));
+        if self.focus.is_some_and(|id| removed.contains(&id)) {
             self.focus = None;
         }
     }
@@ -248,7 +305,7 @@ impl<'a> Scene<'a> {
             .sounds
             .objects
             .iter_mut()
-            .filter(|s| names.contains(&s.name))
+            .filter(|s| names.contains(&s.id))
         {
             sound.set_volume(self.now, duration, volume, ease);
         }
@@ -264,14 +321,14 @@ impl<'a> Scene<'a> {
         ensure!(
             !names
                 .iter()
-                .any(|n| self.node(n).unwrap().kind != Kind::Sound),
+                .any(|&id| self.node(id).unwrap().kind != Kind::Sound),
             "SetLoopPoint requires a sound target"
         );
         for sound in self
             .sounds
             .objects
             .iter_mut()
-            .filter(|s| names.contains(&s.name))
+            .filter(|s| names.contains(&s.id))
         {
             sound.loop_points_ms = Some((start_ms, end_ms));
         }
@@ -289,7 +346,7 @@ impl<'a> Scene<'a> {
             }
         }
         let names = self.selected(target);
-        for node in self.nodes_mut().filter(|n| names.contains(&n.name)) {
+        for node in self.nodes_mut().filter(|n| names.contains(&n.id)) {
             node.alias = (!alias.is_empty()).then(|| alias.into());
         }
         Ok(())
@@ -305,8 +362,8 @@ impl<'a> Scene<'a> {
             .split(|b| matches!(b, b' ' | b'\t' | 0))
             .next()
             .unwrap_or_default();
-        for name in names {
-            let Some(node) = self.node_mut(&name) else {
+        for id in names {
+            let Some(node) = self.node_mut(id) else {
                 continue;
             };
             match word {
@@ -318,23 +375,26 @@ impl<'a> Scene<'a> {
                 b"Erase" if node.drawable() => node.erased = true,
                 b"Enter" if node.drawable() => node.erased = false,
                 b"Start" | b"Stop" if node.kind == Kind::Process => {
-                    self.process_request(&name, word == b"Start")
+                    self.process_request(id, word == b"Start")
                 }
-                b"Pause" if node.kind == Kind::Process => {
-                    self.events.push(ProcessEvent::Pause { object: name })
+                b"Pause" | b"Resume" if node.kind == Kind::Process => {
+                    let manager = node.manager;
+                    let object = node.name.clone();
+                    let event = if word == b"Pause" {
+                        ProcessEvent::Pause { object }
+                    } else {
+                        ProcessEvent::Resume { object }
+                    };
+                    self.events.push((manager, event));
                 }
-                b"Resume" if node.kind == Kind::Process => {
-                    self.events.push(ProcessEvent::Resume { object: name })
+                b"Play" | b"Stop" | b"Pause" | b"Resume" if node.kind == Kind::Movie => {
+                    let movie = self.movies.iter_mut().find(|m| m.id == id).unwrap();
+                    movie.request(word, self.now)?;
                 }
                 b"Play" | b"Stop" | b"Pause" | b"Resume" | b"Disused"
                     if node.kind == Kind::Sound =>
                 {
-                    let sound = self
-                        .sounds
-                        .objects
-                        .iter_mut()
-                        .find(|s| s.name == name)
-                        .unwrap();
+                    let sound = self.sounds.objects.iter_mut().find(|s| s.id == id).unwrap();
                     match word {
                         b"Play" | b"Resume" => sound.playback = Playback::Playing,
                         b"Stop" => sound.playback = Playback::Stopped,
@@ -354,7 +414,7 @@ impl<'a> Scene<'a> {
         Ok(())
     }
 
-    pub fn advance_to(&mut self, ms: u64) {
+    pub fn advance_to(&mut self, ms: u64) -> Result<()> {
         let now = self.now.max(ms);
         if now > self.now {
             self.finish_leaves();
@@ -377,19 +437,29 @@ impl<'a> Scene<'a> {
         // Other endpoints keep the last mask lookup table until replaced.
         self.transitions
             .retain(|_, t| t.time.left(now) > 0 || t.to < 1000);
+        // Each player samples the same committed guest tick, even if another file fails.
+        let mut error = None;
+        for movie in &mut self.movies {
+            if let Err(cause) = movie.advance_to(now) {
+                error.get_or_insert(cause);
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     pub fn action_left(&self, target: &[u8], command: &[u8]) -> u64 {
+        self.action_left_in(self.manager, target, command)
+    }
+
+    pub(crate) fn action_left_in(&self, manager: u64, target: &[u8], command: &[u8]) -> u64 {
         self.nodes()
-            .filter(|n| self.matches(n, target))
+            .filter(|n| self.matches(n, target, Some(manager)))
             .map(|n| {
                 match command {
                     b"Fade" | b"WaitFade" => n.fade.map(|t| t.left(self.now)),
                     b"Move" | b"WaitMove" => n.movement.map(|t| t.left(self.now)),
                     b"Zoom" | b"WaitZoom" => n.scaling.map(|t| t.left(self.now)),
-                    b"DrawTransition" => {
-                        self.transitions.get(&n.name).map(|t| t.time.left(self.now))
-                    }
+                    b"DrawTransition" => self.transitions.get(&n.id).map(|t| t.time.left(self.now)),
                     _ => None,
                 }
                 .unwrap_or(0)

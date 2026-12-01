@@ -53,6 +53,20 @@ impl<'a> Scene<'a> {
         };
         let name = arg(0)?;
         match command {
+            b"CreateMovie" => {
+                // The original reader returns -1 for any unrecognized flag. Both movie
+                // flags are tested for nonzero, so only the word "false" disables one.
+                let [looping, packed_alpha] =
+                    [arg(4)?, arg(5)?].map(|flag| !flag.eq_ignore_ascii_case(b"false"));
+                self.create_movie(
+                    name,
+                    decimal(arg(1)?),
+                    [arg(2)?, arg(3)?],
+                    looping,
+                    packed_alpha,
+                    arg(6)?,
+                )?;
+            }
             b"LoadImage" | b"CreateMask" => {
                 let mask = command == b"CreateMask";
                 let source = arg(if mask { 4 } else { 1 })?;
@@ -86,6 +100,12 @@ impl<'a> Scene<'a> {
                     self.extra(name, Kind::Image, 0, (0, 0), Content::Image(image));
                 }
             }
+            b"CreateName" => {
+                exact_target(name)?;
+                if self.can_create(name) {
+                    self.extra(name, Kind::Group, 0, (0, 0), Content::Group);
+                }
+            }
             b"CreateChoice" => {
                 exact_target(name)?;
                 if self.can_create(name) {
@@ -116,16 +136,20 @@ impl<'a> Scene<'a> {
                             function: function.to_vec(),
                         },
                     );
-                    self.events.push(super::ProcessEvent::Create {
-                        object: name.into(),
-                        function: function.into(),
-                    });
+                    self.events.push((
+                        self.manager,
+                        super::ProcessEvent::Create {
+                            object: name.into(),
+                            function: function.into(),
+                        },
+                    ));
                 }
             }
             b"Delete" => {
-                for path in self.selected(name) {
-                    if self.node(&path).is_some_and(|n| !n.locked) {
-                        self.remove(&path);
+                for id in self.selected(name) {
+                    if let Some(node) = self.node(id).filter(|n| !n.locked) {
+                        let (manager, path) = (node.manager, node.name.clone());
+                        self.remove_objects(manager, Some(&path));
                     }
                 }
             }
@@ -136,7 +160,7 @@ impl<'a> Scene<'a> {
                     .sounds
                     .objects
                     .iter_mut()
-                    .filter(|s| names.contains(&s.name))
+                    .filter(|s| names.contains(&s.id))
                 {
                     s.looping = enabled;
                 }
@@ -146,8 +170,8 @@ impl<'a> Scene<'a> {
                 let xy = [arg(2)?, arg(3)?];
                 let ease = Ease::parse(args.get(4).map_or(&[], Vec::as_slice));
                 let now = self.now;
-                for path in self.selected(name) {
-                    let node = self.node_mut(&path).unwrap();
+                for id in self.selected(name) {
+                    let node = self.node_mut(id).unwrap();
                     let moving = command == b"Move";
                     let from = if moving { [node.x, node.y] } else { node.zoom };
                     let to = std::array::from_fn(|i| {
@@ -176,7 +200,7 @@ impl<'a> Scene<'a> {
                 let edge = decimal(arg(4)?).clamp(0, 1000);
                 let ease = Ease::parse(arg(5)?);
                 let mut names = self.selected(name);
-                names.retain(|path| self.node(path).is_some_and(Node::drawable));
+                names.retain(|&id| self.node(id).is_some_and(Node::drawable));
                 if names.is_empty() {
                     return Ok(());
                 }
@@ -188,8 +212,8 @@ impl<'a> Scene<'a> {
                 let Some(image) = self.image_source(source)? else {
                     return Ok(());
                 };
-                for path in names {
-                    self.transitions.remove(&path);
+                for id in names {
+                    self.transitions.remove(&id);
                     let first = from * 255 / 1000;
                     let last = to * 255 / 1000;
                     let movement = Tween::new(self.now, duration, [first], [last], ease);
@@ -197,7 +221,7 @@ impl<'a> Scene<'a> {
                         movement.or_else(|| (to < 1000).then(|| Tween::finished(self.now, [last])))
                     {
                         self.transitions.insert(
-                            path,
+                            id,
                             Transition {
                                 image: Rc::clone(&image.surface),
                                 time,
@@ -212,10 +236,10 @@ impl<'a> Scene<'a> {
             b"SetNextFocus" => {
                 let dest = arg(1)?;
                 let direction = arg(2)?.to_ascii_uppercase();
-                if let (Some(source), Some(dest)) =
+                if let (Some(&source), Some(&dest)) =
                     (self.selected(name).first(), self.selected(dest).first())
                 {
-                    self.links.insert((source.clone(), direction), dest.clone());
+                    self.links.insert((source, direction), dest);
                 }
             }
             _ => bail!("unsupported scene command {}", display_bytes(command)),

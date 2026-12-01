@@ -41,7 +41,7 @@ impl Scene<'_> {
         let ease = Ease::parse(args.ease.as_deref().unwrap_or_default());
         let mut targets = self
             .nodes_mut()
-            .filter(|n| n.drawable() && names.contains(&n.name))
+            .filter(|n| n.drawable() && names.contains(&n.id))
             .peekable();
         if targets.peek().is_none() {
             return Ok(());

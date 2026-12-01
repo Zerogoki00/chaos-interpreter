@@ -56,7 +56,7 @@ impl<'a> Scene<'a> {
         }
         let named = || {
             self.extras.iter().find_map(|e| {
-                if !self.matches(&e.node, source) {
+                if !self.matches(&e.node, source, Some(self.manager)) {
                     return None;
                 }
                 match &e.content {

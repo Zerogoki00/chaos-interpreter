@@ -1,10 +1,15 @@
 use super::time::Tween;
 use crate::render::BlendMode;
 
+/// The native display list orders equal-priority nodes by their registration ID.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ObjectId(pub u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Rectangle,
     Texture,
+    Movie,
     Sound,
     Font,
     Image,
@@ -25,7 +30,8 @@ pub struct Node {
     pub y: i32,
     pub opacity: u8,
     pub(crate) kind: Kind,
-    pub(super) order: u64,
+    pub(super) id: ObjectId,
+    pub(super) manager: u64,
     pub(super) zoom: [i32; 2],
     pub(super) mode: BlendMode,
     pub(super) erased: bool,
@@ -41,7 +47,8 @@ impl Node {
             alias: None,
             locked: false,
             kind,
-            order: 0,
+            id: ObjectId(0),
+            manager: 0,
             priority,
             x,
             y,
@@ -56,7 +63,10 @@ impl Node {
     }
 
     pub(super) fn drawable(&self) -> bool {
-        matches!(self.kind, Kind::Rectangle | Kind::Texture | Kind::Mask)
+        matches!(
+            self.kind,
+            Kind::Rectangle | Kind::Texture | Kind::Movie | Kind::Mask
+        )
     }
 }
 

@@ -107,6 +107,55 @@ fn texture_decodes_the_compressed_archive_member_before_a_loose_file() -> Result
 }
 
 #[test]
+fn scene_movie_uses_a_loose_path_even_when_the_archive_contains_a_match() -> Result<()> {
+    let root = tempdir()?;
+    let video = include_bytes!("../fixtures/movie_timestamps.nut");
+    fs::create_dir(root.path().join("dx"))?;
+    let path = root.path().join("dx/ソ 01.ngs");
+    fs::write(&path, video)?;
+    fs::write(
+        root.path().join("dx.npa"),
+        archive(
+            &[
+                (&guest_bytes("ソ 01.ngs")?, b"junk", 4),
+                (b"only.ngs", video, video.len() as u32),
+            ],
+            false,
+            false,
+        ),
+    )?;
+    fs::write(
+        root.path().join("test.nss"),
+        guest_bytes(
+            r#"
+            chapter main {
+                $path="DX/ソ 01.NGS";
+                CreateMovie("clip", 12, INRIGHT, INBOTTOM, tRuE, FaLsE, $path);
+                SetAlias("clip", "active");
+                Request("@active", Lock);
+                CreateColor("clip", 5, 0, 0, 4, 1, BLACK);
+                CreateMovie("archive", 1, 0, 0, true, false, "dx/only.ngs");
+            }
+        "#,
+        )?
+        .as_ref(),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    while vm.step()?.is_some() {}
+    let scene = vm.scene().unwrap();
+    let movie = scene.movie(b"@active").unwrap();
+    assert_eq!((movie.priority, movie.x, movie.y), (12, 796, 598));
+    assert_eq!(movie.path(), path);
+    assert!(movie.looping && movie.locked);
+    assert_eq!((movie.surface().width, movie.surface().height), (4, 2));
+    assert!(scene.rectangle(b"clip").is_none());
+    assert!(scene.movie(b"archive").is_none());
+    Ok(())
+}
+
+#[test]
 fn sound_tries_each_suffix_through_the_archive_and_loose_resolver() -> Result<()> {
     const PCM: &[u8] = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x02\0\0\0\x80\x80";
     let root = tempdir()?;

@@ -8,6 +8,62 @@ fn command(scene: &mut Scene<'_>, word: &[u8], args: &[&[u8]]) -> Result<()> {
     scene.execute_command(word, &args.iter().map(|a| a.to_vec()).collect::<Vec<_>>())
 }
 
+#[test]
+fn movie_clock_samples_pts_across_pause_restart_loop_and_replacement() -> Result<()> {
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("clip.ngs"),
+        include_bytes!("../../fixtures/movie_timestamps.nut"),
+    )?;
+    fs::write(root.path().join("bad.ngs"), b"not a movie")?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut s = Scene::new(&vfs);
+    command(&mut s, b"CreateName", &[b"group"])?;
+    let create = |s: &mut Scene<'_>, file: &[u8]| {
+        command(
+            s,
+            b"CreateMovie",
+            &[b"group/clip", b"12", b"0", b"0", b"true", b"false", file],
+        )
+    };
+    create(&mut s, b"clip.ngs")?;
+    let pts = |s: &Scene<'_>| s.movie(b"group/clip").unwrap().frame_pts_us();
+    assert_eq!(pts(&s), 0);
+    assert_eq!(s.layers().len(), 1);
+    // The second frame starts at 40 ms, but the reader last copied at 39 ms.
+    s.advance_to(39)?;
+    s.advance_to(40)?;
+    assert_eq!(pts(&s), 0);
+    s.advance_to(71)?;
+    assert_eq!(pts(&s), 40_000);
+    s.advance_to(169)?;
+    assert_eq!(pts(&s), 160_000);
+    create(&mut s, b"bad.ngs")?;
+    create(&mut s, b"absent.ngs")?;
+    assert_eq!(pts(&s), 160_000);
+
+    s.request(b"group/clip", Some(b"Pause"))?;
+    s.advance_to(300)?;
+    assert_eq!(pts(&s), 160_000);
+    s.request(b"group/clip", Some(b"Resume"))?;
+    s.advance_to(342)?;
+    assert_eq!(pts(&s), 0); // 211 ms wraps the 200 ms clip.
+    s.advance_to(387)?;
+    assert_eq!(pts(&s), 40_000);
+    s.request(b"group/clip", Some(b"Stop"))?;
+    s.advance_to(600)?;
+    assert_eq!(pts(&s), 0);
+    s.request(b"group/clip", Some(b"Play"))?;
+    s.advance_to(760)?;
+    assert_eq!(pts(&s), 160_000);
+    create(&mut s, b"clip.ngs")?;
+    assert_eq!(pts(&s), 0);
+    command(&mut s, b"Delete", &[b"group"])?;
+    assert!(s.movie(b"group/clip").is_none());
+    assert!(s.layers().is_empty());
+    Ok(())
+}
+
 fn rect(scene: &mut Scene<'_>, name: &[u8], x: i32, color: &[u8]) -> Result<()> {
     scene.create_color(&ColorArgs {
         name: name.into(),
@@ -129,24 +185,24 @@ fn logical_clock_samples_and_replaces_independent_actions() -> Result<()> {
     rect(&mut s, b"box", 4, b"white")?;
     fade(&mut s, b"box", b"400", b"0", b"Axl1")?;
     command(&mut s, b"Move", &[b"box", b"400", b"@8", b"@4", b"Dxl1"])?;
-    s.advance_to(200);
+    s.advance_to(200)?;
     let n = s.rectangle(b"box").unwrap();
     assert_eq!((n.x, n.y, n.opacity), (10, 3, 192));
     assert_eq!(s.action_left(b"box", b"Fade"), 200);
     fade(&mut s, b"box", b"100", b"1000", b"null")?;
-    s.advance_to(300);
+    s.advance_to(300)?;
     assert_eq!(s.rectangle(b"box").unwrap().opacity, 255);
     assert_eq!(s.action_left(b"box", b"Move"), 100);
     assert_eq!(s.action_left(b"box", b"Fade"), 0);
-    s.advance_to(100);
+    s.advance_to(100)?;
     assert_eq!(s.action_left(b"box", b"Move"), 100);
-    s.advance_to(400);
+    s.advance_to(400)?;
     assert_eq!(s.rectangle(b"box").unwrap().x, 12);
     s.create_sound(b"music", b"SILENT", b"synthetic")?;
     s.request(b"music", Some(b"Play"))?;
     command(&mut s, b"SetLoop", &[b"music", b"true"])?;
     s.set_volume(b"music", 100, 200, None);
-    s.advance_to(450);
+    s.advance_to(450)?;
     assert_eq!(s.sounds().get(b"music").unwrap().volume, 600);
     assert_eq!(
         s.sounds().get(b"music").unwrap().playback,

@@ -5,9 +5,10 @@ mod source;
 pub mod verify;
 pub mod vm;
 
-use crate::vfs::{boot_path, display_bytes, Vfs};
+use crate::vfs::{boot_path, display_bytes, Asset, Vfs};
 use anyhow::{ensure, Context, Result};
 pub use index::index_file;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -76,7 +77,7 @@ pub struct FrameId {
 }
 
 pub struct ScriptContext {
-    pub files: Vec<ScriptFile>,
+    pub files: Vec<Arc<ScriptFile>>,
     pub entry: FrameId,
 }
 
@@ -87,45 +88,57 @@ impl ScriptContext {
     }
 
     pub fn load(vfs: &Vfs, root: &[u8], name: &[u8]) -> Result<Self> {
-        let mut files = Vec::new();
-        Self::load_slot(vfs, root, &mut files)?;
-        let entry = files
-            .iter()
-            .enumerate()
-            .find_map(|(slot, file)| {
-                let frame = file.frames.iter().position(|f| {
-                    matches!(f.kind, Kind::Chapter | Kind::Scene) && f.name == name
-                })?;
-                Some(FrameId { slot, frame })
-            })
-            .with_context(|| {
-                format!(
-                    "missing NSS entry {:?} in {}",
-                    display_bytes(name),
-                    display_bytes(root)
-                )
-            })?;
+        let files = Self::read_files(vfs, root, vfs.resolve(root)?)?;
+        let entry = Self::entry(&files, name).with_context(|| {
+            format!(
+                "missing NSS entry {:?} in {}",
+                display_bytes(name),
+                display_bytes(root)
+            )
+        })?;
         Ok(Self { files, entry })
     }
 
-    fn load_slot(vfs: &Vfs, path: &[u8], files: &mut Vec<ScriptFile>) -> Result<()> {
+    fn entry(files: &[Arc<ScriptFile>], name: &[u8]) -> Option<FrameId> {
+        files.iter().enumerate().find_map(|(slot, file)| {
+            let frame = file
+                .frames
+                .iter()
+                .position(|f| matches!(f.kind, Kind::Chapter | Kind::Scene) && f.name == name)?;
+            Some(FrameId { slot, frame })
+        })
+    }
+
+    fn read_files(vfs: &Vfs, root: &[u8], asset: Asset<'_>) -> Result<Vec<Arc<ScriptFile>>> {
+        let mut files = Vec::new();
+        Self::load_slot(vfs, root, asset, &mut files)?;
+        Ok(files)
+    }
+
+    fn load_slot(
+        vfs: &Vfs,
+        path: &[u8],
+        asset: Asset<'_>,
+        files: &mut Vec<Arc<ScriptFile>>,
+    ) -> Result<()> {
         ensure!(
             files.len() < 128,
             "exceeded 128 NSS file slots loading {}",
             display_bytes(path)
         );
-        let bytes = vfs.resolve(path)?.read_all()?.into_boxed_slice();
+        let bytes = asset.read_all()?.into_boxed_slice();
         let frames = index_file(&bytes, files.is_empty())
             .with_context(|| format!("indexing {}", display_bytes(path)))?;
         let includes = index::includes(&bytes)
             .with_context(|| format!("reading includes in {}", display_bytes(path)))?;
-        files.push(ScriptFile {
+        files.push(Arc::new(ScriptFile {
             path: path.into(),
             bytes,
             frames,
-        });
+        }));
         for include in includes {
-            Self::load_slot(vfs, &include, files)
+            vfs.resolve(&include)
+                .and_then(|asset| Self::load_slot(vfs, &include, asset, files))
                 .with_context(|| format!("included from {}", display_bytes(path)))?;
         }
         Ok(())

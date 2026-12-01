@@ -2,13 +2,13 @@
 
 A Rust implementation of the NitroplusSystem2.0 engine used by ChäoS;HEAd. Point the runner at an existing game installation. Game assets are read in place.
 
-Linux builds require Rust, pkg-config, SDL3 and libjpeg-turbo 3 development files. To play, start the release binary from this repository with the game directory as its argument. Vulkan uses the installed system driver.
+Linux builds require Rust, pkg-config, libclang, and development files for SDL3, libjpeg-turbo 3 and FFmpeg (`libavformat`, `libavcodec`, `libavutil` and `libswscale`). The movie decoder was tested with FFmpeg 9.1. To play, start the release binary from this repository with the game directory as its argument. Vulkan uses the installed system driver.
 
 ~~~sh
 cargo run --release --locked -- --game-dir .. play
 ~~~
 
-The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Add `--trace` after `play` to see guest calls and source locations. Both input paths enter Start, capture the menu as a texture at byte 56616 and run the following fade. The player then reports the pending `CreateMovie` for `dx/mv砂嵐.ngs` at byte 56728 of `TitleSelect` and exits.
+The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Start captures the title, plays the static-noise movie through the mosaic and fades to black. The script then enters `nss/boot_開始スクリプト.nss`. The player reports the pending `ClearScore(LOCAL)` at byte 786 of `SelectStoryMode` and exits. Add `--trace` after `play` to see the guest calls. Audio output is a later milestone.
 
 ## Boot and script indexing
 
@@ -56,7 +56,11 @@ The reference comes from the installed x86 game running in a private Wine prefix
 
 At Start, the exact source name `SCREEN` captures the current 800 × 600 canvas before the destination texture is registered. Each capture owns its pixels, so the next script statement can change the underlying scene without changing the captured image. The x86 observer read the texture at bytes 56728 and 57201, on either side of later scene updates. With the flash offscreen, both reads had SHA-256 `3e9de392def1070ccad67f2fc30eab74968662161d01dd48c731a7e32f6d0280` over the top-down BGRA bytes. In a second run, the flash mask was at (153, 5) when the guest captured it. The texture retained that frame as the mask moved to (−714, −545). [Start comparisons](tests/title.rs) · [Same-tick capture and replacement](tests/vm.rs)
 
-The scheduler uses a monotonic clock in milliseconds. The tests cover source locations, logical pixels and selected animation samples. Exact timing of every original animation tick remains open.
+At byte 56728, `CreateMovie` opens the looping `dx/mv砂嵐.ngs` as an ordinary scene sprite. Its 40 MPEG-1 pictures are 800 × 608. The compositor clips them to the 800 × 600 canvas. The Linux player selects pictures by their encoded presentation timestamps. At the midpoint of the mosaic fade, the original DirectShow graph showed picture 9 and the Linux clock selected picture 14, counting from zero. The installed comparison exercises both timings with the original x86 compositor. With picture 9, the Linux result differed from the live x86 canvas by at most two levels per color channel across all 480,000 pixels. Alpha matched throughout. [Installed title comparisons](tests/title.rs)
+
+The native capture records 24 observations through the first movie loop. Matching each picture to its FFmpeg decode gave a maximum color difference of three levels and identical alpha across the full 800 × 608 surface. The compact fixture preserves the observation times, delivered picture timestamps and five BGRA samples per observation. [DirectShow capture](fixtures/title_movie.tsv) · [Movie decoder](src/movie.rs)
+
+The script finishes the fade, writes `$TitleSelect = 1`, clears the title objects, waits three seconds and calls the opening chapter at byte 2599. Both chapter and scene calls keep their source locations in the trace. [Chapter transfers](src/script/vm/chapter.rs)
 
 ## Asset lookup
 

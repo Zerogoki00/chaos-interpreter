@@ -4,29 +4,24 @@ use nss_emulator::script::ScriptContext;
 use nss_emulator::vfs::{display_bytes, Vfs};
 
 /// Execute complete guest statements until the scheduler suspends or the caller's budget expires.
-fn execute_ready(
-    context: &ScriptContext,
-    vm: &mut Vm<'_>,
-    budget: usize,
-    trace: bool,
-) -> Result<usize> {
+fn execute_ready(vm: &mut Vm<'_>, budget: usize, trace: bool) -> Result<usize> {
     for completed in 0..budget {
         let Some(step) = vm.step()? else {
             return Ok(completed);
         };
         if trace {
-            trace_step(context, vm, step);
+            trace_step(vm, step);
         }
     }
     Ok(budget)
 }
 
-fn print_position(context: &ScriptContext, vm: &Vm<'_>, reason: &str) {
+fn print_position(vm: &Vm<'_>, reason: &str) {
     if let Some((frame, pc)) = vm.position() {
         println!(
             "{reason} in {} / {} at byte {pc}.",
-            display_bytes(&context.files[frame.slot].path),
-            display_bytes(&context.frame(frame).name)
+            display_bytes(&vm.file(frame).path),
+            display_bytes(&vm.frame(frame).name)
         );
     } else {
         println!("NSS execution complete.");
@@ -37,21 +32,21 @@ pub fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Res
     let mut vm = Vm::with_vfs(context, vfs);
     let mut remaining = limit;
     while remaining > 0 {
-        remaining -= execute_ready(context, &mut vm, remaining, trace)?;
+        remaining -= execute_ready(&mut vm, remaining, trace)?;
         if remaining == 0 {
             break;
         }
         if vm.waiting_for_choice() {
-            print_position(context, &vm, "Waiting for selection");
+            print_position(&vm, "Waiting for selection");
             return Ok(());
         }
         let Some(deadline) = vm.next_deadline() else {
-            print_position(context, &vm, "Waiting for input");
+            print_position(&vm, "Waiting for input");
             return Ok(());
         };
         vm.advance_to(deadline)?;
     }
-    print_position(context, &vm, &format!("Paused after {limit} steps"));
+    print_position(&vm, &format!("Paused after {limit} steps"));
     Ok(())
 }
 
@@ -96,7 +91,7 @@ pub fn play(context: &ScriptContext, vfs: &Vfs, trace: bool) -> Result<()> {
             }
         }
         // Keep pumping the window even when the guest enters a loop with no waits.
-        execute_ready(context, &mut vm, 512, trace)?;
+        execute_ready(&mut vm, 512, trace)?;
         if vm.position().is_none() {
             println!("NSS execution complete.");
             return Ok(());
@@ -107,9 +102,9 @@ pub fn play(context: &ScriptContext, vfs: &Vfs, trace: bool) -> Result<()> {
     }
 }
 
-fn trace_step(context: &ScriptContext, vm: &Vm<'_>, step: Step) {
-    let name = display_bytes(&context.frame(step.frame).name);
-    let path = display_bytes(&context.files[step.frame.slot].path);
+fn trace_step(vm: &Vm<'_>, step: Step) {
+    let name = display_bytes(&vm.frame(step.frame).name);
+    let path = display_bytes(&vm.file(step.frame).path);
     let effect = match step.action {
         Action::Command { name, args } => {
             let args = args
@@ -122,7 +117,15 @@ fn trace_step(context: &ScriptContext, vm: &Vm<'_>, step: Step) {
         Action::SelectedCase(name) => format!("case {}", display_bytes(&name)),
         Action::Assign(key, value) => format!("{} = {value}", display_bytes(&key)),
         Action::Call(callee) => {
-            format!("call {}", display_bytes(&context.frame(callee).name))
+            format!("call {}", display_bytes(&vm.frame(callee).name))
+        }
+        Action::CallChapter(callee) => format!(
+            "call_chapter {}->{}",
+            display_bytes(&vm.file(callee).path),
+            display_bytes(&vm.frame(callee).name)
+        ),
+        Action::CallScene(callee) => {
+            format!("call_scene {}", display_bytes(&vm.frame(callee).name))
         }
         Action::Branch(taken) => format!("branch {taken}"),
         Action::Return => "return".into(),

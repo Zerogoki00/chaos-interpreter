@@ -1,6 +1,6 @@
 use super::hierarchy::Content;
 use super::node::{join, parent, within};
-use super::{Kind, Scene};
+use super::{Kind, Node, ObjectId, Scene};
 use crate::sound::Playback;
 
 pub(super) const STATES: [&[u8]; 4] = [b"MouseUsual", b"MouseOver", b"MouseLeave", b"MouseClick"];
@@ -16,43 +16,51 @@ pub enum ProcessEvent {
 
 impl Scene<'_> {
     pub fn focused_choice(&self) -> Option<&[u8]> {
-        self.focus.as_deref()
+        self.node(self.focus?).map(|n| n.name.as_slice())
     }
     pub fn take_process_events(&mut self) -> Vec<ProcessEvent> {
+        self.take_owned_events()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect()
+    }
+    pub(crate) fn take_owned_events(&mut self) -> Vec<(u64, ProcessEvent)> {
         std::mem::take(&mut self.events)
     }
 
-    pub(super) fn process_request(&mut self, name: &[u8], start: bool) {
-        let Some(Content::Process { function }) = self
-            .extras
-            .iter()
-            .find(|e| e.node.name == name)
-            .map(|e| &e.content)
-        else {
+    pub(super) fn process_request(&mut self, id: ObjectId, start: bool) {
+        let Some(extra) = self.extras.iter().find(|e| e.node.id == id) else {
             return;
         };
-        self.events.push(if start {
-            ProcessEvent::Start {
-                object: name.into(),
-                function: function.clone(),
-            }
-        } else {
-            ProcessEvent::Stop {
-                object: name.into(),
-            }
-        });
+        let Content::Process { function } = &extra.content else {
+            return;
+        };
+        let object = extra.node.name.clone();
+        self.events.push((
+            extra.node.manager,
+            if start {
+                ProcessEvent::Start {
+                    object,
+                    function: function.clone(),
+                }
+            } else {
+                ProcessEvent::Stop { object }
+            },
+        ));
     }
 
-    fn activate_state(&mut self, choice: &[u8], state: &'static [u8]) {
-        if let Some(extra) = self.extras.iter_mut().find(|e| e.node.name == choice) {
-            extra.content = Content::Choice { state };
-        }
-        let path = join(choice, state);
-        let group = join(choice, b"");
+    fn activate_state(&mut self, choice: ObjectId, state: &'static [u8]) {
+        let Some(extra) = self.extras.iter_mut().find(|e| e.node.id == choice) else {
+            return;
+        };
+        extra.content = Content::Choice { state };
+        let manager = extra.node.manager;
+        let path = join(&extra.node.name, state);
+        let group = join(&extra.node.name, b"");
         // The native state callbacks set the active state's sprite opacity directly,
         // including objects previously made transparent by the title's wildcard fade.
         for node in self.nodes_mut() {
-            if !node.name.starts_with(&group) || !node.drawable() {
+            if node.manager != manager || !node.name.starts_with(&group) || !node.drawable() {
                 continue;
             }
             let branch = node.name[group.len()..]
@@ -73,17 +81,21 @@ impl Scene<'_> {
         let processes: Vec<_> = self
             .extras
             .iter()
-            .filter(|e| within(&e.node.name, &path) && matches!(e.content, Content::Process { .. }))
-            .map(|e| e.node.name.clone())
+            .filter(|e| {
+                e.node.manager == manager
+                    && within(&e.node.name, &path)
+                    && matches!(e.content, Content::Process { .. })
+            })
+            .map(|e| e.node.id)
             .collect();
-        for name in processes {
-            self.process_request(&name, true);
+        for id in processes {
+            self.process_request(id, true);
         }
         for sound in self
             .sounds
             .objects
             .iter_mut()
-            .filter(|s| within(&s.name, &path))
+            .filter(|s| s.manager == manager && within(&s.name, &path))
         {
             sound.playback = Playback::Playing;
         }
@@ -101,42 +113,46 @@ impl Scene<'_> {
                     }
                 )
             })
-            .map(|e| e.node.name.clone())
+            .map(|e| e.node.id)
             .collect();
-        for path in finished {
-            self.activate_state(&path, b"MouseUsual");
+        for id in finished {
+            self.activate_state(id, b"MouseUsual");
         }
     }
 
-    fn focus(&mut self, choice: Option<Vec<u8>>) {
+    fn focus(&mut self, choice: Option<ObjectId>) {
         if self.focus == choice {
             return;
         }
         if let Some(old) = self.focus.take() {
-            self.activate_state(&old, b"MouseLeave");
+            self.activate_state(old, b"MouseLeave");
         }
-        if let Some(new) = choice.as_deref() {
+        if let Some(new) = choice {
             self.activate_state(new, b"MouseOver");
         }
         self.focus = choice;
     }
 
-    fn choice_of(&self, mut path: &[u8]) -> Option<Vec<u8>> {
+    fn choice_of(&self, node: &Node) -> Option<ObjectId> {
+        let mut path = node.name.as_slice();
         loop {
-            if self.node(path).is_some_and(|n| n.kind == Kind::Choice) {
-                return Some(path.to_vec());
+            if let Some(n) = self
+                .node_at(node.manager, path)
+                .filter(|n| n.kind == Kind::Choice)
+            {
+                return Some(n.id);
             }
             path = parent(path)?;
         }
     }
 
-    pub(super) fn choice_visible(&self, name: &[u8]) -> bool {
-        let mut path = name;
+    pub(super) fn choice_visible(&self, node: &Node) -> bool {
+        let mut path = node.name.as_slice();
         while let Some(up) = parent(path) {
             if let Some(Content::Choice { state }) = self
                 .extras
                 .iter()
-                .find(|e| e.node.name == up)
+                .find(|e| e.node.manager == node.manager && e.node.name == up)
                 .map(|e| &e.content)
             {
                 let branch = &path[up.len() + 1..];
@@ -149,10 +165,14 @@ impl Scene<'_> {
         true
     }
 
-    fn default_hit_children<'a>(&'a self, choice: &[u8]) -> impl Iterator<Item = &'a super::Node> {
-        let path = join(choice, b"MouseUsual");
+    fn default_hit_children<'a>(
+        &'a self,
+        choice: &Node,
+    ) -> impl Iterator<Item = &'a Node> + use<'a> {
+        let path = join(&choice.name, b"MouseUsual");
+        let manager = choice.manager;
         self.nodes()
-            .filter(move |n| n.drawable() && within(&n.name, &path))
+            .filter(move |n| n.manager == manager && n.drawable() && within(&n.name, &path))
     }
 
     pub fn pointer(&mut self, position: Option<(i32, i32)>) {
@@ -161,30 +181,30 @@ impl Scene<'_> {
                 .iter()
                 .filter(|e| matches!(e.content, Content::Choice { .. }))
                 .flat_map(|e| {
-                    self.default_hit_children(&e.node.name)
-                        .map(move |node| (node, &e.node.name))
+                    self.default_hit_children(&e.node)
+                        .map(move |node| (node, e.node.id))
                 })
                 .filter(|(node, _)| self.hit(node, x, y))
-                .max_by_key(|(node, _)| (node.priority, node.order))
-                .map(|(_, path)| path.clone())
+                .max_by_key(|(node, _)| (node.priority, node.id))
+                .map(|(_, id)| id)
         });
         self.focus(target);
     }
 
     pub fn navigate(&mut self, direction: &[u8]) -> Option<(i32, i32)> {
         let direction = direction.to_ascii_uppercase();
-        let origin = self.focus.clone().or_else(|| {
+        let origin = self.focus.or_else(|| {
             self.extras
                 .iter()
                 .find(|e| matches!(e.content, Content::Choice { .. }))
-                .map(|e| e.node.name.clone())
+                .map(|e| e.node.id)
         })?;
         let target = self
-            .default_hit_children(&origin)
-            .find_map(|n| self.links.get(&(n.name.clone(), direction.clone())))
-            .and_then(|path| self.node(path));
+            .default_hit_children(self.node(origin)?)
+            .find_map(|n| self.links.get(&(n.id, direction.clone())))
+            .and_then(|&id| self.node(id));
         if let Some(target) = target {
-            let choice = self.choice_of(&target.name)?;
+            let choice = self.choice_of(target)?;
             let (w, h) = self.dimensions(target);
             let center = (
                 target.x.saturating_add(w / 2),
@@ -199,8 +219,13 @@ impl Scene<'_> {
     }
 
     pub fn confirm_choice(&mut self) -> Option<Vec<u8>> {
-        let choice = self.focus.clone()?;
-        self.activate_state(&choice, b"MouseClick");
-        Some(choice)
+        self.confirm_owned_choice().map(|(_, name)| name)
+    }
+
+    pub(crate) fn confirm_owned_choice(&mut self) -> Option<(u64, Vec<u8>)> {
+        let id = self.focus?;
+        self.activate_state(id, b"MouseClick");
+        let choice = self.node(id)?;
+        Some((choice.manager, choice.name.clone()))
     }
 }

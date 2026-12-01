@@ -7,8 +7,12 @@ use crate::render::{Layer, Mask, Rect, Surface, Transition};
 impl Scene<'_> {
     fn source(&self, node: &Node) -> Option<(Surface<'_>, i32, i32, bool)> {
         match node.kind {
-            Kind::Texture => {
-                let image = &self.textures.iter().find(|t| t.name == node.name)?.surface;
+            Kind::Texture | Kind::Movie => {
+                let image = if node.kind == Kind::Movie {
+                    self.movies.iter().find(|m| m.id == node.id)?.surface()
+                } else {
+                    &self.textures.iter().find(|t| t.id == node.id)?.surface
+                };
                 Some((
                     image_surface(image),
                     image.width,
@@ -17,11 +21,7 @@ impl Scene<'_> {
                 ))
             }
             Kind::Rectangle => {
-                let fill = &self
-                    .rectangles
-                    .iter()
-                    .find(|r| r.name == node.name)?
-                    .surface;
+                let fill = &self.rectangles.iter().find(|r| r.id == node.id)?.surface;
                 Some((
                     Surface::Solid(fill.argb),
                     fill.width,
@@ -33,9 +33,14 @@ impl Scene<'_> {
         }
     }
 
-    fn mask_of(&self, mut name: &[u8]) -> Option<(&Node, &ImageSurface, bool)> {
+    fn mask_of(&self, node: &Node) -> Option<(&Node, &ImageSurface, bool)> {
+        let mut name = node.name.as_slice();
         while let Some(path) = parent(name) {
-            if let Some(extra) = self.extras.iter().find(|e| e.node.name == path) {
+            if let Some(extra) = self
+                .extras
+                .iter()
+                .find(|e| e.node.manager == node.manager && e.node.name == path)
+            {
                 if let Content::Mask { image, independent } = &extra.content {
                     return Some((&extra.node, &image.surface, *independent));
                 }
@@ -76,19 +81,19 @@ impl Scene<'_> {
         let mut drawables: Vec<_> = self
             .nodes()
             .filter(|n| {
-                matches!(n.kind, Kind::Rectangle | Kind::Texture)
+                matches!(n.kind, Kind::Rectangle | Kind::Texture | Kind::Movie)
                     && n.opacity != 0
                     && !n.erased
-                    && self.choice_visible(&n.name)
+                    && self.choice_visible(n)
             })
             .collect();
-        drawables.sort_unstable_by_key(|n| (n.priority, n.order));
+        drawables.sort_unstable_by_key(|n| (n.priority, n.id));
         drawables
             .into_iter()
             .filter_map(|node| {
                 let (surface, w, h, has_alpha) = self.source(node)?;
                 let mut destination = placement(node, w, h);
-                let mask = self.mask_of(&node.name).map(|(parent, image, inherit)| {
+                let mask = self.mask_of(node).map(|(parent, image, inherit)| {
                     let rect = placement(parent, image.width, image.height);
                     if inherit {
                         destination.x = destination.x.saturating_add(parent.x);
@@ -99,7 +104,7 @@ impl Scene<'_> {
                         destination: rect,
                     }
                 });
-                let transition = self.transitions.get(&node.name).map(|t| {
+                let transition = self.transitions.get(&node.id).map(|t| {
                     let byte = |v| (v * 255 / 1000) as u8;
                     Transition::new(
                         image_surface(&t.image),

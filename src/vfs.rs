@@ -106,6 +106,12 @@ impl Vfs {
                 return Ok(Some(Asset::Packed(archive, member)));
             }
         }
+        Ok(self.find_loose(path)?.map(Asset::Loose))
+    }
+
+    /// DirectShow scene movies open a filesystem path even when an NPA contains the same name.
+    pub(crate) fn find_loose(&self, path: &[u8]) -> Result<Option<PathBuf>> {
+        ensure!(!path.is_empty() && !path.contains(&0), "invalid guest path");
         // Decode before splitting: 0x5c is also a valid CP932 trail byte.
         let text = SHIFT_JIS
             .decode_without_bom_handling_and_without_replacement(path)
@@ -149,9 +155,7 @@ impl Vfs {
             };
             resolved = path;
         }
-        Ok(fs::metadata(&resolved)?
-            .is_file()
-            .then_some(Asset::Loose(resolved)))
+        Ok(fs::metadata(&resolved)?.is_file().then_some(resolved))
     }
 }
 

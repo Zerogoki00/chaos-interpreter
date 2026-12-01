@@ -9,6 +9,7 @@ anyhow = "1"
 ash = "0.38"
 clap = { version = "4.5", features = ["derive"] }
 encoding_rs = "0.8"
+ffmpeg-next = { version = "=9.1.0", default-features = false, features = ["format", "software-scaling"] }
 flate2 = "1"
 hex = "0.4"
 png = "0.18.1"

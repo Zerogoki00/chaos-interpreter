@@ -1,6 +1,9 @@
 use anyhow::{bail, Context, Result};
-use nss_emulator::render::{Rect, Surface, Vulkan, FRAME_CLEAR, FRAME_WIDTH};
-use nss_emulator::scene::TextureSource;
+use nss_emulator::movie::MovieDecoder;
+use nss_emulator::render::{
+    compose_cpu, Layer, Rect, Surface, Vulkan, FRAME_BYTES, FRAME_CLEAR, FRAME_WIDTH,
+};
+use nss_emulator::scene::{Scene, TextureSource};
 use nss_emulator::script::vm::{Action, Step, Value, Vm};
 use nss_emulator::script::{FrameId, ScriptContext};
 use nss_emulator::vfs::{guest_bytes, Vfs};
@@ -10,6 +13,8 @@ use std::path::{Path, PathBuf};
 struct StartCapture {
     drawn_masks: &'static [Rect],
     sha256: &'static str,
+    midpoint_pts14: &'static str,
+    midpoint_pts9: &'static str,
 }
 
 const RESTING_MASK: Rect = Rect {
@@ -19,9 +24,13 @@ const RESTING_MASK: Rect = Rect {
     height: 900,
 };
 // The x86 Start texture had these BGRA digests at bytes 56728 and 57201.
+// The midpoint references use the corresponding captured texture, the original
+// tick-30 mosaic table and x86 blitters 0x413200 and 0x4131D0 with decoded pictures 14 and 9.
 const BETWEEN_FLASHES: StartCapture = StartCapture {
     drawn_masks: &[RESTING_MASK; 2],
     sha256: "3e9de392def1070ccad67f2fc30eab74968662161d01dd48c731a7e32f6d0280",
+    midpoint_pts14: "8dbb5f1fcbf2129cfe8d6f6d7212beb10c20605520403e3d6bb9414d0e99ce5d",
+    midpoint_pts9: "259564b5af450bc1d3c2d78cd5617928fafec36bcf3b4683dab0ca1dfd10b3ad",
 };
 const DURING_FLASH: StartCapture = StartCapture {
     drawn_masks: &[Rect {
@@ -30,6 +39,8 @@ const DURING_FLASH: StartCapture = StartCapture {
         ..RESTING_MASK
     }],
     sha256: "33c7d82f932c75f4e56b49f927a4ad0df5f60d2cfb93ac70bcea9f007f700eef",
+    midpoint_pts14: "d691462b75e8e32734a0abe47180b2632bb4f39fa263be1cc8da87692136b9ce",
+    midpoint_pts9: "15e667bb234c0bc8aadd4231baa160dc431f73e60f480dc37545af1053a5ceda",
 };
 
 // For the capture between flashes, the default seed starts an 800 ms mask move
@@ -104,34 +115,46 @@ fn advance_menu_to(vm: &mut Vm<'_>, target: u64) -> Result<()> {
     bail!("menu did not reach the input time")
 }
 
-fn next_title_step(vm: &mut Vm<'_>, context: &ScriptContext) -> Result<Step> {
+fn next_in_frame(vm: &mut Vm<'_>, frame: FrameId) -> Result<Step> {
     for _ in 0..2048 {
         if let Some(step) = vm.step()? {
-            if context.frame(step.frame).name == b"TitleSelect" {
+            if step.frame == frame {
                 return Ok(step);
             }
         } else {
             vm.advance_to(
                 vm.next_deadline()
-                    .context("Start case is waiting indefinitely")?,
+                    .context("script is waiting indefinitely")?,
             )?;
         }
     }
-    bail!("TitleSelect did not resume within 2048 dispatches")
+    bail!("script frame {frame:?} did not resume within 2048 dispatches")
 }
 
-fn reach_start_capture(vm: &mut Vm<'_>, context: &ScriptContext) -> Result<(FrameId, Vec<u8>)> {
-    let selected = next_title_step(vm, context)?;
+fn action_at(vm: &mut Vm<'_>, frame: FrameId, pc: usize) -> Result<Action> {
+    for _ in 0..128 {
+        let step = next_in_frame(vm, frame)?;
+        if step.pc == pc {
+            return Ok(step.action);
+        }
+    }
+    bail!("script frame {frame:?} did not reach byte {pc}")
+}
+
+fn reach_start_capture(vm: &mut Vm<'_>) -> Result<(FrameId, Vec<u8>)> {
+    let (frame, _) = vm.position().context("missing title process")?;
+    assert_eq!(vm.frame(frame).name, b"TitleSelect");
+    let selected = next_in_frame(vm, frame)?;
     assert_eq!(selected.pc, 56174);
     assert_eq!(
         selected.action,
         Action::SelectedCase(guest_bytes("タイトル開始")?.into_owned())
     );
-    let se = next_title_step(vm, context)?;
+    let se = next_in_frame(vm, frame)?;
     assert_eq!(se.pc, 56204);
-    assert!(matches!(se.action, Action::Call(frame) if context.frame(frame).name == b"CreateSE"));
+    assert!(matches!(se.action, Action::Call(frame) if vm.frame(frame).name == b"CreateSE"));
     for _ in 0..32 {
-        let step = next_title_step(vm, context)?;
+        let step = next_in_frame(vm, frame)?;
         if let Action::CreateTexture(args) = step.action {
             assert_eq!(step.pc, 56616);
             assert_eq!(args.name, guest_bytes("タイトルブラー１")?);
@@ -146,9 +169,10 @@ fn check_start_capture(
     vm: &mut Vm<'_>,
     context: &ScriptContext,
     reference: &StartCapture,
+    confirmed_at: u64,
     mut gpu: Option<&mut Vulkan>,
 ) -> Result<()> {
-    let (frame, name) = reach_start_capture(vm, context)?;
+    let (frame, name) = reach_start_capture(vm)?;
     let scene = vm.scene().unwrap();
     let shot = scene
         .texture(&name)
@@ -185,7 +209,7 @@ fn check_start_capture(
     let color = guest_bytes("タイトルカラー")?;
     assert_eq!(scene.rectangle(&color).unwrap().opacity, 0);
 
-    let fade = next_title_step(vm, context)?;
+    let fade = next_in_frame(vm, frame)?;
     assert_eq!((fade.frame, fade.pc), (frame, 56678));
     assert!(matches!(fade.action, Action::Fade(args) if args.target == color));
     let scene = vm.scene().unwrap();
@@ -194,17 +218,174 @@ fn check_start_capture(
         scene.texture(&name).unwrap().surface.pixels == captured,
         "Start capture changed during Fade"
     );
-    if let Some(gpu) = gpu {
+    if let Some(gpu) = gpu.as_deref_mut() {
         let visible = gpu.compose(FRAME_CLEAR, &scene.layers())?;
         assert!(
             visible == captured,
             "Vulkan did not draw the captured Start frame"
         );
     }
+    // The 300 ms click fade precedes the movie and its transition on the same guest tick.
+    check_movie_transition(vm, frame, reference, confirmed_at + 300, gpu)?;
+    check_opening_handoff(vm, context.entry)
+}
+
+fn check_movie_transition(
+    vm: &mut Vm<'_>,
+    title: FrameId,
+    reference: &StartCapture,
+    started_at: u64,
+    gpu: Option<&mut Vulkan>,
+) -> Result<()> {
+    let name = guest_bytes("タイトルムービー")?;
+    let black = guest_bytes("タイトルカラー２")?;
+    let blur = guest_bytes("タイトルブラー１")?;
+    let step = next_in_frame(vm, title)?;
+    assert_eq!(step.pc, 56728);
+    assert!(matches!(step.action, Action::Command { name, .. } if name == b"CreateMovie"));
+    let movie = vm
+        .scene()
+        .unwrap()
+        .movie(&name)
+        .context("missing Start movie")?;
+    assert!(movie.looping);
+    assert!(movie.path().ends_with("dx/mv砂嵐.ngs"));
+    assert_eq!(
+        (movie.priority, movie.x, movie.y, movie.opacity),
+        (1000, 0, 0, 255)
+    );
+    let image = movie.surface();
+    assert_eq!(
+        (image.width, image.height, image.stride, image.has_alpha),
+        (800, 608, 3200, false)
+    );
+    assert_eq!(movie.frame_pts_us(), 0);
+
+    let transition = action_at(vm, title, 57103)?;
+    assert!(
+        matches!(transition, Action::Command { name, args } if name == b"DrawTransition" && args[0] == blur)
+    );
+    let fade = next_in_frame(vm, title)?;
+    assert_eq!(fade.pc, 57201);
+    assert!(
+        matches!(fade.action, Action::Fade(args) if args.target == name && args.wait.as_deref() == Some(b"500"))
+    );
+    let scene = vm.scene().unwrap();
+    assert_eq!(scene.action_left(&blur, b"DrawTransition"), 1000);
+    assert_eq!(scene.action_left(&name, b"Fade"), 1000);
+    assert_eq!(
+        hex::encode(Sha256::digest(
+            &scene.texture(&blur).unwrap().surface.pixels
+        )),
+        reference.sha256
+    );
+    vm.advance_to(started_at + 499)?;
+    run_ready(vm)?;
+    assert_eq!(vm.position(), Some((title, 57201)));
+    assert_eq!(vm.next_deadline(), Some(started_at + 500));
+    vm.advance_to(started_at + 500)?;
+    let scene = vm.scene().unwrap();
+    assert_eq!(scene.rectangle(&black).unwrap().opacity, 0);
+    assert_eq!(scene.movie(&name).unwrap().opacity, 127);
+    assert_eq!(scene.action_left(&blur, b"DrawTransition"), 500);
+    check_movie_midpoint(scene, &name, reference, gpu)?;
+
+    let fade = next_in_frame(vm, title)?;
+    assert_eq!(fade.pc, 57255);
+    assert!(matches!(fade.action, Action::Fade(args) if args.target == black));
+    // Forty pictures at 30000/1001 fps end at 1334 2/3 ms. The final
+    // picture is visible at 1302 ms and the first has returned at 1336 ms.
+    for (ms, pts) in [(1302, 1_301_300), (1336, 0)] {
+        vm.advance_to(started_at + ms)?;
+        assert_eq!(
+            vm.scene().unwrap().movie(&name).unwrap().frame_pts_us(),
+            pts
+        );
+    }
+    assert_eq!(vm.next_deadline(), Some(started_at + 2000));
+    let selected = next_in_frame(vm, title)?;
+    assert_eq!(selected.pc, 57312);
+    assert_eq!(
+        selected.action,
+        Action::Assign(b"$TitleSelect".into(), Value::Number(1.0))
+    );
+    assert_eq!(vm.variables.get(b"$TitleSelect"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.scene().unwrap().rectangle(&black).unwrap().opacity, 255);
+    Ok(())
+}
+
+fn check_movie_midpoint(
+    scene: &Scene<'_>,
+    name: &[u8],
+    reference: &StartCapture,
+    mut gpu: Option<&mut Vulkan>,
+) -> Result<()> {
+    let movie = scene.movie(name).unwrap();
+    assert_eq!(movie.frame_pts_us(), 467_133);
+    let mut layers = scene.layers();
+    let movie_layer = layers.iter().position(|l| {
+        matches!(l.surface, Surface::Bgra { pixels, .. } if std::ptr::eq(pixels, movie.surface().pixels.as_slice()))
+    }).context("missing movie layer at the transition midpoint")?;
+    let mut frame = vec![0; FRAME_BYTES];
+    let mut compare = |layers: &[Layer<'_>], expected: &str| -> Result<()> {
+        compose_cpu(FRAME_CLEAR, layers, &mut frame)?;
+        assert_eq!(hex::encode(Sha256::digest(&frame)), expected);
+        if let Some(gpu) = gpu.as_deref_mut() {
+            assert_eq!(
+                hex::encode(Sha256::digest(gpu.compose(FRAME_CLEAR, layers)?)),
+                expected
+            );
+        }
+        Ok(())
+    };
+    compare(&layers, reference.midpoint_pts14)?;
+
+    // At the same fade tick the observed DirectShow graph had delivered picture 9.
+    // Replay that buffer independently while preserving every layer and transform.
+    let mut replay = MovieDecoder::open(movie.path(), false)?.context("missing replay movie")?;
+    replay.sample(301, false)?;
+    assert_eq!(replay.frame_pts_us(), 300_300);
+    let image = replay.surface();
+    layers[movie_layer].surface = Surface::Bgra {
+        pixels: &image.pixels,
+        width: image.width as u32,
+        height: image.height as u32,
+        stride: image.stride,
+    };
+    compare(&layers, reference.midpoint_pts9)
+}
+
+fn check_opening_handoff(vm: &mut Vm<'_>, boot: FrameId) -> Result<()> {
+    let deleted = action_at(vm, boot, 2418)?;
+    assert!(
+        matches!(deleted, Action::Command { name, args } if name == b"Delete" && args[0] == b"*")
+    );
+    let scene = vm.scene().unwrap();
+    assert!(scene.movie(&guest_bytes("タイトルムービー")?).is_none());
+    assert!(scene.texture(&guest_bytes("タイトルブラー１")?).is_none());
+    let noise = guest_bytes("タイトル選択サウンド２")?;
+    assert!(scene.sounds().get(&noise).unwrap().locked);
+    let transfer = action_at(vm, boot, 2599)?;
+    let Action::CallChapter(opening) = transfer else {
+        bail!("expected an opening chapter call at byte 2599, got {transfer:?}")
+    };
+    assert_eq!(
+        vm.file(opening).path,
+        guest_bytes("nss/boot_開始スクリプト.nss")?
+    );
+    assert_eq!(vm.frame(opening).name, b"main");
+    assert!(!vm.sounds().unwrap().get(&noise).unwrap().locked);
+    let transfer = action_at(vm, opening, 361)?;
+    let Action::CallScene(story) = transfer else {
+        bail!("expected the story selection scene, got {transfer:?}")
+    };
+    assert_eq!(vm.frame(story).name, b"SelectStoryMode");
+    assert_eq!(vm.file(story).path, vm.file(opening).path);
+    assert_eq!(action_at(vm, story, 760)?, Action::Branch(true));
     for _ in 0..2 {
-        let message = format!("{:#}", next_title_step(vm, context).unwrap_err());
-        assert!(message.contains("native handler CreateMovie"), "{message}");
-        assert_eq!(vm.position(), Some((frame, 56728)));
+        let message = format!("{:#}", vm.step().unwrap_err());
+        assert!(message.contains("native handler ClearScore"), "{message}");
+        assert_eq!(vm.position(), Some((story, 786)));
     }
     Ok(())
 }
@@ -271,7 +452,13 @@ fn native_idle_frame_mouse_highlight_and_start_case() -> Result<()> {
     );
     advance_menu_to(&mut vm, now + START_INPUT_DELAY_MS)?;
     vm.click(Some((110, 88)));
-    check_start_capture(&mut vm, &ctx, &BETWEEN_FLASHES, Some(&mut gpu))
+    check_start_capture(
+        &mut vm,
+        &ctx,
+        &BETWEEN_FLASHES,
+        now + START_INPUT_DELAY_MS,
+        Some(&mut gpu),
+    )
 }
 
 #[test]
@@ -297,7 +484,13 @@ fn native_keyboard_navigation_and_start_case_without_mouse_input() -> Result<()>
         );
     }
     vm.confirm();
-    check_start_capture(&mut vm, &ctx, &BETWEEN_FLASHES, None)
+    check_start_capture(
+        &mut vm,
+        &ctx,
+        &BETWEEN_FLASHES,
+        now + START_INPUT_DELAY_MS,
+        None,
+    )
 }
 
 #[test]
@@ -313,5 +506,5 @@ fn native_start_capture_during_a_title_flash() -> Result<()> {
     advance_menu_to(&mut vm, now + 1471)?;
     vm.click(Some((110, 88)));
     let mut gpu = Vulkan::new()?;
-    check_start_capture(&mut vm, &ctx, &DURING_FLASH, Some(&mut gpu))
+    check_start_capture(&mut vm, &ctx, &DURING_FLASH, now + 1471, Some(&mut gpu))
 }

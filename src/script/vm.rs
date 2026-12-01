@@ -1,3 +1,4 @@
+mod chapter;
 mod scheduler;
 mod select;
 
@@ -5,19 +6,24 @@ use super::call::{argument, arguments, dispatch_native, formal_value, native, un
 use super::expression::{assign, test_condition, variable};
 pub use super::expression::{Value, Variables};
 use super::source::{closing_brace, comment, space, spaces, width};
-use super::{FrameId, Kind, ScriptContext};
+use super::{Frame, FrameId, Kind, ScriptContext, ScriptFile};
 use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene, TextureArgs};
 use crate::sound::Sounds;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
+use chapter::{Chapter, Sources};
 use scheduler::{Process, Wait};
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Assign(Vec<u8>, Value),
     Branch(bool),
     Call(FrameId),
+    CallChapter(FrameId),
+    CallScene(FrameId),
     Return,
     Skip,
     Command {
@@ -66,6 +72,8 @@ pub struct Step {
 struct Activation {
     id: FrameId,
     pc: usize,
+    chapter: Chapter,
+    prefix: Option<Rc<[u8]>>,
     // The native frame has one saved while condition and one closing brace.
     active_loop: Option<(usize, usize)>,
     case_exit: Option<(usize, usize)>,
@@ -73,10 +81,12 @@ struct Activation {
 }
 
 impl Activation {
-    fn new(id: FrameId, pc: usize) -> Self {
+    fn new(id: FrameId, pc: usize, chapter: Chapter, prefix: Option<Rc<[u8]>>) -> Self {
         Self {
             id,
             pc,
+            chapter,
+            prefix,
             active_loop: None,
             case_exit: None,
             selecting: None,
@@ -85,9 +95,10 @@ impl Activation {
 }
 
 pub struct Vm<'a> {
-    context: &'a ScriptContext,
+    sources: Sources,
+    vfs: Option<&'a Vfs>,
     processes: Vec<Process>,
-    locals: HashMap<FrameId, Vec<Vec<u8>>>,
+    locals: HashMap<(u64, FrameId), Vec<Vec<u8>>>,
     running: usize,
     next_process: usize,
     now_ms: u64,
@@ -100,9 +111,11 @@ impl<'a> Vm<'a> {
     /// Inspect script execution, leaving a decoded host call at its source PC.
     pub fn new(context: &'a ScriptContext) -> Self {
         let id = context.entry;
+        let (sources, chapter) = Sources::new(context);
         Self {
-            context,
-            processes: vec![Process::new(None, id, context.frame(id).body)],
+            sources,
+            vfs: None,
+            processes: vec![Process::new(None, id, context.frame(id).body, chapter)],
             running: 0,
             locals: HashMap::new(),
             next_process: 0,
@@ -116,6 +129,7 @@ impl<'a> Vm<'a> {
     /// Execute supported host calls against assets from the mounted game.
     pub fn with_vfs(context: &'a ScriptContext, vfs: &'a Vfs) -> Self {
         Self {
+            vfs: Some(vfs),
             scene: Some(Scene::new(vfs)),
             ..Self::new(context)
         }
@@ -133,6 +147,15 @@ impl<'a> Vm<'a> {
         self.processes[0].stack.last().map(|a| (a.id, a.pc))
     }
 
+    /// Resolve any source location emitted by this VM, including returned chapters.
+    pub fn file(&self, id: FrameId) -> &ScriptFile {
+        &self.sources.files[id.slot]
+    }
+
+    pub fn frame(&self, id: FrameId) -> &Frame {
+        &self.file(id).frames[id.frame]
+    }
+
     pub fn step(&mut self) -> Result<Option<Step>> {
         self.apply_process_events()?;
         self.wake_ready();
@@ -144,7 +167,26 @@ impl<'a> Vm<'a> {
             return Ok(None);
         };
         self.running = running;
-        let result = self.step_current()?;
+        if let Some(scene) = &mut self.scene {
+            scene.use_manager(
+                self.processes[running]
+                    .stack
+                    .last()
+                    .unwrap()
+                    .chapter
+                    .instance,
+            );
+        }
+        let result = self.step_current();
+        if let Some(scene) = &mut self.scene {
+            scene.use_manager(
+                self.processes[0]
+                    .stack
+                    .last()
+                    .map_or(0, |a| a.chapter.instance),
+            );
+        }
+        let result = result?;
         self.apply_process_events()?;
         self.next_process = (running + 1) % self.processes.len();
         Ok(Some(result))
@@ -154,7 +196,7 @@ impl<'a> Vm<'a> {
         let process = &mut self.processes[self.running];
         let top = process.stack.last_mut().unwrap();
         let id = top.id;
-        let file = &self.context.files[id.slot];
+        let file = Arc::clone(&self.sources.files[id.slot]);
         let frame = &file.frames[id.frame];
         let s = &file.bytes[..=frame.end];
         let pc = loop {
@@ -181,10 +223,7 @@ impl<'a> Vm<'a> {
                 }
             }
             if p >= frame.end {
-                process.stack.pop();
-                if process.stack.is_empty() {
-                    process.initializing = false;
-                }
+                self.return_frame()?;
                 return Ok(Step {
                     frame: id,
                     pc: frame.end,
@@ -206,7 +245,7 @@ impl<'a> Vm<'a> {
             }
             break p;
         };
-        let action = self.dispatch(id, pc, s).with_context(|| {
+        let action = self.dispatch(id, frame, pc, s).with_context(|| {
             format!(
                 "{} / {} at byte {pc}",
                 display_bytes(&file.path),
@@ -220,8 +259,7 @@ impl<'a> Vm<'a> {
         })
     }
 
-    fn dispatch(&mut self, id: FrameId, pc: usize, s: &[u8]) -> Result<Action> {
-        let frame = self.context.frame(id);
+    fn dispatch(&mut self, id: FrameId, frame: &Frame, pc: usize, s: &[u8]) -> Result<Action> {
         let process = &mut self.processes[self.running];
         let top = process.stack.last_mut().unwrap();
         if let Some(&(start, end)) = frame.skips.iter().find(|(start, _)| *start == pc) {
@@ -276,7 +314,11 @@ impl<'a> Vm<'a> {
                 Ok(Action::Select)
             }
             b"case" => {
-                let locals = self.locals.get(&id).map(Vec::as_slice).unwrap_or_default();
+                let locals = self
+                    .locals
+                    .get(&(top.chapter.instance, id))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
                 let case = select::case(s, next, frame, process, locals, &self.variables)?;
                 let top = process.stack.last_mut().unwrap();
                 if top
@@ -298,12 +340,10 @@ impl<'a> Vm<'a> {
                 Ok(Action::Skip)
             }
             b"return" => {
-                process.stack.pop();
-                if process.stack.is_empty() {
-                    process.initializing = false;
-                }
+                self.return_frame()?;
                 Ok(Action::Return)
             }
+            b"call_chapter" | b"call_scene" => self.enter_chapter_or_scene(name, s, next),
             b"break" => {
                 let (_, end) = top
                     .active_loop
@@ -312,18 +352,26 @@ impl<'a> Vm<'a> {
                 top.pc = end + 1;
                 Ok(Action::Branch(false))
             }
-            _ if s.get(next) == Some(&b'(') => self.call(id, name, s, next),
+            _ if s.get(next) == Some(&b'(') => self.call(id, frame, name, s, next),
             _ => bail!("unsupported NSS statement {:?}", display_bytes(name)),
         }
     }
 
-    fn call(&mut self, caller: FrameId, name: &[u8], s: &[u8], open: usize) -> Result<Action> {
+    fn call(
+        &mut self,
+        caller: FrameId,
+        source: &Frame,
+        name: &[u8],
+        s: &[u8],
+        open: usize,
+    ) -> Result<Action> {
         let (mut args, end) = arguments(s, open)?;
-        let source = self.context.frame(caller);
         let process = &self.processes[self.running];
+        let active = process.stack.last().unwrap();
+        let chapter = active.chapter;
         let locals = self
             .locals
-            .get(&caller)
+            .get(&(chapter.instance, caller))
             .map(Vec::as_slice)
             .unwrap_or_default();
         let mut resolve =
@@ -351,7 +399,7 @@ impl<'a> Vm<'a> {
                         // The native handler advances without registering an object
                         // when it cannot find the requested cut or function.
                         b"CreateProcess"
-                            if Self::process_frame(self.context, &args[4]).is_none() => {}
+                            if self.sources.process_frame(chapter, &args[4]).is_none() => {}
                         _ => scene.execute_command(name, args)?,
                     }
                 }
@@ -359,29 +407,30 @@ impl<'a> Vm<'a> {
             }
             return Ok(action);
         }
-        let target = self
-            .context
-            .files
-            .iter()
-            .enumerate()
-            .find_map(|(slot, file)| {
-                file.frames.iter().enumerate().find_map(|(frame, f)| {
-                    let id = FrameId { slot, frame };
-                    (f.kind == Kind::Function
-                        && f.name == name
-                        && !self.processes.iter().any(|p| p.busy(id, f.end)))
-                    .then_some(id)
-                })
+        let target = chapter
+            .slots()
+            .find_map(|slot| {
+                self.sources.files[slot]
+                    .frames
+                    .iter()
+                    .enumerate()
+                    .find_map(|(frame, f)| {
+                        let id = FrameId { slot, frame };
+                        (f.kind == Kind::Function
+                            && f.name == name
+                            && !self.processes.iter().any(|p| p.busy(chapter, id, f.end)))
+                        .then_some(id)
+                    })
             })
             .with_context(|| format!("unresolved or busy function {:?}", display_bytes(name)))?;
-        let callee = self.context.frame(target);
+        let callee = &self.sources.files[target.slot].frames[target.frame];
         // Binding is sequential. Check slot capacity before any of the global
         // formals can change a value used by a later argument in this call.
         self.variables
             .check_slots(callee.formals.iter().map(|f| f.name.as_slice()))?;
         let mut bound = self
             .locals
-            .get(&target)
+            .get(&(chapter.instance, target))
             .cloned()
             .unwrap_or_else(|| vec![Vec::new(); callee.formals.len()]);
         for (i, formal) in callee.formals.iter().enumerate() {
@@ -399,10 +448,12 @@ impl<'a> Vm<'a> {
                 bound[i] = token;
             }
         }
-        self.locals.insert(target, bound);
+        self.locals.insert((chapter.instance, target), bound);
         let process = &mut self.processes[self.running];
-        process.stack.last_mut().unwrap().pc = resume;
-        process.stack.push(Activation::new(target, callee.body));
+        let caller = process.stack.last_mut().unwrap();
+        caller.pc = resume;
+        let activation = Activation::new(target, callee.body, chapter, caller.prefix.clone());
+        process.stack.push(activation);
         Ok(Action::Call(target))
     }
 }

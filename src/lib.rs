@@ -1,4 +1,5 @@
 pub mod image;
+pub mod movie;
 pub mod npa;
 pub mod render;
 pub mod scene;
