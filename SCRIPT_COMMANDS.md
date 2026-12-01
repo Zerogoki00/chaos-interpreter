@@ -1,8 +1,8 @@
 # NSS script command status
 
-**23 of the 81 native command spellings execute on Linux at `d2027d0`.** The other 58 report a pending handler and leave the VM at the calling byte. Direct checks through the release runner confirmed both counts. Mouse and keyboard Start traces each exercised 22 of the 23. The remaining command, `CreateName`, runs in a test script and creates the group used internally by a same-file scene call. [Rust dispatcher](src/script/call.rs) · [Native command catalog](../nss_analysis/04_builtin_commands.md) · [Chapter tests](tests/chapters.rs)
+**24 of the 81 native command spellings execute on Linux.** The other 57 report a pending handler and leave the VM at the calling byte. Direct checks through the release runner confirmed both counts. Mouse and keyboard Start traces each exercised 23 of the 24. The remaining command, `CreateName`, runs in a test script and creates the group used internally by a same-file scene call. [Rust dispatcher](src/script/call.rs) · [Native command catalog](../nss_analysis/04_builtin_commands.md) · [Chapter tests](tests/chapters.rs)
 
-**The first missing command on a fresh Start is `ClearScore(LOCAL)`.** The game displays the main menu, plays the mosaic and movie transition, fades to black, and enters `nss/boot_開始スクリプト.nss`. Its `SelectStoryMode` scene stops at byte 786, where the original clears scenario variables and preserves common variables. The next command is `ClearBacklog()` at byte 808. The script then calls its own `InitTrigger()` function and later reads the `Time()` expression. [Installed Start comparison](tests/title.rs) · [Opening script](../nss/boot_開始スクリプト.nss#L30)
+**The first missing command on a fresh Start is `ClearBacklog()` at byte 808.** The game displays the main menu, plays the mosaic and movie transition, fades to black, and enters `nss/boot_開始スクリプト.nss`. Its `SelectStoryMode` scene clears scenario variables with `ClearScore(LOCAL)` at byte 786. After the backlog clear, the script calls its own `InitTrigger()` function and later reads the `Time()` expression. [Installed Start comparison](tests/title.rs) · [Opening script](../nss/boot_開始スクリプト.nss#L30)
 
 ## Native commands that execute
 
@@ -19,12 +19,13 @@
 | `CreateSound`, `SetVolume`, `SetLoop`, `SetLoopPoint` | Resolve BGM, SE and VOICE assets, create SILENT objects, and track volume, loop flags and loop points. Audio decoding and output remain pending. The two loop setters currently affect sounds only. [Sound state](src/sound.rs) · [Boot comparisons](tests/installed.rs) |
 | `LoadFont` | Registers the face, size, style, colors and ordered glyph handles. All 75 boot glyph entries are checked against the original. Glyph rasterization and dialogue layout remain pending. [Font registration](src/scene/font.rs) · [Boot comparisons](tests/installed.rs) |
 | `CreateMovie` | Decodes loose MPEG program streams and AVI files as scene sprites, including looping and packed alpha. Video uses encoded timestamps. The original DirectShow run delivered an earlier picture at the midpoint of the Start fade. Movie audio remains pending. [Decoder](src/movie.rs) · [Recorded samples](fixtures/title_movie.tsv) |
+| `ClearScore` | `LOCAL` clears the scenario (`$`) table, `GLOBAL` clears the common (`#`) table, and `ALL` clears both. The command accepts mixed case and resolves a scope from a variable or function argument. An omitted or unrecognized scope, including the quoted literal `"LOCAL"`, leaves both tables intact. [VM tests](tests/vm.rs) · [Installed Start comparison](tests/title.rs) |
 
 ## Pending native commands
 
 | Area | Command spellings |
 | --- | --- |
-| Progress and saves | `ClearScore`, `ClearBacklog`, `Save`, `Load`, `DeleteSaveFile` |
+| Progress and saves | `ClearBacklog`, `Save`, `Load`, `DeleteSaveFile` |
 | Dialogue, backlog and controls | `CreateWindow`, `CreateText`, `LoadText`, `SetFont`, `SetBaseTextInterval`, `CreateBacklog`, `SetBacklog`, `CreateScrollbar`, `SetScrollbar` |
 | Image resources | `CreateAnimation`, `CreateClipTexture`, `CreateFrame`, `CreateStencil`, `LoadClipImage`, `LoadColor`, `LoadNPT`, `SetImage` |
 | Drawing and effects | `CreateEffect`, `Draw`, `DrawEffect`, `Disable`, `SetBlur`, `SetChip`, `SetComposite`, `SetShade`, `SetTone`, `SetVertex` |
@@ -33,7 +34,7 @@
 | Media playback | `MoviePlay`, `SetFrequency`, `SetPan`, `SetStream` |
 | System and file operations | `CursorPosition`, `DateTime`, `WriteFile`, `System`, `Reset`, `Exit` |
 
-The native catalog records direct calls for 63 spellings across the 260 shipped scripts. Of those 63, **41 still need handlers**. The remaining pending names include `LoadNPT`, whose original handler just consumes an argument. [Native signatures and script examples](../nss_analysis/04_builtin_commands.md)
+The native catalog records direct calls for 63 spellings across the 260 shipped scripts. Of those 63, **40 still need handlers**. The remaining pending names include `LoadNPT`, whose original handler just consumes an argument. [Native signatures and script examples](../nss_analysis/04_builtin_commands.md)
 
 ## Control flow and expressions
 

@@ -8,7 +8,7 @@ Linux builds require Rust, pkg-config, libclang, and development files for SDL3,
 cargo run --release --locked -- --game-dir .. play
 ~~~
 
-The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Start captures the title, plays the static-noise movie through the mosaic and fades to black. The script then enters `nss/boot_開始スクリプト.nss`. The player reports the pending `ClearScore(LOCAL)` at byte 786 of `SelectStoryMode` and exits. Add `--trace` after `play` to see the guest calls. Audio output is a later milestone. [Script command status](SCRIPT_COMMANDS.md)
+The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Start captures the title, plays the static-noise movie through the mosaic and fades to black. In `nss/boot_開始スクリプト.nss`, the opening scene clears the scenario variables and keeps the common settings. The player then reports the pending `ClearBacklog()` at byte 808 of `SelectStoryMode` and exits. Add `--trace` after `play` to see the guest calls. Audio output is a later milestone. [Script command status](SCRIPT_COMMANDS.md)
 
 ## Boot and script indexing
 
@@ -61,6 +61,8 @@ At byte 56728, `CreateMovie` opens the looping `dx/mv砂嵐.ngs` as an ordinary 
 The native capture records 24 observations through the first movie loop. Matching each picture to its FFmpeg decode gave a maximum color difference of three levels and identical alpha across the full 800 × 608 surface. The compact fixture preserves the observation times, delivered picture timestamps and five BGRA samples per observation. [DirectShow capture](fixtures/title_movie.tsv) · [Movie decoder](src/movie.rs)
 
 The script finishes the fade, writes `$TitleSelect = 1`, clears the title objects, waits three seconds and calls the opening chapter at byte 2599. Both chapter and scene calls keep their source locations in the trace. [Chapter transfers](src/script/vm/chapter.rs)
+
+On a fresh Start, the original game held 90 scenario variables and 37 common variables at `ClearScore(LOCAL)` in `SelectStoryMode`. At the following `ClearBacklog()` call, the scenario table was entirely zero and the common table was byte-for-byte identical. The installed mouse and keyboard tests check four values from each table at those same script locations, including `$ChapterName` and `#SCRIPT_VERSION`. [Opening chapter comparison](tests/title.rs)
 
 ## Asset lookup
 

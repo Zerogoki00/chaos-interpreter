@@ -382,10 +382,47 @@ fn check_opening_handoff(vm: &mut Vm<'_>, boot: FrameId) -> Result<()> {
     assert_eq!(vm.frame(story).name, b"SelectStoryMode");
     assert_eq!(vm.file(story).path, vm.file(opening).path);
     assert_eq!(action_at(vm, story, 760)?, Action::Branch(true));
+    // The original entered byte 786 with 90 scenario entries and 37 common entries.
+    // At byte 808 all scenario slots were empty and the common table was byte-identical.
+    let opening_variables = [
+        (b"$TitleSelect".as_slice(), Value::Number(1.0)),
+        (b"$GameStart", Value::Number(1.0)),
+        (b"$ChapterName", Value::Text(b"boot".into())),
+        (b"$SYSTEM_menu_lock", Value::Number(1.0)),
+        (b"#play_speed_plus", Value::Number(3.0)),
+        (b"#SYSTEM_play_speed", Value::Number(3.0)),
+        (b"#SCRIPT_VERSION", Value::Text(b"Trial".into())),
+        (
+            b"#SYSTEM_product_code",
+            Value::Text(b"CHAOS;HEAD TRIAL WEB VERSION2".into()),
+        ),
+    ];
+    for (name, value) in &opening_variables {
+        assert_eq!(
+            vm.variables.get(name),
+            Some(value),
+            "{name:?} before ClearScore"
+        );
+    }
+    assert_eq!(
+        action_at(vm, story, 786)?,
+        Action::Command {
+            name: b"ClearScore".into(),
+            args: vec![b"LOCAL".into()],
+        }
+    );
+    for (name, value) in &opening_variables {
+        let surviving = (name[0] == b'#').then_some(value);
+        assert_eq!(
+            vm.variables.get(name),
+            surviving,
+            "{name:?} after ClearScore"
+        );
+    }
     for _ in 0..2 {
         let message = format!("{:#}", vm.step().unwrap_err());
-        assert!(message.contains("native handler ClearScore"), "{message}");
-        assert_eq!(vm.position(), Some((story, 786)));
+        assert!(message.contains("native handler ClearBacklog"), "{message}");
+        assert_eq!(vm.position(), Some((story, 808)));
     }
     Ok(())
 }

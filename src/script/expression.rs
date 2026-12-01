@@ -54,6 +54,16 @@ impl Variables {
         self.random_seed = seed;
     }
 
+    pub(super) fn clear_score(&mut self, scope: &[u8]) {
+        let all = scope.eq_ignore_ascii_case(b"ALL");
+        if all || scope.eq_ignore_ascii_case(b"GLOBAL") {
+            self.common.clear();
+        }
+        if all || scope.eq_ignore_ascii_case(b"LOCAL") {
+            self.scenario.clear();
+        }
+    }
+
     pub(super) fn check_slots<'n>(&self, names: impl Iterator<Item = &'n [u8]>) -> Result<()> {
         let new: HashSet<_> = names
             .filter(|name| variable(name) && self.get(name).is_none())

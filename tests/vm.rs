@@ -220,6 +220,115 @@ fn compound_writes_share_a_slot_and_check_capacity_before_committing() -> Result
 }
 
 #[test]
+fn clear_score_binds_one_scope_in_a_named_scene() -> Result<()> {
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    for (operand, bound, clear_local, clear_global) in [
+        ("kind", "lOcAl", true, false),
+        ("#scope", "GlObAl", false, true),
+        ("aLl, ignored", "aLl", true, true),
+        ("LOCALITY", "LOCALITY", false, false),
+        (r#""LOCAL""#, r#""LOCAL""#, false, false),
+        ("", "", false, false),
+    ] {
+        let script = format!(
+            r#"
+chapter main {{ call_scene @->Opening; }}
+scene Opening {{ Apply("lOcAl"); }}
+function Apply("kind") {{ ClearScore({operand}); Remember("kind"); }}
+function Remember("$seen") {{ }}
+"#
+        );
+        let ctx = context(script.as_bytes())?;
+        let mut vm = Vm::with_vfs(&ctx, &vfs);
+        let local = Value::Text(b"story".into());
+        let common = Value::Number(7.0);
+        vm.variables.set(b"$score", local.clone())?;
+        vm.variables.set(b"#score", common.clone())?;
+        vm.variables.set(b"$SYSTEM_skip", Value::Number(1.0))?;
+        vm.variables
+            .set(b"#SYSTEM_play_speed", Value::Number(3.0))?;
+        vm.variables.set(b"#scope", Value::Text(b"GlObAl".into()))?;
+        assert!(matches!(vm.step()?.unwrap().action, Action::CallScene(_)));
+        assert!(matches!(vm.step()?.unwrap().action, Action::Call(_)));
+        assert_eq!(
+            vm.step()?.unwrap().action,
+            Action::Command {
+                name: b"ClearScore".into(),
+                args: vec![bound.as_bytes().into()],
+            }
+        );
+        for (name, before, cleared) in [
+            (b"$score".as_slice(), local, clear_local),
+            (b"#score", common, clear_global),
+            (b"$SYSTEM_skip", Value::Number(1.0), clear_local),
+            (b"#SYSTEM_play_speed", Value::Number(3.0), clear_global),
+        ] {
+            assert_eq!(
+                vm.variables.get(name),
+                (!cleared).then_some(&before),
+                "ClearScore({operand}) for {name:?}"
+            );
+        }
+        run_to_end(&mut vm)?;
+        assert_eq!(
+            vm.variables.get(b"$seen"),
+            Some(&Value::Text(b"lOcAl".into()))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn clear_score_releases_variable_slots_and_preserves_the_random_stream() -> Result<()> {
+    let ctx = context(
+        b"\nchapter main { $slot0=Random(10); ClearScore(ALL); #fresh=$slot2047; $fresh=Random(100); }\n",
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    vm.variables.set_random_seed(1);
+    for i in 0..2048 {
+        for prefix in ['$', '#'] {
+            vm.variables
+                .set(format!("{prefix}slot{i}").as_bytes(), Value::Number(9.0))?;
+        }
+    }
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"#fresh"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$fresh"), Some(&Value::Number(67.0)));
+    for i in 0..2048 {
+        for prefix in ['$', '#'] {
+            let name = format!("{prefix}slot{i}");
+            assert!(vm.variables.get(name.as_bytes()).is_none(), "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inspecting_clear_score_preserves_its_source_position_and_tables() -> Result<()> {
+    let ctx = context(b"\nchapter main { ClearScore(ALL); }\n")?;
+    let mut vm = Vm::new(&ctx);
+    vm.variables.set(b"$saved", Value::Number(1.0))?;
+    vm.variables.set(b"#saved", Value::Number(2.0))?;
+    for _ in 0..2 {
+        let step = vm.step()?.unwrap();
+        assert_eq!(
+            step.action,
+            Action::Command {
+                name: b"ClearScore".into(),
+                args: vec![b"ALL".into()],
+            }
+        );
+        assert_eq!(vm.position(), Some((step.frame, step.pc)));
+        assert_eq!(vm.variables.get(b"$saved"), Some(&Value::Number(1.0)));
+        assert_eq!(vm.variables.get(b"#saved"), Some(&Value::Number(2.0)));
+    }
+    Ok(())
+}
+
+#[test]
 fn omitted_formals_and_duplicate_functions() -> Result<()> {
     let ctx = context(
         br#"

@@ -381,7 +381,8 @@ impl<'a> Vm<'a> {
             let mut index = 0;
             let action = dispatch_native(name, self.scene.as_mut(), |string_mode| {
                 let value = resolve(string_mode, &self.variables).map(|(value, _)| {
-                    let is_target = index == 0 && !matches!(name, b"Wait" | b"WaitKey")
+                    let is_target = index == 0
+                        && !matches!(name, b"Wait" | b"WaitKey" | b"ClearScore")
                         || index == 1 && name == b"SetNextFocus";
                     if is_target {
                         process.qualify(value)
@@ -395,6 +396,7 @@ impl<'a> Vm<'a> {
             if let Some(scene) = &mut self.scene {
                 if let Action::Command { name, args } = &action {
                     match name.as_slice() {
+                        b"ClearScore" => self.variables.clear_score(&args[0]),
                         b"Wait" | b"WaitKey" => {}
                         // The native handler advances without registering an object
                         // when it cannot find the requested cut or function.

@@ -273,7 +273,7 @@ fn command_modes(name: &[u8]) -> Option<&'static [bool]> {
         b"CreateProcess" => &[true, false, false, false, true],
         b"SetNextFocus" => &[true, true, false],
         b"SetLoop" => &[true, false],
-        b"Wait" | b"WaitKey" => &[false],
+        b"ClearScore" | b"Wait" | b"WaitKey" => &[false],
         _ => return None,
     })
 }
