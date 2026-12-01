@@ -1,4 +1,70 @@
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::ops::{BitOr, BitOrAssign};
+
+/// Bitmask selecting which timed action channels to inspect or wait on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActionMask(u16);
+
+impl ActionMask {
+    pub const NONE: Self = Self(0);
+    pub const MOVE: Self = Self(1 << 0);
+    pub const FADE: Self = Self(1 << 1);
+    pub const ZOOM: Self = Self(1 << 2);
+    pub const ROTATE: Self = Self(1 << 3);
+    pub const SHAKE: Self = Self(1 << 4);
+    pub const TRANSITION: Self = Self(1 << 5);
+    pub const TEXT: Self = Self(1 << 6);
+    pub const EFFECT: Self = Self(1 << 7);
+    pub const MEDIA: Self = Self(1 << 8);
+    pub const ALL: Self = Self(
+        Self::MOVE.0
+            | Self::FADE.0
+            | Self::ZOOM.0
+            | Self::ROTATE.0
+            | Self::SHAKE.0
+            | Self::TRANSITION.0
+            | Self::TEXT.0
+            | Self::EFFECT.0
+            | Self::MEDIA.0,
+    );
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub fn from_command(command: &[u8]) -> Self {
+        match command {
+            b"Move" | b"WaitMove" => Self::MOVE,
+            b"Fade" | b"WaitFade" => Self::FADE,
+            b"Zoom" | b"WaitZoom" => Self::ZOOM,
+            b"Rotate" | b"WaitRotate" => Self::ROTATE,
+            b"Shake" | b"WaitShake" => Self::SHAKE,
+            b"DrawTransition" => Self::TRANSITION,
+            b"WaitText" => Self::TEXT,
+            b"DrawEffect" => Self::EFFECT,
+            b"WaitAction" | b"WaitPlay" => Self::ALL,
+            _ => Self::NONE,
+        }
+    }
+}
+
+impl BitOr for ActionMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for ActionMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Ease {
@@ -49,7 +115,8 @@ pub(crate) struct Tween<const N: usize> {
     ease: Ease,
 }
 impl<const N: usize> Tween<N> {
-    pub(crate) fn new(
+    /// Native Fade (0x43F7B3) and SetVolume (0x460B52) complete immediately when `from == to`.
+    pub(crate) fn changing(
         now: u64,
         duration: i32,
         from: [i32; N],
@@ -57,6 +124,24 @@ impl<const N: usize> Tween<N> {
         ease: Ease,
     ) -> Option<Self> {
         (duration > 0 && from != to).then(|| Self {
+            start: now,
+            end: now.saturating_add(duration as u64),
+            from,
+            to,
+            ease,
+        })
+    }
+
+    /// Native Move (0x43E1FA), Zoom (0x43FA04), and DrawTransition (0x44080F) run for `duration`
+    /// whenever `duration > 0`, even if `from == to`.
+    pub(crate) fn timed(
+        now: u64,
+        duration: i32,
+        from: [i32; N],
+        to: [i32; N],
+        ease: Ease,
+    ) -> Option<Self> {
+        (duration > 0).then(|| Self {
             start: now,
             end: now.saturating_add(duration as u64),
             from,
@@ -79,6 +164,9 @@ impl<const N: usize> Tween<N> {
     }
     pub(crate) fn left(&self, now: u64) -> u64 {
         self.end.saturating_sub(now)
+    }
+    pub(crate) fn duration(&self) -> u64 {
+        self.end.saturating_sub(self.start)
     }
     pub(crate) fn value(&self, now: u64) -> [i32; N] {
         if now >= self.end {

@@ -3,7 +3,7 @@ use crate::render::BlendMode;
 
 /// The native display list orders equal-priority nodes by their registration ID.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct ObjectId(pub u64);
+pub struct ObjectId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -22,6 +22,10 @@ pub(crate) enum Kind {
 /// Shared identity and transform in the guest scene tree. Names contain the full guest path.
 #[derive(Debug)]
 pub struct Node {
+    pub id: ObjectId,
+    pub manager: u64,
+    pub parent: Option<ObjectId>,
+    pub children: Vec<ObjectId>,
     pub name: Vec<u8>,
     pub alias: Option<Vec<u8>>,
     pub locked: bool,
@@ -30,8 +34,6 @@ pub struct Node {
     pub y: i32,
     pub opacity: u8,
     pub(crate) kind: Kind,
-    pub(super) id: ObjectId,
-    pub(super) manager: u64,
     pub(super) zoom: [i32; 2],
     pub(super) mode: BlendMode,
     pub(super) erased: bool,
@@ -43,12 +45,14 @@ pub struct Node {
 impl Node {
     pub(crate) fn new(name: &[u8], kind: Kind, priority: i32, x: i32, y: i32) -> Self {
         Self {
+            id: ObjectId(0),
+            manager: 0,
+            parent: None,
+            children: Vec::new(),
             name: name.into(),
             alias: None,
             locked: false,
             kind,
-            id: ObjectId(0),
-            manager: 0,
             priority,
             x,
             y,
@@ -97,13 +101,6 @@ pub(super) fn parent(path: &[u8]) -> Option<&[u8]> {
     path.iter()
         .rposition(|&b| b == b'/')
         .map(|end| &path[..end])
-}
-
-pub(super) fn within(name: &[u8], ancestor: &[u8]) -> bool {
-    name == ancestor
-        || name
-            .strip_prefix(ancestor)
-            .is_some_and(|rest| rest.starts_with(b"/"))
 }
 
 pub(super) fn join(parent: &[u8], child: &[u8]) -> Vec<u8> {

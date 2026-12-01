@@ -304,6 +304,7 @@ fn copy_pixels(video: &Video, surface: &mut ImageSurface) {
             }
         }
     }
+    surface.mark_dirty();
 }
 
 fn copy_packed_row(colors: &[u8], mask: &[u8], dst: &mut [u8]) {

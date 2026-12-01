@@ -2,11 +2,32 @@ mod png;
 
 use crate::render::{compose_cpu, Layer, FRAME_CLEAR, FRAME_HEIGHT, FRAME_WIDTH};
 use anyhow::{bail, ensure, Context, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
 use turbojpeg::{Colorspace, Decompressor, Image, PixelFormat};
+
+/// Unique identifier for a persistent image surface across frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceId(pub u64);
+
+impl SurfaceId {
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Identity and content revision of a persistent surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceKey {
+    pub id: SurfaceId,
+    pub revision: u64,
+}
 
 /// Visible top-down BGRA rows, as read by the native sprite compositor.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ImageSurface {
+    pub id: SurfaceId,
+    pub revision: u64,
     pub width: i32,
     pub height: i32,
     /// Distance between the starts of neighboring rows in bytes.
@@ -17,6 +38,17 @@ pub struct ImageSurface {
 }
 
 impl ImageSurface {
+    pub fn surface_key(&self) -> SurfaceKey {
+        SurfaceKey {
+            id: self.id,
+            revision: self.revision,
+        }
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub(crate) fn capture_screen(layers: &[Layer<'_>]) -> Result<Self> {
         let mut surface = Self::allocate(
             FRAME_WIDTH as i32,
@@ -51,6 +83,8 @@ impl ImageSurface {
             .context("allocating image surface")?;
         pixels.resize(len, 0);
         Ok(Self {
+            id: SurfaceId::next(),
+            revision: 1,
             width,
             height,
             stride,
@@ -150,5 +184,31 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("native address space"));
+    }
+
+    #[test]
+    fn surface_ids_are_unique_and_mark_dirty_bumps_revision() -> Result<()> {
+        let mut a = ImageSurface::allocate(2, 2, 2, false)?;
+        let b = ImageSurface::allocate(2, 2, 2, false)?;
+        assert_ne!(a.id, b.id);
+        assert!(a.id.0 >= 1);
+        assert_eq!(a.revision, 1);
+        assert_eq!(
+            a.surface_key(),
+            SurfaceKey {
+                id: a.id,
+                revision: 1
+            }
+        );
+        a.mark_dirty();
+        assert_eq!(a.revision, 2);
+        assert_eq!(
+            a.surface_key(),
+            SurfaceKey {
+                id: a.id,
+                revision: 2
+            }
+        );
+        Ok(())
     }
 }

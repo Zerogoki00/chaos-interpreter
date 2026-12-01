@@ -141,11 +141,15 @@ impl Archive {
     }
 
     pub fn lookup(&self, key: &[u8]) -> Option<&Member> {
+        self.lookup_index(key).map(|i| &self.members[i])
+    }
+
+    pub(crate) fn lookup_index(&self, key: &[u8]) -> Option<usize> {
         self.by_hash
             .get(&name_hash(key))?
             .iter()
-            .map(|&i| &self.members[i])
-            .find(|entry| entry.name == key)
+            .copied()
+            .find(|&i| self.members[i].name == key)
     }
 
     pub(crate) fn open_stream(&self, member: &Member) -> io::Result<MemberStream> {

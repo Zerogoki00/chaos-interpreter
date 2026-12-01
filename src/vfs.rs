@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 pub fn guest_bytes(text: &str) -> Result<Cow<'_, [u8]>> {
     let (bytes, _, errors) = SHIFT_JIS.encode(text);
@@ -26,6 +27,44 @@ pub(crate) fn guest_char_width(bytes: &[u8], offset: usize) -> usize {
     }
 }
 
+/// Canonical cache key matching VFS separator, `file:` prefix, and CP932-aware ASCII case rules.
+pub(crate) fn normalize_guest_path(path: &[u8]) -> Vec<u8> {
+    let path = path.strip_prefix(b"file:").unwrap_or(path);
+    let mut normalized = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        while i < path.len() && guest_char_width(path, i) == 1 && matches!(path[i], b'/' | b'\\') {
+            i += 1;
+        }
+        let start = i;
+        while i < path.len() {
+            let w = guest_char_width(path, i);
+            if w == 1 && matches!(path[i], b'/' | b'\\') {
+                break;
+            }
+            i += w;
+        }
+        let component = &path[start..i];
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+        if !normalized.is_empty() {
+            normalized.push(b'/');
+        }
+        let mut j = 0;
+        while j < component.len() {
+            let w = guest_char_width(component, j);
+            if w == 1 {
+                normalized.push(component[j].to_ascii_lowercase());
+            } else {
+                normalized.extend_from_slice(&component[j..j + w]);
+            }
+            j += w;
+        }
+    }
+    normalized
+}
+
 fn archive_path(path: &[u8]) -> Vec<u8> {
     let mut folded = path.to_vec();
     for (i, b) in folded.iter_mut().enumerate() {
@@ -40,11 +79,11 @@ fn archive_path(path: &[u8]) -> Vec<u8> {
 
 pub struct Vfs {
     root: PathBuf,
-    archives: Vec<(Vec<u8>, Archive)>,
+    archives: Vec<(Vec<u8>, Arc<Archive>)>,
 }
 
 impl Vfs {
-    pub fn mount(root: &Path) -> Result<Self> {
+    pub fn mount(root: &Path) -> Result<Arc<Self>> {
         let mut files = Vec::new();
         for item in fs::read_dir(root).with_context(|| format!("opening {}", root.display()))? {
             let item = item?;
@@ -63,25 +102,25 @@ impl Vfs {
                     .file_name()
                     .and_then(OsStr::to_str)
                     .context("invalid archive filename")?;
-                archives.push((archive_path(&guest_bytes(basename)?), archive));
+                archives.push((archive_path(&guest_bytes(basename)?), Arc::new(archive)));
             }
         }
-        Ok(Self {
+        Ok(Arc::new(Self {
             root: root.to_owned(),
             archives,
-        })
+        }))
     }
 
     pub fn archives(&self) -> impl Iterator<Item = &Archive> {
-        self.archives.iter().map(|(_, archive)| archive)
+        self.archives.iter().map(|(_, archive)| archive.as_ref())
     }
 
-    pub fn resolve(&self, requested: &[u8]) -> Result<Asset<'_>> {
+    pub fn resolve(&self, requested: &[u8]) -> Result<Asset> {
         self.find(requested)?
             .with_context(|| format!("guest file not found: {}", display_bytes(requested)))
     }
 
-    pub(crate) fn find(&self, requested: &[u8]) -> Result<Option<Asset<'_>>> {
+    pub(crate) fn find(&self, requested: &[u8]) -> Result<Option<Asset>> {
         let path = requested.strip_prefix(b"file:").unwrap_or(requested);
         ensure!(!path.is_empty() && !path.contains(&0), "invalid guest path");
         let normalized = archive_path(path);
@@ -102,8 +141,11 @@ impl Vfs {
             .iter()
             .filter(|(name, _)| !name.starts_with(hint));
         for (_, archive) in preferred.chain(rest) {
-            if let Some(member) = archive.lookup(key) {
-                return Ok(Some(Asset::Packed(archive, member)));
+            if let Some(member) = archive.lookup_index(key) {
+                return Ok(Some(Asset::Packed(PackedAsset {
+                    archive: Arc::clone(archive),
+                    member,
+                })));
             }
         }
         Ok(self.find_loose(path)?.map(Asset::Loose))
@@ -160,17 +202,58 @@ impl Vfs {
 }
 
 #[derive(Clone)]
-pub enum Asset<'a> {
-    Loose(PathBuf),
-    Packed(&'a Archive, &'a Member),
+pub struct PackedAsset {
+    archive: Arc<Archive>,
+    member: usize,
 }
 
-impl Asset<'_> {
+impl PackedAsset {
+    pub fn archive(&self) -> &Archive {
+        &self.archive
+    }
+
+    pub fn member(&self) -> &Member {
+        &self.archive.members()[self.member]
+    }
+}
+
+impl fmt::Debug for PackedAsset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackedAsset")
+            .field("archive", &self.archive.path)
+            .field("member", &display_bytes(&self.member().name))
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Asset {
+    Loose(PathBuf),
+    Packed(PackedAsset),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AssetKey {
+    Loose(PathBuf),
+    Packed(PathBuf, Vec<u8>),
+}
+
+impl Asset {
+    pub(crate) fn cache_key(&self) -> AssetKey {
+        match self {
+            Self::Loose(path) => AssetKey::Loose(path.clone()),
+            Self::Packed(packed) => {
+                AssetKey::Packed(packed.archive().path.clone(), packed.member().name.clone())
+            }
+        }
+    }
+
     pub fn read_all(&self) -> Result<Vec<u8>> {
         match self {
             Self::Loose(path) => fs::read(path).with_context(|| format!("reading {self}")),
-            Self::Packed(archive, member) => archive
-                .read_all(member)
+            Self::Packed(packed) => packed
+                .archive()
+                .read_all(packed.member())
                 .with_context(|| format!("reading {self}")),
         }
     }
@@ -178,20 +261,23 @@ impl Asset<'_> {
     pub fn open_stream(&self) -> io::Result<AssetStream> {
         match self {
             Self::Loose(path) => File::open(path).map(AssetStream::Loose),
-            Self::Packed(archive, member) => archive.open_stream(member).map(AssetStream::Packed),
+            Self::Packed(packed) => packed
+                .archive()
+                .open_stream(packed.member())
+                .map(AssetStream::Packed),
         }
     }
 }
 
-impl fmt::Display for Asset<'_> {
+impl fmt::Display for Asset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Loose(path) => write!(f, "{}", path.display()),
-            Self::Packed(archive, member) => write!(
+            Self::Packed(packed) => write!(
                 f,
                 "{} :: {}",
-                archive.path.display(),
-                display_bytes(&member.name)
+                packed.archive().path.display(),
+                display_bytes(&packed.member().name)
             ),
         }
     }
@@ -250,4 +336,28 @@ pub fn boot_path(config: &[u8]) -> Result<&[u8]> {
         }
     }
     bail!("missing NSS start path in system.ini")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_guest_path;
+
+    #[test]
+    fn normalize_guest_path_folds_separators_prefix_and_ascii_while_preserving_cp932_trails() {
+        assert_eq!(normalize_guest_path(b"nss/boot.nss"), b"nss/boot.nss");
+        assert_eq!(normalize_guest_path(b"NSS\\BOOT.NSS"), b"nss/boot.nss");
+        assert_eq!(normalize_guest_path(b"./nss/./boot.nss"), b"nss/boot.nss");
+        assert_eq!(
+            normalize_guest_path(b"file:./NSS\\\\Boot.NSS"),
+            b"nss/boot.nss"
+        );
+        // CP932 0x83 0x5C (ソ) has a backslash trail byte; 0x83 0x41 (ア) and 0x8A 0x4A (開)
+        // have uppercase ASCII trail bytes. None may be split or lowercased.
+        assert_eq!(
+            normalize_guest_path(b"NSS\\\x83\x5c\x83\x41\x8a\x4a.NSS"),
+            b"nss/\x83\x5c\x83\x41\x8a\x4a.nss"
+        );
+        assert_eq!(normalize_guest_path(b""), b"");
+        assert_eq!(normalize_guest_path(b"./."), b"");
+    }
 }

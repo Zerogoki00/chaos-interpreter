@@ -94,7 +94,7 @@ fn boot_with_saved_play_speed_matches_x86_through_the_four_logo_textures() -> Re
 }
 
 #[track_caller]
-fn assert_play_speeds(vm: &Vm<'_>, backup: Option<f64>, speed: Option<f64>) {
+fn assert_play_speeds(vm: &Vm, backup: Option<f64>, speed: Option<f64>) {
     for (name, expected) in [
         (b"#play_speed_plus".as_slice(), backup),
         (b"#SYSTEM_play_speed", speed),
@@ -108,7 +108,7 @@ fn assert_play_speeds(vm: &Vm<'_>, backup: Option<f64>, speed: Option<f64>) {
     }
 }
 
-fn check_boot_logo_textures(scene: &Scene<'_>, root: &Path) -> Result<()> {
+fn check_boot_logo_textures(scene: &Scene, root: &Path) -> Result<()> {
     assert_eq!(scene.textures().len(), 4);
     // Hash all visible BGRA bytes from the registered x86 sprite surfaces.
     for (name, source, has_alpha, pixels_sha256) in [
@@ -173,7 +173,7 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
     let root = game_dir();
     let vfs = Vfs::mount(&root)?;
     let ctx = ScriptContext::boot(&vfs)?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let font_name = guest_bytes("フォント１Ａ")?;
     let title_color = guest_bytes("タイトルカラー")?;
     let mut registered_handles = Vec::new();
@@ -529,7 +529,7 @@ fn installed_archive_matches_reference_reader() -> Result<()> {
         ),
     ] {
         let resolved = vfs.resolve(&guest_bytes(filename)?)?;
-        assert!(matches!(resolved, Asset::Packed(_, m) if m.hash == 0x47acf37f));
+        assert!(matches!(resolved, Asset::Packed(ref p) if p.member().hash == 0x47acf37f));
         let bytes = resolved.read_all()?;
         assert_ne!(bytes, std::fs::read(root.join(filename))?);
         assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected);

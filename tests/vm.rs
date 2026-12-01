@@ -3,15 +3,17 @@ use nss_emulator::script::vm::{Action, Value, Vm};
 use nss_emulator::script::ScriptContext;
 use nss_emulator::vfs::Vfs;
 use std::fs;
+use std::sync::Arc;
 use tempfile::tempdir;
 
 fn context(source: &[u8]) -> Result<ScriptContext> {
     let root = tempdir()?;
     fs::write(root.path().join("test.nss"), source)?;
-    ScriptContext::load(&Vfs::mount(root.path())?, b"test.nss", b"main")
+    let vfs = Vfs::mount(root.path())?;
+    ScriptContext::load(&vfs, b"test.nss", b"main")
 }
 
-fn run_to_end(vm: &mut Vm<'_>) -> Result<()> {
+fn run_to_end(vm: &mut Vm) -> Result<()> {
     for _ in 0..100 {
         if vm.step()?.is_none() {
             return Ok(());
@@ -240,7 +242,7 @@ function Remember("$seen") {{ }}
 "#
         );
         let ctx = context(script.as_bytes())?;
-        let mut vm = Vm::with_vfs(&ctx, &vfs);
+        let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
         let local = Value::Text(b"story".into());
         let common = Value::Number(7.0);
         vm.variables.set(b"$score", local.clone())?;
@@ -286,7 +288,7 @@ fn clear_score_releases_variable_slots_and_preserves_the_random_stream() -> Resu
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     vm.variables.set_random_seed(1);
     for i in 0..2048 {
         for prefix in ['$', '#'] {
@@ -396,7 +398,7 @@ function SetVolume() { $shadow=1; }
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     let sounds = vm.sounds().unwrap();
     assert_eq!(sounds.objects().len(), 2);
@@ -427,7 +429,7 @@ chapter main {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     assert_eq!(vm.variables.get(b"$later"), Some(&Value::Number(1.)));
     assert_eq!(vm.sounds().unwrap().get(b"a").unwrap().volume, 1000);
@@ -466,7 +468,7 @@ function Request() { $shadow=1; }
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let mut checked_protection = false;
     for _ in 0..50 {
         let Some(step) = vm.step()? else { break };
@@ -508,7 +510,7 @@ chapter main {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     let sound = vm.sounds().unwrap().get(b"a").unwrap();
     assert!(sound.locked);
@@ -552,7 +554,7 @@ chapter main {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     let sounds = vm.sounds().unwrap();
     for name in [b"a", b"b"] {
@@ -583,7 +585,7 @@ fn request_reads_cp932_spaces_and_escaped_quote_delimiters() -> Result<()> {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     vm.step()?;
     vm.step()?;
     for (verb, locked) in [
@@ -632,7 +634,7 @@ function Send("target", "verb") { Request("target", "verb"); }
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     let sounds = vm.sounds().unwrap();
     assert_eq!(sounds.objects().len(), 2);
@@ -701,7 +703,7 @@ chapter main {
         include_bytes!("../fixtures/three_by_two.jpg"),
     )?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let mut checkpoints = 0;
     while let Some(step) = vm.step()? {
         let Action::Assign(key, _) = step.action else {
@@ -761,7 +763,7 @@ chapter main {
     app1[3] = 0xe1;
     fs::write(root.path().join("app1.jpg"), app1)?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     let scene = vm.scene().unwrap();
     let old = scene.texture(b"@first").unwrap();
@@ -797,7 +799,7 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
     ] {
         let script = format!("\nchapter main {{\n CreateColor(\"logo\", 10, 2, 3, 8, 1, BLACK);\n CreateTexture(\"logo\", 1, 4, 5, \"{source}\");\n $done=1;\n}}\n");
         let ctx = context(script.as_bytes())?;
-        let mut vm = Vm::with_vfs(&ctx, &vfs);
+        let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
         vm.step()?.unwrap();
         for _ in 0..2 {
             let err = format!("{:#}", vm.step().unwrap_err());
@@ -835,7 +837,7 @@ chapter main {
         include_bytes!("../fixtures/three_by_two.jpg"),
     )?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     for _ in 0..5 {
         vm.step()?.unwrap();
     }
@@ -877,7 +879,7 @@ chapter main {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     let scene = vm.scene().unwrap();
     assert_eq!(scene.rectangles().len(), 5);
@@ -927,7 +929,7 @@ chapter main {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let mut checkpoints = 0;
     while let Some(step) = vm.step()? {
         let scene = vm.scene().unwrap();
@@ -982,7 +984,7 @@ chapter main {{
         let ctx = context(script.as_bytes())?;
         let root = tempdir()?;
         let vfs = Vfs::mount(root.path())?;
-        let mut vm = Vm::with_vfs(&ctx, &vfs);
+        let mut vm = Vm::with_vfs(&ctx, vfs);
         run_to_end(&mut vm)?;
         let scene = vm.scene().unwrap();
         assert!(scene.rectangle(b"box11").unwrap().alias.is_none());
@@ -1020,7 +1022,7 @@ chapter main {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let mut snapshots = Vec::new();
     while let Some(step) = vm.step()? {
         if let Action::Fade(_) = &step.action {
@@ -1071,7 +1073,7 @@ chapter main {{
             half = "\x0b500"
         );
         let ctx = context(script.as_bytes())?;
-        let mut vm = Vm::with_vfs(&ctx, &vfs);
+        let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
         for _ in 0..3 {
             vm.step()?.unwrap();
         }
@@ -1130,7 +1132,7 @@ fn load_font_binds_settings_and_allocates_a_handle_per_cp932_glyph() -> Result<(
 
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     let scene = vm.scene().unwrap();
     let font = scene.font(b"first").unwrap();
@@ -1187,7 +1189,7 @@ fn font_colors_keep_ascii_hex_trail_bytes_in_their_original_case() -> Result<()>
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     let scene = vm.scene().unwrap();
     let names = scene.font(b"names").unwrap();
@@ -1211,11 +1213,11 @@ chapter main {
     let ctx = context(script)?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     for _ in 0..3 {
         vm.step()?.unwrap();
     }
-    let handles = |vm: &Vm<'_>| {
+    let handles = |vm: &Vm| {
         vm.scene()
             .unwrap()
             .font(b"@current")
@@ -1277,7 +1279,7 @@ chapter main {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let mut checkpoints = 0;
     while let Some(step) = vm.step()? {
         if let Action::Assign(name, _) = step.action {
@@ -1320,7 +1322,7 @@ chapter main {
     let ctx = context(script)?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let fade_pc = script.windows(5).position(|w| w == b"Fade(").unwrap();
     run_to_end(&mut vm)?;
     assert_eq!(vm.position().unwrap().1, fade_pc);
@@ -1384,7 +1386,7 @@ function Prep() { Wait(2); $setup=3; }
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     assert_eq!(vm.next_deadline(), Some(2));
     assert!(vm.variables.get(b"$before").is_none());
@@ -1418,7 +1420,7 @@ chapter main {
     let ctx = context(script)?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     vm.pointer(Some((2, 2)));
     run_to_end(&mut vm)?;
     vm.click(Some((2, 2)));
@@ -1475,7 +1477,7 @@ function F() { $sibling=1; }
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     vm.advance_to(1)?;
     run_to_end(&mut vm)?;
@@ -1509,7 +1511,7 @@ function Helper() { Wait(10); }
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     vm.advance_to(1)?;
     run_to_end(&mut vm)?;
@@ -1536,7 +1538,7 @@ chapter main {
     )?;
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
     assert_eq!(vm.variables.get(b"$continued"), Some(&Value::Number(1.)));
     assert_eq!(vm.scene().unwrap().rectangle(b"same").unwrap().priority, 7);
@@ -1567,7 +1569,7 @@ chapter main {
         include_bytes!("../fixtures/three_by_two.jpg"),
     )?;
     let vfs = Vfs::mount(root.path())?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
 
     let scene = vm.scene().unwrap();
@@ -1592,4 +1594,1096 @@ chapter main {
     assert!(matches!(file.source, TextureSource::Asset(_)));
     assert_eq!((file.surface.width, file.surface.height), (3, 2));
     Ok(())
+}
+
+#[test]
+fn break_inside_select_case_and_nested_loops_preserves_control_boundaries() -> Result<()> {
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+
+    // 1. break inside a case inside a while exits the while without jumping back to select end.
+    let ctx = context(
+        br#"
+chapter main {
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 1, 0, 0, 8, 8, WHITE);
+    $run = 1;
+    while ($run) {
+        select {
+            case a: { $hit = 1; break; }
+            case b: { $b = 1; }
+        }
+        $after_select = 1;
+    }
+    $after_while = 1;
+}
+"#,
+    )?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    run_to_end(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    vm.click(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$hit"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$b"), None);
+    assert_eq!(vm.variables.get(b"$after_select"), None);
+    assert_eq!(vm.variables.get(b"$after_while"), Some(&Value::Number(1.0)));
+
+    // 2. Shipped menu pattern (sys_menu.nss:163-220, sys_load.nss:241-289): a matched case
+    //    clears select and falls through inside select, skipping later cases while executing
+    //    trailing statements (including `if (!$run) { break; }` to exit the enclosing while).
+    let ctx = context(
+        br#"
+chapter main {
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 1, 0, 0, 8, 8, WHITE);
+    $run = 1;
+    while ($run) {
+        select {
+            case a: { $run = 0; }
+            case b: { $b = 1; }
+            if (!$run) { $exited_trailing = 1; break; }
+            $unreached_in_select = 1;
+        }
+        $after_select = 1;
+    }
+    $after_while = 1;
+}
+"#,
+    )?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    run_to_end(&mut vm)?;
+    vm.click(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$b"), None);
+    assert_eq!(
+        vm.variables.get(b"$exited_trailing"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(vm.variables.get(b"$unreached_in_select"), None);
+    assert_eq!(vm.variables.get(b"$after_select"), None);
+    assert_eq!(vm.variables.get(b"$after_while"), Some(&Value::Number(1.0)));
+
+    // 3. break inside a while nested inside a case exits only that inner while; execution
+    //    then falls through the rest of select, skipping later cases and running trailing code.
+    //    A trailing break in a standalone select (sys_close.nss:78) is a native no-op.
+    let ctx = context(
+        br#"
+chapter main {
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 1, 0, 0, 8, 8, WHITE);
+    select {
+        case a: {
+            while ($i < 3) {
+                $i += 1;
+                if ($i == 2) { break; }
+            }
+            $after_inner = 1;
+        }
+        case b: { $b = 1; }
+        if (1) { $trailing_in_select = 1; break; }
+    }
+    $after_select = 1;
+}
+"#,
+    )?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    run_to_end(&mut vm)?;
+    vm.click(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$i"), Some(&Value::Number(2.0)));
+    assert_eq!(vm.variables.get(b"$after_inner"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$b"), None);
+    assert_eq!(
+        vm.variables.get(b"$trailing_in_select"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_select"),
+        Some(&Value::Number(1.0))
+    );
+
+    // 4. break directly inside select (before matching a case) exits select while keeping
+    //    an outer while intact, works in a standalone select, and break inside a while nested
+    //    inside select before a case breaks only that inner while.
+    let ctx = context(
+        br#"
+chapter main {
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 1, 0, 0, 8, 8, WHITE);
+    $run = 1;
+    $cancel = 1;
+    while ($run) {
+        select {
+            if ($cancel) { $cancelled = 1; break; }
+            case a: { $a = 1; }
+        }
+        $after_select += 1;
+        $run = 0;
+    }
+    select {
+        if ($cancel) { break; }
+        case a: { $a2 = 1; }
+    }
+    select {
+        while ($k < 3) {
+            $k += 1;
+            if ($k == 2) { break; }
+        }
+        case a: { $a3 = 1; }
+    }
+    $done = 1;
+}
+"#,
+    )?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    run_to_end(&mut vm)?;
+    vm.click(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    vm.click(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    vm.click(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$cancelled"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$a"), None);
+    assert_eq!(
+        vm.variables.get(b"$after_select"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(vm.variables.get(b"$a2"), None);
+    assert_eq!(vm.variables.get(b"$k"), Some(&Value::Number(2.0)));
+    assert_eq!(vm.variables.get(b"$a3"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    Ok(())
+}
+
+#[test]
+fn deleting_a_process_retires_its_worker_and_wakes_initializer_wait() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateProcess("p", 0, 0, 0, "Worker");
+    Request("p", Start);
+    Wait(5);
+    Delete("p");
+    Worker();
+    $called_directly = 1;
+
+    CreateProcess("killer", 0, 0, 0, "Killer");
+    Request("killer", Start);
+    CreateProcess("slow", 0, 0, 0, "SlowInit");
+    $unblocked = 1;
+
+    CreateProcess("selfrep", 0, 0, 0, "SelfReplace");
+    Request("selfrep", Start);
+    Wait(5);
+    $done = 1;
+}
+function Worker() {
+    $runs += 1;
+    if ($runs == 1) { Wait(100); }
+}
+function Killer() {
+    Wait(2);
+    call_chapter @->KillSlow;
+}
+chapter KillSlow {
+    Delete("slow");
+}
+function SlowInit() {
+    Wait(100);
+    begin:
+    $slow_started = 1;
+}
+function SelfReplace() {
+    call_chapter @->ReplaceSelf;
+}
+chapter ReplaceSelf {
+    CreateProcess("selfrep", 0, 0, 0, "Noop");
+    $replaced_self = 1;
+}
+function Noop() {
+    $noop_init = 1;
+    begin:
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    for _ in 0..200 {
+        if vm.step()?.is_some() {
+            continue;
+        }
+        let Some(t) = vm.next_deadline() else {
+            break;
+        };
+        vm.advance_to(t)?;
+    }
+    assert!(vm.position().is_none());
+    assert_eq!(vm.variables.get(b"$runs"), Some(&Value::Number(2.0)));
+    assert_eq!(
+        vm.variables.get(b"$called_directly"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(vm.variables.get(b"$unblocked"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$slow_started"), None);
+    assert_eq!(vm.variables.get(b"$replaced_self"), None);
+    assert_eq!(vm.variables.get(b"$noop_init"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    Ok(())
+}
+
+#[test]
+fn scene_and_process_image_sources_resolve_prefixed_named_images_and_vfs_files() -> Result<()> {
+    use nss_emulator::scene::TextureSource;
+
+    let ctx = context(
+        br#"
+chapter main {
+    LoadImage("root_img", "art.jpg");
+    SetAlias("root_img", "shared_art");
+    // Native LoadImage (0x40A8C0) does not resolve named images.
+    LoadImage("copy_named", "root_img");
+    CreateTexture("from_copy_named", 1, 0, 0, "copy_named");
+
+    // Raw source containing '/': CreateTexture checks named image first, CreateMask checks file first.
+    CreateName("sub");
+    LoadImage("sub/img.jpg", "SCREEN");
+    CreateTexture("slash_tex", 2, 0, 0, "sub/img.jpg");
+    CreateMask("slash_mask", 3, 0, 0, "sub/img.jpg", false);
+    CreateColor("slash_mask/fill", 3, 0, 0, 4, 1, RED);
+
+    CreateProcess("proc", 0, 0, 0, "Worker");
+    Request("proc", Start);
+    Wait(10);
+    call_scene @->Visit;
+    $done = 1;
+}
+function Worker() {
+    LoadImage("art", "art.jpg");
+    CreateTexture("from_named", 1, 0, 0, "art");
+    CreateMask("mask", 2, 0, 0, "art", false);
+    CreateColor("mask/fill", 2, 0, 0, 3, 2, RED);
+    // Native DrawTransition (0x440440) loads files only (not named images) and skips gallery hook.
+    DrawTransition("from_named", 100, 0, 1000, 100, null, "art", false);
+    DrawTransition("from_named", 100, 0, 1000, 100, null, "bg_mask.jpg", false);
+    CreateMask("bg_mask_node", 2, 0, 0, "bg_mask.jpg", false);
+    CreateTexture("from_file", 3, 0, 0, "art.jpg");
+    CreateTexture("from_alias", 4, 0, 0, "@shared_art");
+    CreateTexture("from_screen", 5, 0, 0, "SCREEN");
+    $worker_done = 1;
+}
+scene Visit {
+    LoadImage("art", "art.jpg");
+    CreateTexture("from_named", 6, 0, 0, "art");
+    CreateMask("mask", 7, 0, 0, "art", false);
+    CreateColor("mask/fill", 7, 0, 0, 3, 2, BLUE);
+    DrawTransition("from_named", 50, 0, 1000, 100, null, "art", false);
+    $no_named_trans = 1;
+    DrawTransition("from_named", 50, 0, 1000, 100, null, "art.jpg", false);
+    $file_trans = 1;
+    DrawTransition("from_named", 50, 0, 1000, 100, null, "NULL", false);
+    $null_trans = 1;
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    let jpg = include_bytes!("../fixtures/three_by_two.jpg");
+    fs::write(root.path().join("art.jpg"), jpg)?;
+    fs::write(root.path().join("bg_mask.jpg"), jpg)?;
+    fs::create_dir(root.path().join("sub"))?;
+    fs::write(root.path().join("sub/img.jpg"), jpg)?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    let mut checkpoints = 0;
+    for _ in 0..250 {
+        if let Some(step) = vm.step()? {
+            if let Action::Assign(k, _) = &step.action {
+                let scene = vm.scene().unwrap();
+                match k.as_slice() {
+                    b"$no_named_trans" => {
+                        assert!(scene.texture(b"Visit/from_named").is_some());
+                        assert_eq!(scene.action_left(b"Visit/from_named", b"DrawTransition"), 0);
+                        checkpoints += 1;
+                    }
+                    b"$file_trans" => {
+                        assert_eq!(
+                            scene.action_left(b"Visit/from_named", b"DrawTransition"),
+                            50
+                        );
+                        checkpoints += 1;
+                    }
+                    b"$null_trans" => {
+                        assert_eq!(scene.action_left(b"Visit/from_named", b"DrawTransition"), 0);
+                        checkpoints += 1;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let Some(t) = vm.next_deadline() else {
+            break;
+        };
+        vm.advance_to(t)?;
+    }
+    assert_eq!(checkpoints, 3);
+    assert_eq!(vm.variables.get(b"$worker_done"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    let scene = vm.scene().unwrap();
+    assert!(scene.texture(b"from_copy_named").is_none());
+    // CreateTexture with '/' picked the 800x600 SCREEN named image; CreateMask picked the 3x2 file.
+    let slash_tex = scene.texture(b"slash_tex").unwrap();
+    assert!(matches!(slash_tex.source, TextureSource::Screen));
+    assert_eq!(
+        (slash_tex.surface.width, slash_tex.surface.height),
+        (800, 600)
+    );
+    let mask_sizes: Vec<_> = scene
+        .layers()
+        .iter()
+        .filter_map(|l| l.mask.map(|m| (m.destination.width, m.destination.height)))
+        .collect();
+    assert_eq!(mask_sizes, vec![(3, 2), (3, 2)]);
+    let named = scene.texture(b"proc/from_named").unwrap();
+    let file = scene.texture(b"proc/from_file").unwrap();
+    let alias = scene.texture(b"proc/from_alias").unwrap();
+    let shot = scene.texture(b"proc/from_screen").unwrap();
+    assert_eq!((named.surface.width, named.surface.height), (3, 2));
+    assert_eq!((file.surface.width, file.surface.height), (3, 2));
+    assert_eq!((alias.surface.width, alias.surface.height), (3, 2));
+    assert!(matches!(shot.source, TextureSource::Screen));
+    assert_eq!(scene.action_left(b"proc/from_named", b"DrawTransition"), 90);
+    Ok(())
+}
+
+#[test]
+fn zero_delta_tweens_match_native_wait_semantics() -> Result<()> {
+    let ctx = context(
+        br#"
+chapter main {
+    CreateColor("box", 1, 10, 20, 4, 2, WHITE);
+    CreateSound("bgm", SILENT, "unused");
+    // Fade (0x43F7B3) and SetVolume (0x460B52) complete immediately when from == to.
+    Fade("box", 200, 1000, null, true);
+    SetVolume("bgm", 200, 1000, null);
+    $after_instant = 1;
+    // Move (0x43E1FA), Zoom (0x43FA04), and DrawTransition (0x44080F) wait for duration > 0 even when from == to.
+    Move("box", 100, @0, @0, null, true);
+    $after_move = 1;
+    Zoom("box", 150, 1000, 1000, null, true);
+    $after_zoom = 1;
+    DrawTransition("box", 120, 500, 500, 100, null, "art.jpg", true);
+    $done = 1;
+}
+"#,
+    )?;
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("art.jpg"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+
+    // Instant Fade and SetVolume do not suspend; Move parks at t = 100.
+    run_to_end(&mut vm)?;
+    assert_eq!(
+        vm.variables.get(b"$after_instant"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(vm.variables.get(b"$after_move"), None);
+    assert_eq!(vm.next_deadline(), Some(100));
+
+    vm.advance_to(100)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$after_move"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$after_zoom"), None);
+    assert_eq!(vm.next_deadline(), Some(250));
+
+    vm.advance_to(250)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$after_zoom"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$done"), None);
+    assert_eq!(vm.next_deadline(), Some(370));
+
+    vm.advance_to(370)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    assert!(vm.position().is_none());
+    Ok(())
+}
+
+#[test]
+fn vm_and_scene_are_static_and_outlive_script_context_and_vfs_handles() -> Result<()> {
+    use nss_emulator::scene::{Scene, Texture, TextureArgs, TextureSource};
+    use std::path::Path;
+
+    fn assert_static<T: 'static>() {}
+    assert_static::<Scene>();
+    assert_static::<Texture>();
+    assert_static::<TextureSource>();
+    assert_static::<Vm>();
+
+    fn build_scene(root: &Path) -> Result<Scene> {
+        let vfs = Vfs::mount(root)?;
+        Ok(Scene::new(vfs))
+    }
+
+    fn build_vm(root: &Path) -> Result<Vm> {
+        let vfs = Vfs::mount(root)?;
+        let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+        Ok(Vm::with_vfs(&ctx, vfs))
+    }
+
+    fn build_inspector(root: &Path) -> Result<Vm> {
+        let vfs = Vfs::mount(root)?;
+        let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+        Ok(Vm::new(&ctx))
+    }
+
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("art.jpg"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    fs::write(root.path().join("bgm.ogg"), b"OggSsynthetic")?;
+    fs::write(
+        root.path().join("root.nss"),
+        br#"
+chapter main {
+    CreateTexture("pic", 1, 0, 0, "art.jpg");
+    CreateSound("song", BGM, "bgm");
+    call_chapter child.nss;
+}
+"#,
+    )?;
+    fs::write(
+        root.path().join("child.nss"),
+        b"\nchapter main { $from_child = 42; }\n",
+    )?;
+
+    // Scene owns Arc<Vfs> and continues loading assets after the mount handle is gone.
+    let mut scene = build_scene(root.path())?;
+    scene.execute_command(b"LoadImage", &[b"named".into(), b"art.jpg".into()])?;
+    scene.execute_command(
+        b"CreateMask",
+        &[
+            b"masked".into(),
+            b"1".into(),
+            b"0".into(),
+            b"0".into(),
+            b"named".into(),
+            b"false".into(),
+        ],
+    )?;
+    assert_eq!(scene.layers().len(), 0);
+
+    // Script-only Vm::new clones Arc<ScriptFile>s and outlives ScriptContext.
+    let mut inspector = build_inspector(root.path())?;
+    assert_eq!(
+        inspector.step()?.unwrap().action,
+        Action::CreateTexture(TextureArgs {
+            name: b"pic".into(),
+            priority: b"1".into(),
+            x: b"0".into(),
+            y: b"0".into(),
+            source: b"art.jpg".into(),
+        })
+    );
+
+    // Full Vm::with_vfs outlives both ScriptContext and the local Arc<Vfs>, resolves external
+    // chapters and textures, and yields a Send + 'static sound Asset usable on another thread.
+    let mut vm = build_vm(root.path())?;
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$from_child"), Some(&Value::Number(42.0)));
+    let scene = vm.scene().unwrap();
+    assert_eq!(
+        (
+            scene.texture(b"pic").unwrap().surface.width,
+            scene.texture(b"pic").unwrap().surface.height
+        ),
+        (3, 2)
+    );
+    let sound_asset = vm
+        .sounds()
+        .unwrap()
+        .get(b"song")
+        .unwrap()
+        .asset
+        .clone()
+        .unwrap();
+    drop(vm);
+    let bytes = std::thread::spawn(move || sound_asset.read_all())
+        .join()
+        .expect("sound asset thread panicked")?;
+    assert_eq!(bytes, b"OggSsynthetic");
+    Ok(())
+}
+
+#[test]
+fn vm_with_host_wires_audio_clock_and_eval_context_intrinsics() -> Result<()> {
+    use nss_emulator::host::{DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime};
+    use nss_emulator::sound::{AudioBackend, Category, Playback, SoundId, SoundSource};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum AudioEvent {
+        Create(SoundId, Category),
+        Remove(SoundId),
+        Playback(SoundId, Playback),
+        Volume(SoundId, i32),
+        Loop(SoundId, bool),
+        LoopPoint(SoundId, i32, i32),
+        CategoryGain(Category, bool, i32),
+    }
+
+    struct MockAudio {
+        events: Rc<RefCell<Vec<AudioEvent>>>,
+        amplitudes: Rc<RefCell<HashMap<SoundId, u32>>>,
+    }
+
+    impl AudioBackend for MockAudio {
+        fn create(&mut self, id: SoundId, src: &SoundSource) -> Result<()> {
+            self.events
+                .borrow_mut()
+                .push(AudioEvent::Create(id, src.category));
+            Ok(())
+        }
+        fn remove(&mut self, id: SoundId) {
+            self.events.borrow_mut().push(AudioEvent::Remove(id));
+        }
+        fn set_playback(&mut self, id: SoundId, p: Playback) {
+            self.events.borrow_mut().push(AudioEvent::Playback(id, p));
+        }
+        fn set_volume(&mut self, id: SoundId, vol: i32) {
+            self.events.borrow_mut().push(AudioEvent::Volume(id, vol));
+        }
+        fn set_loop(&mut self, id: SoundId, looping: bool) {
+            self.events.borrow_mut().push(AudioEvent::Loop(id, looping));
+        }
+        fn set_loop_point(&mut self, id: SoundId, start_ms: i32, end_ms: i32) {
+            self.events
+                .borrow_mut()
+                .push(AudioEvent::LoopPoint(id, start_ms, end_ms));
+        }
+        fn set_category_gain(&mut self, cat: Category, enabled: bool, vol: i32) {
+            self.events
+                .borrow_mut()
+                .push(AudioEvent::CategoryGain(cat, enabled, vol));
+        }
+        fn amplitude(&self, id: SoundId) -> u32 {
+            self.amplitudes.borrow().get(&id).copied().unwrap_or(0)
+        }
+    }
+
+    struct RecordingHost {
+        inner: HeadlessHost,
+        requests: Rc<RefCell<Vec<HostRequest>>>,
+    }
+
+    impl Host for RecordingHost {
+        fn wall_datetime(&self) -> WallDateTime {
+            self.inner.wall_datetime()
+        }
+        fn unix_time_secs(&self) -> i64 {
+            self.inner.unix_time_secs()
+        }
+        fn milli_time_ms(&self) -> u64 {
+            self.inner.milli_time_ms()
+        }
+        fn set_guest_time_ms(&mut self, ms: u64) {
+            self.inner.set_guest_time_ms(ms);
+        }
+        fn audio(&self) -> &dyn AudioBackend {
+            self.inner.audio()
+        }
+        fn audio_mut(&mut self) -> &mut dyn AudioBackend {
+            self.inner.audio_mut()
+        }
+        fn save_exists(&self, slot: u32) -> bool {
+            self.inner.save_exists(slot)
+        }
+        fn delete_save(&mut self, slot: u32) -> Result<()> {
+            self.inner.delete_save(slot)
+        }
+        fn read_user_file(&self, path: &[u8]) -> Result<Option<Vec<u8>>> {
+            self.inner.read_user_file(path)
+        }
+        fn write_user_file(&mut self, path: &[u8], bytes: &[u8]) -> Result<()> {
+            self.inner.write_user_file(path, bytes)
+        }
+        fn display_profile(&self) -> DisplayProfile {
+            self.inner.display_profile()
+        }
+        fn on_request(&mut self, request: HostRequest) {
+            self.requests.borrow_mut().push(request.clone());
+            self.inner.on_request(request);
+        }
+    }
+
+    let root = tempdir()?;
+    let sub = root.path().join("sub");
+    fs::create_dir(&sub)?;
+    fs::write(
+        root.path().join("art.jpg"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    // CP932 bytes 83 5C 83 41 decode to "ソア" (0x5C trail byte must not split ModuleFileName).
+    let mut main_script = Vec::new();
+    main_script.extend_from_slice(
+        br#"
+chapter main {
+    $t_unix = Time();
+    $t_ms0 = MilliTime();
+    $hal = EnableDirect3DHAL();
+    $mod_root = ModuleFileName();
+    $save_yes = ExistSave(7);
+    $save_no = ExistSave(8);
+    $save_neg = ExistSave(-1);
+    $file_text = ReadFile("memo.txt");
+    $file_long = ReadFile("long.txt");
+    $file_missing = ReadFile("absent.txt");
+    $trunc_pos = Integer(2.9);
+    $trunc_neg = Integer(-2.9);
+
+    CreateTexture("pic", 1, 0, 0, "art.jpg");
+    $img_w = ImageHorizon("pic");
+    $img_h = ImageVertical("pic");
+    $img_missing = ImageHorizon("none");
+
+    CreateSound("bgm", SILENT, "unused");
+    Request("bgm", Play);
+    SetLoop("bgm", true);
+    SetLoopPoint("bgm", 100, 900);
+    SetVolume("bgm", 200, 500, NULL);
+    Fade("pic", 100, 0, null, false);
+    Wait(40);
+    $t_ms40 = MilliTime();
+    $rem = RemainTime("pic");
+    $dur = DurationTime("pic");
+    $pass = PassageTime("pic");
+    $amp = SoundAmplitude("bgm");
+    $amp_missing = SoundAmplitude("none");
+
+    call_scene @->Scoped;
+    call_chapter "sub/"#,
+    );
+    main_script.extend_from_slice(b"\x83\x5c\x83\x41");
+    main_script.extend_from_slice(
+        br#".nss";
+    CreateChoice("btn");
+    CreateColor("btn/MouseUsual/hit", 1, 0, 0, 20, 20, WHITE);
+    CreateSound("btn/MouseOver/se", SILENT, "unused");
+    CreateSound("btn/MouseClick/se", SILENT, "unused");
+    select {
+        case btn: { $clicked = 1; }
+    }
+    Delete("bgm");
+    $done = 1;
+}
+scene Scoped {
+    CreateColor("box", 2, 0, 0, 12, 6, WHITE);
+    $scoped_w = ImageHorizon("box");
+    $scoped_h = ImageVertical("box");
+}
+"#,
+    );
+    fs::write(root.path().join("main.nss"), &main_script)?;
+    fs::write(
+        sub.join("ソア.nss"),
+        br#"
+chapter main {
+    $mod_cp932 = ModuleFileName();
+    CreateSound("child_se", SILENT, "unused");
+}
+"#,
+    )?;
+
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let amplitudes = Rc::new(RefCell::new(HashMap::new()));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+
+    let mut headless = HeadlessHost::new()
+        .with_unix_time_secs(1_700_000_000)
+        .with_audio(Box::new(MockAudio {
+            events: Rc::clone(&events),
+            amplitudes: Rc::clone(&amplitudes),
+        }));
+    headless.saves.insert(7);
+    headless
+        .files
+        .insert(b"memo.txt".to_vec(), b"hello world".to_vec());
+    headless.files.insert(b"long.txt".to_vec(), vec![b'X'; 700]);
+
+    let mut vm = Vm::with_host(
+        &ctx,
+        vfs,
+        Box::new(RecordingHost {
+            inner: headless,
+            requests: Rc::clone(&requests),
+        }),
+    );
+
+    // Run until Wait(40), then populate amplitude for the created sound and advance clock.
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.next_deadline(), Some(40));
+    let bgm_id = vm
+        .scene()
+        .unwrap()
+        .sound_id(nss_emulator::scene::SceneScope::ROOT, b"bgm")
+        .unwrap();
+    amplitudes.borrow_mut().insert(bgm_id, 4321);
+
+    vm.advance_to(40)?;
+    assert_eq!(vm.host().milli_time_ms(), 40);
+    run_to_end(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    let hover_se_id = vm
+        .scene()
+        .unwrap()
+        .sound_id(nss_emulator::scene::SceneScope::ROOT, b"btn/MouseOver/se")
+        .unwrap();
+    let click_se_id = vm
+        .scene()
+        .unwrap()
+        .sound_id(nss_emulator::scene::SceneScope::ROOT, b"btn/MouseClick/se")
+        .unwrap();
+    // Pointer hover and confirm route choice sound playback through `self.host.audio_mut()`.
+    vm.pointer(Some((5, 5)));
+    vm.confirm();
+    run_to_end(&mut vm)?;
+    assert!(vm.position().is_none());
+    assert_eq!(vm.variables.get(b"$clicked"), Some(&Value::Number(1.0)));
+
+    assert_eq!(
+        vm.variables.get(b"$t_unix"),
+        Some(&Value::Number(1_700_000_000.0))
+    );
+    assert_eq!(vm.variables.get(b"$t_ms0"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$t_ms40"), Some(&Value::Number(40.0)));
+    assert_eq!(vm.variables.get(b"$hal"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        vm.variables.get(b"$mod_root"),
+        Some(&Value::Text(b"main.nss".to_vec()))
+    );
+    assert_eq!(
+        vm.variables.get(b"$mod_cp932"),
+        Some(&Value::Text(b"\x83\x5c\x83\x41.nss".to_vec()))
+    );
+    assert_eq!(vm.variables.get(b"$save_yes"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$save_no"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$save_neg"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        vm.variables.get(b"$file_text"),
+        Some(&Value::Text(b"hello world".to_vec()))
+    );
+    assert_eq!(
+        vm.variables.get(b"$file_long"),
+        Some(&Value::Text(vec![b'X'; 512]))
+    );
+    assert_eq!(
+        vm.variables.get(b"$file_missing"),
+        Some(&Value::Text(Vec::new()))
+    );
+    assert_eq!(vm.variables.get(b"$trunc_pos"), Some(&Value::Number(2.0)));
+    assert_eq!(vm.variables.get(b"$trunc_neg"), Some(&Value::Number(-2.0)));
+    assert_eq!(vm.variables.get(b"$img_w"), Some(&Value::Number(3.0)));
+    assert_eq!(vm.variables.get(b"$img_h"), Some(&Value::Number(2.0)));
+    assert_eq!(vm.variables.get(b"$img_missing"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$scoped_w"), Some(&Value::Number(12.0)));
+    assert_eq!(vm.variables.get(b"$scoped_h"), Some(&Value::Number(6.0)));
+    assert_eq!(vm.variables.get(b"$rem"), Some(&Value::Number(60.0)));
+    assert_eq!(vm.variables.get(b"$dur"), Some(&Value::Number(100.0)));
+    assert_eq!(vm.variables.get(b"$pass"), Some(&Value::Number(40.0)));
+    assert_eq!(vm.variables.get(b"$amp"), Some(&Value::Number(4321.0)));
+    assert_eq!(vm.variables.get(b"$amp_missing"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+
+    // Verify Scene routed all audio mutations (create, play, loop, loop point, timed volume,
+    // external chapter drop_manager removal, and explicit Delete removal) to `self.host.audio_mut()`.
+    let recorded = events.borrow();
+    assert!(recorded.contains(&AudioEvent::Create(bgm_id, Category::Silent)));
+    assert!(recorded.contains(&AudioEvent::Playback(bgm_id, Playback::Playing)));
+    assert!(recorded.contains(&AudioEvent::Loop(bgm_id, true)));
+    assert!(recorded.contains(&AudioEvent::LoopPoint(bgm_id, 100, 900)));
+    assert!(recorded.contains(&AudioEvent::Volume(bgm_id, 900)));
+    assert!(recorded.contains(&AudioEvent::Playback(hover_se_id, Playback::Playing)));
+    assert!(recorded.contains(&AudioEvent::Playback(click_se_id, Playback::Playing)));
+    assert!(recorded.contains(&AudioEvent::Remove(bgm_id)));
+    // Child chapter's sound was created and then removed when `drop_manager` ran on chapter return.
+    let child_creates = recorded
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AudioEvent::Create(id, _)
+                    if *id != bgm_id && *id != hover_se_id && *id != click_se_id
+            )
+        })
+        .count();
+    let child_removes = recorded
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AudioEvent::Remove(id)
+                    if *id != bgm_id && *id != hover_se_id && *id != click_se_id
+            )
+        })
+        .count();
+    assert_eq!((child_creates, child_removes), (1, 1));
+    assert!(requests.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn transactional_system_hooks_dispatch_audio_and_host_requests_only_on_commit() -> Result<()> {
+    use nss_emulator::host::{DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime};
+    use nss_emulator::sound::{AudioBackend, Category};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct GainRecorder {
+        gains: Rc<RefCell<Vec<(Category, bool, i32)>>>,
+    }
+
+    impl AudioBackend for GainRecorder {
+        fn set_category_gain(&mut self, cat: Category, enabled: bool, vol: i32) {
+            self.gains.borrow_mut().push((cat, enabled, vol));
+        }
+    }
+
+    struct HookHost {
+        inner: HeadlessHost,
+        requests: Rc<RefCell<Vec<HostRequest>>>,
+    }
+
+    impl Host for HookHost {
+        fn wall_datetime(&self) -> WallDateTime {
+            self.inner.wall_datetime()
+        }
+        fn unix_time_secs(&self) -> i64 {
+            self.inner.unix_time_secs()
+        }
+        fn milli_time_ms(&self) -> u64 {
+            self.inner.milli_time_ms()
+        }
+        fn set_guest_time_ms(&mut self, ms: u64) {
+            self.inner.set_guest_time_ms(ms);
+        }
+        fn audio(&self) -> &dyn AudioBackend {
+            self.inner.audio()
+        }
+        fn audio_mut(&mut self) -> &mut dyn AudioBackend {
+            self.inner.audio_mut()
+        }
+        fn display_profile(&self) -> DisplayProfile {
+            self.inner.display_profile()
+        }
+        fn on_request(&mut self, request: HostRequest) {
+            self.requests.borrow_mut().push(request.clone());
+            self.inner.on_request(request);
+        }
+    }
+
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    #SYSTEM_sound_bgm = false;
+    #SYSTEM_sound_volume_bgm = 1500;
+    #SYSTEM_sound_volume_bgm = -25;
+    $SYSTEM_sound_se = true;
+    #SYSTEM_sound_volume_se = 600;
+    $SYSTEM_sound_voice = 0;
+    #SYSTEM_sound_volume_voice = 350;
+    if (($SYSTEM_sound_volume_se += 100) > 0) {
+        $SYSTEM_window_full = 1;
+        $SYSTEM_window_full = 1;
+        $SYSTEM_window_full = 0;
+    }
+    $SYSTEM_show_cursor = 0;
+    $SYSTEM_video_aspect_fixed = 2;
+    $SYSTEM_video_aspect_fixed = 9;
+    #SYSTEM_loading_image_x = 1280;
+    $SYSTEM_unknown_custom = "ignored";
+    $SYSTEM_skip = 1;
+    $SYSTEM_skip_lock = 1;
+    $SYSTEM_text_speed = 500;
+    $fail = ($SYSTEM_sound_bgm += 1) + (1 / 0);
+}
+"#,
+    )?;
+
+    let gains = Rc::new(RefCell::new(Vec::new()));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let headless = HeadlessHost::new().with_audio(Box::new(GainRecorder {
+        gains: Rc::clone(&gains),
+    }));
+    let mut vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(HookHost {
+            inner: headless,
+            requests: Rc::clone(&requests),
+        }),
+    );
+
+    // Raw Variables::set seeding must NOT emit hooks.
+    vm.variables.set(b"#SYSTEM_sound_bgm", Value::Number(0.0))?;
+    vm.variables
+        .set(b"$SYSTEM_window_full", Value::Number(1.0))?;
+    assert!(gains.borrow().is_empty());
+    assert!(requests.borrow().is_empty());
+    assert!(vm.system().sound_bgm);
+    assert!(!vm.system().window_full);
+
+    // Execute up to the failing division-by-zero statement.
+    let err = loop {
+        match vm.step() {
+            Ok(Some(_)) => continue,
+            Ok(None) => anyhow::bail!("expected failing expression"),
+            Err(err) => break err,
+        }
+    };
+    assert!(format!("{err:#}").contains("division by zero"));
+
+    // Verify exact committed audio category gain calls (and zero from the failed expression).
+    assert_eq!(
+        *gains.borrow(),
+        vec![
+            (Category::Bgm, false, 1000),
+            (Category::Bgm, false, 1000), // 1500 clamped to 1000
+            (Category::Bgm, false, 0),    // -25 clamped to 0
+            (Category::Se, true, 1000),
+            (Category::Se, true, 600),
+            (Category::Voice, false, 1000),
+            (Category::Voice, false, 350),
+            // `$SYSTEM_sound_volume_se += 100` inside `if (...)` started from 0 in `$` table -> 100.
+            (Category::Se, true, 100),
+        ]
+    );
+    // Verify deduplicated SetFullscreen + SetCursorVisible + SetVideoAspectMode (mode 9 -> reset 0).
+    assert_eq!(
+        *requests.borrow(),
+        vec![
+            HostRequest::SetFullscreen(true),
+            HostRequest::SetFullscreen(false),
+            HostRequest::SetCursorVisible(false),
+            HostRequest::SetVideoAspectMode(2),
+            HostRequest::SetVideoAspectMode(0),
+        ]
+    );
+    assert_eq!(
+        vm.variables.get(b"$SYSTEM_video_aspect_fixed"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"#SYSTEM_loading_image_x"),
+        Some(&Value::Number(1280.0))
+    );
+    assert_eq!(vm.system().skip, 0);
+    assert!(vm.system().skip_lock);
+    assert!(!vm.system().show_cursor);
+    assert!(!vm.system().break_play_movie);
+    assert_eq!(vm.system().text_speed, 0.5);
+    assert!(vm.variables.get(b"$fail").is_none());
+    // Failed expression must not have mutated `$SYSTEM_sound_bgm`.
+    assert!(vm.variables.get(b"$SYSTEM_sound_bgm").is_none());
+
+    // Direct3D HAL disabled rejects `SYSTEM_video_aspect_fixed = 1` without emitting a request,
+    // and pending intrinsics park without emitting hooks.
+    let hal_ctx = context(
+        br#"
+chapter main {
+    $hal = EnableDirect3DHAL();
+    $SYSTEM_video_aspect_fixed = 1;
+    $park = ($SYSTEM_window_full += 1) + Strlen("box");
+}
+"#,
+    )?;
+    let hal_requests = Rc::new(RefCell::new(Vec::new()));
+    let mut hal_vm = Vm::with_host(
+        &hal_ctx,
+        Arc::clone(&vfs),
+        Box::new(HookHost {
+            inner: HeadlessHost::new().with_display_profile(DisplayProfile {
+                direct3d_hal: false,
+            }),
+            requests: Rc::clone(&hal_requests),
+        }),
+    );
+    hal_vm.step()?.unwrap(); // $hal = EnableDirect3DHAL()
+    hal_vm.step()?.unwrap(); // $SYSTEM_video_aspect_fixed = 1
+    let pending_err = format!("{:#}", hal_vm.step().unwrap_err());
+    assert!(pending_err.contains("expression intrinsic Strlen is pending"));
+    assert_eq!(hal_vm.variables.get(b"$hal"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        hal_vm.variables.get(b"$SYSTEM_video_aspect_fixed"),
+        Some(&Value::Number(0.0))
+    );
+    assert!(hal_vm.variables.get(b"$SYSTEM_window_full").is_none());
+    assert!(hal_requests.borrow().is_empty());
+
+    // Full common variable table rolls back `#SYSTEM_window_full = 1` with zero host requests.
+    let full_ctx = context(b"\nchapter main { #SYSTEM_window_full = 1; }\n")?;
+    let full_requests = Rc::new(RefCell::new(Vec::new()));
+    let mut full_vm = Vm::with_host(
+        &full_ctx,
+        vfs,
+        Box::new(HookHost {
+            inner: HeadlessHost::new(),
+            requests: Rc::clone(&full_requests),
+        }),
+    );
+    for i in 0..2048 {
+        full_vm
+            .variables
+            .set(format!("#fill{i}").as_bytes(), Value::Number(0.0))?;
+    }
+    let full_err = format!("{:#}", full_vm.step().unwrap_err());
+    assert!(full_err.contains("NSS variable table full"), "{full_err}");
+    assert!(full_vm.variables.get(b"#SYSTEM_window_full").is_none());
+    assert!(full_requests.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn command_table_public_api_covers_all_81_commands_and_modes() {
+    use nss_emulator::script::vm::{lookup_command, ArgMode, CommandId, CommandStatus, COMMANDS};
+
+    assert_eq!(COMMANDS.len(), 81);
+    let dt = lookup_command(b"DateTime").unwrap();
+    assert_eq!(dt.id, CommandId::DateTime);
+    assert_eq!(dt.status, CommandStatus::Pending);
+    assert_eq!(dt.args, &[ArgMode::OutVar; 6]);
+
+    let bm = lookup_command(b"BezierMove").unwrap();
+    assert_eq!(bm.id, CommandId::BezierMove);
+    assert_eq!(
+        bm.args,
+        &[
+            ArgMode::Target,
+            ArgMode::Ordinary,
+            ArgMode::PointList,
+            ArgMode::Ordinary,
+            ArgMode::Ordinary,
+        ]
+    );
+
+    let sb = lookup_command(b"SetScrollbar").unwrap();
+    assert_eq!(sb.args, &[ArgMode::Target, ArgMode::Target]);
+
+    let cs = lookup_command(b"ClearScore").unwrap();
+    assert_eq!(cs.status, CommandStatus::Implemented);
+    assert_eq!(cs.args, &[ArgMode::Ordinary]);
 }

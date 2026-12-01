@@ -109,7 +109,7 @@ impl ScriptContext {
         })
     }
 
-    fn read_files(vfs: &Vfs, root: &[u8], asset: Asset<'_>) -> Result<Vec<Arc<ScriptFile>>> {
+    fn read_files(vfs: &Vfs, root: &[u8], asset: Asset) -> Result<Vec<Arc<ScriptFile>>> {
         let mut files = Vec::new();
         Self::load_slot(vfs, root, asset, &mut files)?;
         Ok(files)
@@ -118,7 +118,7 @@ impl ScriptContext {
     fn load_slot(
         vfs: &Vfs,
         path: &[u8],
-        asset: Asset<'_>,
+        asset: Asset,
         files: &mut Vec<Arc<ScriptFile>>,
     ) -> Result<()> {
         ensure!(

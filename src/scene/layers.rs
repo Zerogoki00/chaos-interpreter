@@ -1,18 +1,12 @@
-use super::hierarchy::Content;
-use super::node::parent;
-use super::{Kind, Node, Scene};
+use super::{Node, Object, Scene};
 use crate::image::ImageSurface;
 use crate::render::{Layer, Mask, Rect, Surface, Transition};
 
-impl Scene<'_> {
-    fn source(&self, node: &Node) -> Option<(Surface<'_>, i32, i32, bool)> {
-        match node.kind {
-            Kind::Texture | Kind::Movie => {
-                let image = if node.kind == Kind::Movie {
-                    self.movies.iter().find(|m| m.id == node.id)?.surface()
-                } else {
-                    &self.textures.iter().find(|t| t.id == node.id)?.surface
-                };
+impl Scene {
+    fn source_of(obj: &Object) -> Option<(Surface<'_>, i32, i32, bool)> {
+        match obj {
+            Object::Texture(tex) => {
+                let image = &tex.surface;
                 Some((
                     image_surface(image),
                     image.width,
@@ -20,8 +14,17 @@ impl Scene<'_> {
                     image.has_alpha,
                 ))
             }
-            Kind::Rectangle => {
-                let fill = &self.rectangles.iter().find(|r| r.id == node.id)?.surface;
+            Object::Movie(movie) => {
+                let image = movie.surface();
+                Some((
+                    image_surface(image),
+                    image.width,
+                    image.height,
+                    image.has_alpha,
+                ))
+            }
+            Object::Rectangle(rect) => {
+                let fill = &rect.surface;
                 Some((
                     Surface::Solid(fill.argb),
                     fill.width,
@@ -34,24 +37,24 @@ impl Scene<'_> {
     }
 
     fn mask_of(&self, node: &Node) -> Option<(&Node, &ImageSurface, bool)> {
-        let mut name = node.name.as_slice();
-        while let Some(path) = parent(name) {
-            if let Some(extra) = self
-                .extras
-                .iter()
-                .find(|e| e.node.manager == node.manager && e.node.name == path)
+        let mut cursor = node.parent;
+        while let Some(id) = cursor {
+            let obj = self.objects.get(&id)?;
+            if let Object::Mask {
+                node,
+                image,
+                inherit_position,
+            } = obj
             {
-                if let Content::Mask { image, independent } = &extra.content {
-                    return Some((&extra.node, &image.surface, *independent));
-                }
+                return Some((node, &image.surface, *inherit_position));
             }
-            name = path;
+            cursor = obj.node().parent;
         }
         None
     }
 
     pub(super) fn hit(&self, node: &Node, x: i32, y: i32) -> bool {
-        let Some((source, w, h, _)) = self.source(node) else {
+        let Some((source, w, h, _)) = self.objects.get(&node.id).and_then(Self::source_of) else {
             return false;
         };
         let rect = placement(node, w, h);
@@ -79,23 +82,31 @@ impl Scene<'_> {
     /// Scene order, active transforms and the original borrowed sources for each draw.
     pub fn layers(&self) -> Vec<Layer<'_>> {
         let mut drawables: Vec<_> = self
-            .nodes()
-            .filter(|n| {
-                matches!(n.kind, Kind::Rectangle | Kind::Texture | Kind::Movie)
-                    && n.opacity != 0
+            .objects
+            .values()
+            .filter(|obj| {
+                let n = obj.node();
+                matches!(
+                    obj,
+                    Object::Rectangle(_) | Object::Texture(_) | Object::Movie(_)
+                ) && n.opacity != 0
                     && !n.erased
                     && self.choice_visible(n)
             })
             .collect();
-        drawables.sort_unstable_by_key(|n| (n.priority, n.id));
+        drawables.sort_unstable_by_key(|obj| {
+            let n = obj.node();
+            (n.priority, n.id)
+        });
         drawables
             .into_iter()
-            .filter_map(|node| {
-                let (surface, w, h, has_alpha) = self.source(node)?;
+            .filter_map(|obj| {
+                let node = obj.node();
+                let (surface, w, h, has_alpha) = Self::source_of(obj)?;
                 let mut destination = placement(node, w, h);
-                let mask = self.mask_of(node).map(|(parent, image, inherit)| {
+                let mask = self.mask_of(node).map(|(parent, image, inherit_position)| {
                     let rect = placement(parent, image.width, image.height);
-                    if inherit {
+                    if inherit_position {
                         destination.x = destination.x.saturating_add(parent.x);
                         destination.y = destination.y.saturating_add(parent.y);
                     }
@@ -131,12 +142,7 @@ impl Scene<'_> {
 }
 
 fn image_surface(image: &ImageSurface) -> Surface<'_> {
-    Surface::Bgra {
-        pixels: &image.pixels,
-        width: image.width as u32,
-        height: image.height as u32,
-        stride: image.stride,
-    }
+    Surface::from_image(image)
 }
 
 fn placement(n: &Node, w: i32, h: i32) -> Rect {

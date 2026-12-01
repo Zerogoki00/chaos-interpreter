@@ -3,6 +3,7 @@ use nss_emulator::script::vm::{Action, Value, Vm};
 use nss_emulator::script::ScriptContext;
 use nss_emulator::vfs::Vfs;
 use std::fs;
+use std::sync::Arc;
 use tempfile::tempdir;
 
 #[test]
@@ -39,7 +40,7 @@ function DrawDot() { CreateColor("dot", 3, 0, 0, 1, 1, RED); }
     )?;
     let vfs = Vfs::mount(dir.path())?;
     let root = ScriptContext::load(&vfs, b"root.nss", b"main")?;
-    let mut vm = Vm::with_vfs(&root, &vfs);
+    let mut vm = Vm::with_vfs(&root, vfs);
     let mut child = None;
     let mut scene_frame = None;
     let mut saw_helper = false;
@@ -122,7 +123,7 @@ function Worker() {
     )?;
     let vfs = Vfs::mount(dir.path())?;
     let root = ScriptContext::load(&vfs, b"root.nss", b"main")?;
-    let mut vm = Vm::with_vfs(&root, &vfs);
+    let mut vm = Vm::with_vfs(&root, vfs);
     for _ in 0..100 {
         if vm.step()?.is_some() {
             continue;
@@ -196,7 +197,7 @@ chapter main {
     )?;
     let vfs = Vfs::mount(dir.path())?;
     let root = ScriptContext::load(&vfs, b"root.nss", b"main")?;
-    let mut vm = Vm::with_vfs(&root, &vfs);
+    let mut vm = Vm::with_vfs(&root, vfs);
     let mut stages = Vec::new();
     while let Some(step) = vm.step()? {
         let Action::Assign(key, _) = step.action else {
@@ -264,7 +265,7 @@ fn a_failed_chapter_index_can_be_retried_at_the_calling_byte() -> Result<()> {
     fs::write(&child, b"\nchapter main {")?;
     let vfs = Vfs::mount(dir.path())?;
     let root = ScriptContext::load(&vfs, b"root.nss", b"main")?;
-    let mut vm = Vm::with_vfs(&root, &vfs);
+    let mut vm = Vm::with_vfs(&root, vfs);
     for _ in 0..2 {
         let error = format!("{:#}", vm.step().unwrap_err());
         assert!(error.contains("root.nss / main at byte 16"));
@@ -298,7 +299,7 @@ function Task() { call_chapter @->Local; call_chapter child.nss; $past=1; }
     fs::write(&child, b"chapter main {")?;
     let vfs = Vfs::mount(dir.path())?;
     let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let call = b"call_chapter child.nss";
     let pc = source.windows(call.len()).position(|w| w == call).unwrap();
     let check = |error: anyhow::Error| {
@@ -325,4 +326,454 @@ function Task() { call_chapter @->Local; call_chapter child.nss; $past=1; }
         }
     }
     bail!("worker did not reach its external chapter call")
+}
+
+#[test]
+fn external_chapter_select_scopes_pointer_navigation_and_confirm_to_waiting_manager() -> Result<()>
+{
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("root.nss"),
+        br#"
+chapter main {
+    CreateChoice("outer_a");
+    CreateColor("outer_a/MouseUsual/hit", 500, 0, 0, 100, 20, WHITE);
+    CreateColor("outer_a/MouseOver/over", 501, 0, 0, 4, 4, RED);
+    CreateColor("outer_a/MouseClick/click", 502, 0, 0, 4, 4, BLUE);
+    CreateProcess("outer_a/MouseOver/proc", 0, 0, 0, "OuterHover");
+    CreateChoice("outer_b");
+    CreateColor("outer_b/MouseUsual/hit", 500, 120, 0, 40, 20, WHITE);
+    SetNextFocus("outer_a/MouseUsual/hit", "outer_b/MouseUsual/hit", DOWN);
+    Fade("*/*/*", 0, 0, null, true);
+
+    select {
+        case outer_a: {
+            $outer_picked = 1;
+            call_chapter child.nss;
+        }
+        case outer_b: { $outer_picked = 2; }
+    }
+    select {
+        case outer_a: { $resumed = 1; }
+        case outer_b: { $resumed = 2; }
+    }
+}
+function OuterHover() {
+    $outer_hovers += 1;
+}
+"#,
+    )?;
+    fs::write(
+        dir.path().join("child.nss"),
+        br#"
+chapter main {
+    CreateChoice("inner_a");
+    CreateColor("inner_a/MouseUsual/hit", 10, 0, 0, 40, 20, WHITE);
+    CreateChoice("inner_b");
+    CreateColor("inner_b/MouseUsual/hit", 10, 44, 0, 40, 20, WHITE);
+    SetNextFocus("inner_a/MouseUsual/hit", "inner_b/MouseUsual/hit", DOWN);
+    select {
+        case inner_a: { $inner_picked = 1; }
+        case inner_b: { $inner_picked = 2; }
+    }
+}
+"#,
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    let run = |vm: &mut Vm| -> Result<()> {
+        for _ in 0..200 {
+            if vm.step()?.is_none() {
+                return Ok(());
+            }
+        }
+        bail!("chapter test did not yield")
+    };
+
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    // Hover and confirm outer_a at (80, 10) (outside child's inner_a, inside outer_a).
+    vm.pointer(Some((80, 10)));
+    run(&mut vm)?;
+    assert_eq!(
+        vm.variables.get(b"$outer_hovers"),
+        Some(&Value::Number(1.0))
+    );
+    vm.confirm();
+    run(&mut vm)?;
+    // Now child.nss is waiting on select; pointer_position is still (80, 10), which
+    // hits inner_b in child.nss — move to (95, 10) which ONLY hits outer_a in manager 0.
+    vm.pointer(Some((95, 10)));
+    run(&mut vm)?;
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+    assert_eq!(
+        vm.variables.get(b"$outer_hovers"),
+        Some(&Value::Number(1.0))
+    );
+
+    // Clicking (95, 10) hits only manager 0's outer_a and must be ignored.
+    vm.click(Some((95, 10)));
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    assert!(vm.variables.get(b"$inner_picked").is_none());
+    assert_eq!(
+        vm.variables.get(b"$outer_hovers"),
+        Some(&Value::Number(1.0))
+    );
+
+    // Hovering (10, 10) hits both higher-priority outer_a (manager 0) and lower-priority
+    // inner_a (manager 1); only manager 1 is waiting, so inner_a takes focus.
+    vm.pointer(Some((10, 10)));
+    run(&mut vm)?;
+    assert_eq!(
+        vm.scene().unwrap().focused_choice(),
+        Some(b"inner_a".as_slice())
+    );
+    assert_eq!(
+        vm.variables.get(b"$outer_hovers"),
+        Some(&Value::Number(1.0))
+    );
+
+    // Clearing focus and navigating with keyboard starts from child's first choice
+    // (inner_a), not parent's outer_a.
+    vm.pointer(None);
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+    let warped = vm.navigate(b"DOWN");
+    assert_eq!(warped, Some((64, 10)));
+    assert_eq!(
+        vm.scene().unwrap().focused_choice(),
+        Some(b"inner_b".as_slice())
+    );
+
+    vm.confirm();
+    run(&mut vm)?;
+    assert_eq!(
+        vm.variables.get(b"$inner_picked"),
+        Some(&Value::Number(2.0))
+    );
+    assert!(vm.waiting_for_choice());
+
+    // After child.nss returns, root.nss's second select receives input normally.
+    vm.click(Some((130, 10)));
+    run(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$resumed"), Some(&Value::Number(2.0)));
+    assert!(vm.position().is_none());
+    Ok(())
+}
+
+#[test]
+fn external_chapter_cache_reuses_slots_across_equivalent_guest_paths() -> Result<()> {
+    let dir = tempdir()?;
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub)?;
+    let mut root_script = Vec::new();
+    root_script.extend_from_slice(
+        br#"
+chapter main {
+    call_chapter sub/child.nss;
+    call_chapter SUB\CHILD.NSS;
+    call_chapter ./sub/./child.nss;
+    call_chapter file:sub//child.nss;
+    call_chapter ROOT.NSS->Sub;
+    $cp932_a = "sub/"#,
+    );
+    // CP932 bytes 83 5C 83 41 decode to "ソア" (contains backslash and uppercase-ASCII trail bytes).
+    root_script.extend_from_slice(b"\x83\x5c\x83\x41");
+    root_script.extend_from_slice(
+        br#".nss";
+    $cp932_b = "SUB\"#,
+    );
+    root_script.extend_from_slice(b"\x83\x5c\x83\x41");
+    root_script.extend_from_slice(
+        br#".NSS";
+    call_chapter "$cp932_a";
+    call_chapter "$cp932_b";
+}
+chapter Sub { $sub += 1; }
+"#,
+    );
+    fs::write(dir.path().join("root.nss"), &root_script)?;
+    fs::write(sub.join("child.nss"), b"\nchapter main { $child += 1; }\n")?;
+    fs::write(sub.join("ソア.nss"), b"\nchapter main { $cp932 += 1; }\n")?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    let mut called = Vec::new();
+    while let Some(step) = vm.step()? {
+        if let Action::CallChapter(id) = step.action {
+            called.push(id);
+        }
+    }
+    assert_eq!(called.len(), 7);
+    assert_eq!(called[0], called[1]);
+    assert_eq!(called[0], called[2]);
+    assert_eq!(called[0], called[3]);
+    assert_eq!(called[4].slot, ctx.entry.slot);
+    assert_eq!(called[5], called[6]);
+    assert_ne!(called[0].slot, called[5].slot);
+    assert_eq!(vm.variables.get(b"$child"), Some(&Value::Number(4.0)));
+    assert_eq!(vm.variables.get(b"$sub"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$cp932"), Some(&Value::Number(2.0)));
+    Ok(())
+}
+
+fn npa_archive(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut toc = Vec::new();
+    let mut payload = Vec::new();
+    for (i, &(name, data)) in entries.iter().enumerate() {
+        toc.extend((name.len() as u32).to_le_bytes());
+        let base = 0xe1u8
+            .wrapping_add(0x96)
+            .wrapping_add(0x7f)
+            .wrapping_add(0x98);
+        toc.extend(name.iter().enumerate().map(|(j, b)| {
+            b.wrapping_add(base)
+                .wrapping_add(i as u8)
+                .wrapping_add(4 * j as u8)
+        }));
+        toc.push(2);
+        toc.extend(0u32.to_le_bytes());
+        toc.extend((payload.len() as u32).to_le_bytes());
+        toc.extend((data.len() as u32).to_le_bytes());
+        toc.extend((data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(data);
+    }
+    let count = (entries.len() as u32).to_le_bytes();
+    let mut file = b"NPA\x01\0\0\0NAGATO!!".to_vec();
+    file.extend([0, 0]);
+    file.extend(count);
+    file.extend([0; 4]);
+    file.extend(count);
+    file.extend([0; 8]);
+    file.extend((toc.len() as u32).to_le_bytes());
+    file.extend(toc);
+    file.extend(payload);
+    file
+}
+
+#[test]
+fn external_chapter_cache_separates_archive_from_loose_and_deduplicates_archive_hints() -> Result<()>
+{
+    let dir = tempdir()?;
+    let nss = dir.path().join("nss");
+    fs::create_dir(&nss)?;
+    fs::write(
+        dir.path().join("nss.npa"),
+        npa_archive(&[(b"child.nss", b"\nchapter main { $packed += 1; }\n")]),
+    )?;
+    fs::write(nss.join("child.nss"), b"\nchapter main { $loose += 1; }\n")?;
+    fs::write(
+        dir.path().join("root.nss"),
+        br#"
+chapter main {
+    // Interior /./ misses NPA lookup (0x401350) and opens loose nss/child.nss.
+    // This must NOT poison the cache for archived nss/child.nss.
+    call_chapter nss/./child.nss;
+    call_chapter nss/child.nss;
+    call_chapter NSS\CHILD.NSS;
+    call_chapter ./nss/child.nss;
+    call_chapter ex/child.nss;
+    call_chapter nss//child.nss;
+}
+"#,
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    let mut called = Vec::new();
+    while let Some(step) = vm.step()? {
+        if let Action::CallChapter(id) = step.action {
+            called.push(id);
+        }
+    }
+    assert_eq!(called.len(), 6);
+    // Loose paths share one slot; packed paths (including cross-hint ex/child.nss) share another.
+    assert_ne!(called[0], called[1]);
+    assert_eq!(called[1], called[2]);
+    assert_eq!(called[1], called[3]);
+    assert_eq!(called[1], called[4]);
+    assert_eq!(called[0], called[5]);
+    assert_eq!(vm.variables.get(b"$loose"), Some(&Value::Number(2.0)));
+    assert_eq!(vm.variables.get(b"$packed"), Some(&Value::Number(4.0)));
+    Ok(())
+}
+
+#[test]
+fn pausing_stopping_restarting_or_deleting_selecting_worker_clears_stale_focus() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("root.nss"),
+        br#"
+chapter main {
+    CreateChoice("c");
+    CreateColor("c/MouseUsual/hit", 1, 0, 0, 10, 10, WHITE);
+    CreateProcess("w", 0, 0, 0, "Selector");
+    Request("w", Start);
+    Wait(5);
+    Request("w", Pause);
+    Wait(5);
+    Request("w", Resume);
+    Wait(5);
+    Request("w", Stop);
+    Wait(5);
+    Request("w", Start);
+    Wait(5);
+    $hold = 1;
+    Request("w", Start);
+    Wait(5);
+    $hold = 0;
+    Wait(5);
+    Delete("w");
+    $done = 1;
+}
+function Selector() {
+    if ($hold == 1) {
+        Wait(5);
+    }
+    select {
+        case c: { $picked += 1; }
+    }
+}
+"#,
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    let run = |vm: &mut Vm| -> Result<()> {
+        for _ in 0..100 {
+            if vm.step()?.is_none() {
+                return Ok(());
+            }
+        }
+        bail!("worker focus test did not yield")
+    };
+
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    vm.pointer(Some((5, 5)));
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"c".as_slice()));
+
+    // t = 5: Request("w", Pause) clears stale focus.
+    vm.advance_to(5)?;
+    run(&mut vm)?;
+    assert!(!vm.waiting_for_choice());
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+
+    // t = 10: Request("w", Resume) makes choice selectable again; hover, then Stop at t = 15.
+    vm.advance_to(10)?;
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    vm.pointer(Some((5, 5)));
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"c".as_slice()));
+    vm.advance_to(15)?;
+    run(&mut vm)?;
+    assert!(!vm.waiting_for_choice());
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+
+    // t = 20: Start makes choice selectable again; hover, then Start while selecting at t = 25
+    // restarts the worker into Wait(5) and must clear stale focus.
+    vm.advance_to(20)?;
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    vm.pointer(Some((5, 5)));
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"c".as_slice()));
+    vm.advance_to(25)?;
+    run(&mut vm)?;
+    assert!(!vm.waiting_for_choice());
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+
+    // t = 30: Worker finishes Wait(5) and re-enters select (with pointer moved off, no stale focus);
+    // hover, then Delete("w") at t = 35 clears stale focus.
+    vm.pointer(None);
+    vm.advance_to(30)?;
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+    vm.pointer(Some((5, 5)));
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"c".as_slice()));
+    vm.advance_to(35)?;
+    run(&mut vm)?;
+    assert!(!vm.waiting_for_choice());
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+
+    // Immediate restart clears keyboard focus before re-entering select, and two concurrent
+    // selecting workers in one manager keep focus until the last selecting worker leaves select.
+    fs::write(
+        dir.path().join("concurrent.nss"),
+        br#"
+chapter main {
+    CreateChoice("c");
+    CreateColor("c/MouseUsual/hit", 1, 0, 0, 10, 10, WHITE);
+    CreateProcess("w1", 0, 0, 0, "Selector1");
+    Request("w1", Start);
+    Wait(5);
+    // Immediate restart of sole selecting worker (no Wait before re-entering select).
+    Request("w1", Start);
+    Wait(5);
+    CreateProcess("w2", 0, 0, 0, "Selector2");
+    Request("w2", Start);
+    Wait(5);
+    $hold1 = 1;
+    Request("w1", Start);
+    Wait(5);
+    $hold2 = 1;
+    Request("w2", Start);
+    $done = 1;
+}
+function Selector1() {
+    if ($hold1 == 1) {
+        Wait(10);
+    }
+    select {
+        case c: { $picked1 += 1; }
+    }
+}
+function Selector2() {
+    if ($hold2 == 1) {
+        Wait(10);
+    }
+    select {
+        case c: { $picked2 += 1; }
+    }
+}
+"#,
+    )?;
+    let concurrent_ctx = ScriptContext::load(&vfs, b"concurrent.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&concurrent_ctx, vfs);
+
+    // t = 0: w1 enters select; focus via keyboard with pointer_position == None.
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    assert_eq!(vm.navigate(b"DOWN"), None);
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"c".as_slice()));
+
+    // t = 5: Request("w1", Start) immediately restarts w1 back into select; stale keyboard focus
+    // must have been cleared by Start rather than surviving across the restart.
+    vm.advance_to(5)?;
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+
+    // t = 10: w2 also enters select in manager 0; hover choice c.
+    vm.advance_to(10)?;
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    vm.pointer(Some((5, 5)));
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"c".as_slice()));
+
+    // t = 15: Restarting w1 into Wait(10) must preserve focus while w2 is still selecting.
+    vm.advance_to(15)?;
+    run(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"c".as_slice()));
+
+    // t = 20: Restarting w2 leaves no selecting worker in manager 0 and clears focus.
+    vm.advance_to(20)?;
+    run(&mut vm)?;
+    assert!(!vm.waiting_for_choice());
+    assert_eq!(vm.scene().unwrap().focused_choice(), None);
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    Ok(())
 }

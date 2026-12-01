@@ -54,11 +54,7 @@ fn game_dir() -> PathBuf {
 }
 
 /// Advance the actual boot until it asks for input, without sleeping through logo waits.
-fn reach_menu(
-    vm: &mut Vm<'_>,
-    context: &ScriptContext,
-    mut gpu: Option<&mut Vulkan>,
-) -> Result<u64> {
+fn reach_menu(vm: &mut Vm, context: &ScriptContext, mut gpu: Option<&mut Vulkan>) -> Result<u64> {
     let mut now = 0;
     let mut checked_reveal = false;
     for _ in 0..10_000 {
@@ -94,7 +90,7 @@ fn reach_menu(
     bail!("title did not reach its menu within 10000 dispatches")
 }
 
-fn run_ready(vm: &mut Vm<'_>) -> Result<()> {
+fn run_ready(vm: &mut Vm) -> Result<()> {
     for _ in 0..2048 {
         if vm.step()?.is_none() {
             return Ok(());
@@ -103,7 +99,7 @@ fn run_ready(vm: &mut Vm<'_>) -> Result<()> {
     bail!("menu did not yield")
 }
 
-fn advance_menu_to(vm: &mut Vm<'_>, target: u64) -> Result<()> {
+fn advance_menu_to(vm: &mut Vm, target: u64) -> Result<()> {
     for _ in 0..2048 {
         let next = vm.next_deadline().unwrap_or(target).min(target);
         vm.advance_to(next)?;
@@ -115,7 +111,7 @@ fn advance_menu_to(vm: &mut Vm<'_>, target: u64) -> Result<()> {
     bail!("menu did not reach the input time")
 }
 
-fn next_in_frame(vm: &mut Vm<'_>, frame: FrameId) -> Result<Step> {
+fn next_in_frame(vm: &mut Vm, frame: FrameId) -> Result<Step> {
     for _ in 0..2048 {
         if let Some(step) = vm.step()? {
             if step.frame == frame {
@@ -131,7 +127,7 @@ fn next_in_frame(vm: &mut Vm<'_>, frame: FrameId) -> Result<Step> {
     bail!("script frame {frame:?} did not resume within 2048 dispatches")
 }
 
-fn action_at(vm: &mut Vm<'_>, frame: FrameId, pc: usize) -> Result<Action> {
+fn action_at(vm: &mut Vm, frame: FrameId, pc: usize) -> Result<Action> {
     for _ in 0..128 {
         let step = next_in_frame(vm, frame)?;
         if step.pc == pc {
@@ -141,7 +137,7 @@ fn action_at(vm: &mut Vm<'_>, frame: FrameId, pc: usize) -> Result<Action> {
     bail!("script frame {frame:?} did not reach byte {pc}")
 }
 
-fn reach_start_capture(vm: &mut Vm<'_>) -> Result<(FrameId, Vec<u8>)> {
+fn reach_start_capture(vm: &mut Vm) -> Result<(FrameId, Vec<u8>)> {
     let (frame, _) = vm.position().context("missing title process")?;
     assert_eq!(vm.frame(frame).name, b"TitleSelect");
     let selected = next_in_frame(vm, frame)?;
@@ -166,7 +162,7 @@ fn reach_start_capture(vm: &mut Vm<'_>) -> Result<(FrameId, Vec<u8>)> {
 }
 
 fn check_start_capture(
-    vm: &mut Vm<'_>,
+    vm: &mut Vm,
     context: &ScriptContext,
     reference: &StartCapture,
     confirmed_at: u64,
@@ -231,7 +227,7 @@ fn check_start_capture(
 }
 
 fn check_movie_transition(
-    vm: &mut Vm<'_>,
+    vm: &mut Vm,
     title: FrameId,
     reference: &StartCapture,
     started_at: u64,
@@ -315,7 +311,7 @@ fn check_movie_transition(
 }
 
 fn check_movie_midpoint(
-    scene: &Scene<'_>,
+    scene: &Scene,
     name: &[u8],
     reference: &StartCapture,
     mut gpu: Option<&mut Vulkan>,
@@ -345,17 +341,11 @@ fn check_movie_midpoint(
     let mut replay = MovieDecoder::open(movie.path(), false)?.context("missing replay movie")?;
     replay.sample(301, false)?;
     assert_eq!(replay.frame_pts_us(), 300_300);
-    let image = replay.surface();
-    layers[movie_layer].surface = Surface::Bgra {
-        pixels: &image.pixels,
-        width: image.width as u32,
-        height: image.height as u32,
-        stride: image.stride,
-    };
+    layers[movie_layer].surface = Surface::from_image(replay.surface());
     compare(&layers, reference.midpoint_pts9)
 }
 
-fn check_opening_handoff(vm: &mut Vm<'_>, boot: FrameId) -> Result<()> {
+fn check_opening_handoff(vm: &mut Vm, boot: FrameId) -> Result<()> {
     let deleted = action_at(vm, boot, 2418)?;
     assert!(
         matches!(deleted, Action::Command { name, args } if name == b"Delete" && args[0] == b"*")
@@ -436,7 +426,7 @@ fn rgb(pixel: &[u8]) -> [u8; 3] {
 fn native_idle_frame_mouse_highlight_and_start_case() -> Result<()> {
     let vfs = Vfs::mount(&game_dir())?;
     let ctx = ScriptContext::boot(&vfs)?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let mut gpu = Vulkan::new()?;
     let now = reach_menu(&mut vm, &ctx, Some(&mut gpu))?;
     let frame = gpu.compose(FRAME_CLEAR, &vm.scene().unwrap().layers())?;
@@ -503,7 +493,7 @@ fn native_idle_frame_mouse_highlight_and_start_case() -> Result<()> {
 fn native_keyboard_navigation_and_start_case_without_mouse_input() -> Result<()> {
     let vfs = Vfs::mount(&game_dir())?;
     let ctx = ScriptContext::boot(&vfs)?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let now = reach_menu(&mut vm, &ctx, None)?;
     assert_eq!(vm.scene().unwrap().focused_choice(), None);
     advance_menu_to(&mut vm, now + START_INPUT_DELAY_MS)?;
@@ -535,7 +525,7 @@ fn native_keyboard_navigation_and_start_case_without_mouse_input() -> Result<()>
 fn native_start_capture_during_a_title_flash() -> Result<()> {
     let vfs = Vfs::mount(&game_dir())?;
     let ctx = ScriptContext::boot(&vfs)?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     let now = reach_menu(&mut vm, &ctx, None)?;
     // Seed 3 takes the two 500 ms sweeps of the first mask. The 300 ms click fade
     // ends 271 ms into the second sweep at the x86 mask position (153, 5).

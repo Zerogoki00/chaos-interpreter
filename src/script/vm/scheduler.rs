@@ -1,12 +1,42 @@
 use super::select::Selection;
-use super::{Action, Activation, Chapter, FrameId, Vm};
-use crate::scene::{integer_token, ProcessEvent, Scene};
-use anyhow::{ensure, Context, Result};
+use super::{Activation, Chapter, FrameId, Vm};
+use crate::host::HostRequest;
+use crate::scene::{integer_token, ActionMask, ObjectId, ProcessEvent, Scene};
+use anyhow::{bail, ensure, Context, Result};
+use std::rc::Rc;
+
+/// Typed suspension condition returned by native commands that pause the calling process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaitKind {
+    Time {
+        ms: u64,
+    },
+    Key {
+        timeout_ms: Option<u64>,
+    },
+    Action {
+        manager: u64,
+        target: Vec<u8>,
+        mask: ActionMask,
+        timeout_ms: Option<u64>,
+    },
+}
+
+/// Typed control outcome returned by every native command execution path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+    Continue,
+    Wait(WaitKind),
+    LoadSave { slot: u32, delete_after: bool },
+    Reset,
+    Exit,
+}
 
 pub(super) struct Process {
-    object: Option<Vec<u8>>,
+    object_id: Option<ObjectId>,
+    prefix: Option<Rc<[u8]>>,
     entry: FrameId,
-    chapter: Chapter,
+    pub chapter: Chapter,
     pub stack: Vec<Activation>,
     paused: bool,
     pub wait: Option<Wait>,
@@ -14,10 +44,16 @@ pub(super) struct Process {
 }
 
 impl Process {
-    pub fn new(object: Option<Vec<u8>>, entry: FrameId, pc: usize, chapter: Chapter) -> Self {
-        let prefix = object.as_deref().map(Into::into);
+    pub fn new(
+        object_id: Option<ObjectId>,
+        prefix: Option<Rc<[u8]>>,
+        entry: FrameId,
+        pc: usize,
+        chapter: Chapter,
+    ) -> Self {
         Self {
-            object,
+            object_id,
+            prefix: prefix.clone(),
             entry,
             chapter,
             stack: vec![Activation::new(entry, pc, chapter, prefix)],
@@ -39,7 +75,7 @@ impl Process {
                 .any(|a| a.chapter == chapter && a.id == frame && a.pc < end)
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.stack.clear();
         self.initializing = false;
         self.paused = false;
@@ -49,7 +85,8 @@ impl Process {
     pub(super) fn retire_chapter(&mut self, chapter: Chapter) {
         if self.chapter == chapter {
             self.stop();
-            self.object = None;
+            self.object_id = None;
+            self.prefix = None;
         }
     }
 
@@ -80,42 +117,84 @@ pub(super) enum Wake {
     Action {
         manager: u64,
         target: Vec<u8>,
-        command: Vec<u8>,
+        mask: ActionMask,
         timeout: Option<u64>,
     },
 }
 
 impl Wake {
-    fn deadline(&self, now: u64, scene: &Scene<'_>) -> Option<u64> {
+    fn from_wait_kind(now: u64, kind: WaitKind) -> Self {
+        match kind {
+            WaitKind::Time { ms } => Self::Time(now.saturating_add(ms)),
+            WaitKind::Key { timeout_ms } => Self::Key(timeout_ms.map(|ms| now.saturating_add(ms))),
+            WaitKind::Action {
+                manager,
+                target,
+                mask,
+                timeout_ms,
+            } => Self::Action {
+                manager,
+                target,
+                mask,
+                timeout: timeout_ms.map(|ms| now.saturating_add(ms)),
+            },
+        }
+    }
+
+    fn deadline(&self, now: u64, scene: &Scene) -> Option<u64> {
         match self {
             Self::Time(end) => Some(*end),
             Self::Key(end) => *end,
             Self::Action {
                 manager,
                 target,
-                command,
+                mask,
                 timeout,
             } => {
-                let end = now.saturating_add(scene.action_left_in(*manager, target, command));
+                let end = now.saturating_add(scene.action_left_mask(Some(*manager), target, *mask));
                 Some(timeout.map_or(end, |limit| limit.min(end)))
             }
         }
     }
 }
 
-fn duration(value: &[u8]) -> u64 {
+pub(super) fn parse_duration(value: &[u8]) -> u64 {
     integer_token(value)
         .and_then(|ms| u64::try_from(ms).ok())
         .unwrap_or(0)
 }
 
-impl Vm<'_> {
+pub(super) fn inline_action_wait(
+    manager: u64,
+    target: &[u8],
+    mask: ActionMask,
+    wait: &[u8],
+) -> CommandOutcome {
+    let timeout_ms = if wait.eq_ignore_ascii_case(b"true") {
+        None
+    } else {
+        let limit = parse_duration(wait);
+        if limit == 0 {
+            return CommandOutcome::Continue;
+        }
+        Some(limit)
+    };
+    CommandOutcome::Wait(WaitKind::Action {
+        manager,
+        target: target.to_vec(),
+        mask,
+        timeout_ms,
+    })
+}
+
+impl Vm {
     /// Set the monotonic host clock in milliseconds and sample active scene actions.
     pub fn advance_to(&mut self, ms: u64) -> Result<()> {
         ensure!(ms >= self.now_ms, "guest clock cannot move backwards");
         self.now_ms = ms;
+        self.host.set_guest_time_ms(ms);
         if let Some(scene) = &mut self.scene {
-            scene.advance_to(ms)?;
+            scene.advance_to_with(ms, self.host.audio_mut())?;
         }
         self.wake_ready();
         Ok(())
@@ -133,6 +212,19 @@ impl Vm<'_> {
             .min()
     }
 
+    pub(super) fn choice_managers(&self) -> Vec<u64> {
+        let mut managers = Vec::new();
+        for process in self.processes.iter().filter(|p| !p.paused) {
+            if matches!(process.wait, Some(Wait::Choice(_))) {
+                let manager = process.stack.last().unwrap().chapter.instance;
+                if !managers.contains(&manager) {
+                    managers.push(manager);
+                }
+            }
+        }
+        managers
+    }
+
     pub fn waiting_for_choice(&self) -> bool {
         self.processes
             .iter()
@@ -141,18 +233,20 @@ impl Vm<'_> {
 
     pub fn pointer(&mut self, point: Option<(i32, i32)>) {
         self.pointer_position = point;
-        if self.waiting_for_choice() {
+        let managers = self.choice_managers();
+        if !managers.is_empty() {
             if let Some(scene) = &mut self.scene {
-                scene.pointer(point);
+                scene.pointer_in(&managers, point, self.host.audio_mut());
             }
         }
     }
 
     pub fn navigate(&mut self, direction: &[u8]) -> Option<(i32, i32)> {
-        let center = if self.waiting_for_choice() {
+        let managers = self.choice_managers();
+        let center = if !managers.is_empty() {
             self.scene
                 .as_mut()
-                .and_then(|scene| scene.navigate(direction))
+                .and_then(|scene| scene.navigate_in(&managers, direction, self.host.audio_mut()))
         } else {
             None
         };
@@ -173,8 +267,12 @@ impl Vm<'_> {
     }
 
     pub fn confirm(&mut self) {
-        if self.waiting_for_choice() {
-            if let Some((manager, name)) = self.scene.as_mut().and_then(Scene::confirm_owned_choice)
+        let managers = self.choice_managers();
+        if !managers.is_empty() {
+            if let Some((manager, name)) = self
+                .scene
+                .as_mut()
+                .and_then(|scene| scene.confirm_choice_in(&managers, self.host.audio_mut()))
             {
                 for process in self.processes.iter_mut().filter(|p| !p.paused) {
                     let Some(Wait::Choice(selection)) = process.wait else {
@@ -187,6 +285,10 @@ impl Vm<'_> {
                     top.pc = selection.body + 1;
                     top.selecting = Some((selection, name.clone()));
                     process.wait = None;
+                }
+                let active = self.choice_managers();
+                if let Some(scene) = &mut self.scene {
+                    scene.clear_inactive_focus(&active);
                 }
             }
         }
@@ -227,79 +329,72 @@ impl Vm<'_> {
         }
     }
 
-    pub(super) fn finish_command(&mut self, action: &Action, resume: usize) {
-        let on = match action {
-            Action::Command { name, args } if name == b"Wait" => {
-                Some(Wake::Time(self.now_ms.saturating_add(duration(&args[0]))))
+    pub(super) fn apply_outcome(&mut self, outcome: CommandOutcome, resume: usize) -> Result<()> {
+        match outcome {
+            CommandOutcome::Continue => {
+                self.processes[self.running].stack.last_mut().unwrap().pc = resume;
             }
-            Action::Command { name, args } if name == b"WaitKey" => {
-                // A numeric zero polls immediately; an omitted or nonnumeric
-                // operand passes INFINITE to the original Win32 key wait.
-                let end = integer_token(&args[0])
-                    .filter(|&n| n != -1)
-                    .map(|n| self.now_ms.saturating_add(u64::from(n as u32)));
-                Some(Wake::Key(end))
+            CommandOutcome::Wait(kind) => {
+                let on = Wake::from_wait_kind(self.now_ms, kind);
+                let keep_waiting = on
+                    .deadline(self.now_ms, self.scene.as_ref().unwrap())
+                    .is_none_or(|t| t > self.now_ms);
+                let process = &mut self.processes[self.running];
+                if keep_waiting {
+                    process.wait = Some(Wait::Call { resume, on });
+                } else {
+                    process.stack.last_mut().unwrap().pc = resume;
+                }
             }
-            Action::Command { name, args }
-                if matches!(name.as_slice(), b"Move" | b"Zoom" | b"DrawTransition") =>
-            {
-                self.action_wait(&args[0], name, args.last().unwrap())
+            CommandOutcome::LoadSave { slot, delete_after } => {
+                bail!("LoadSave(slot={slot}, delete_after={delete_after}) is pending");
             }
-            Action::Fade(args) => self.action_wait(
-                &args.target,
-                b"Fade",
-                args.wait.as_deref().unwrap_or_default(),
-            ),
-            _ => None,
-        };
-        let process = &mut self.processes[self.running];
-        if let Some(on) = on.filter(|w| {
-            w.deadline(self.now_ms, self.scene.as_ref().unwrap())
-                .is_none_or(|t| t > self.now_ms)
-        }) {
-            process.wait = Some(Wait::Call { resume, on });
-        } else {
-            process.stack.last_mut().unwrap().pc = resume;
+            CommandOutcome::Reset => {
+                self.host.on_request(HostRequest::Reset);
+                self.halt();
+            }
+            CommandOutcome::Exit => {
+                self.host.on_request(HostRequest::Exit);
+                self.halt();
+            }
         }
+        Ok(())
     }
 
-    fn action_wait(&self, target: &[u8], command: &[u8], wait: &[u8]) -> Option<Wake> {
-        let timeout = if wait.eq_ignore_ascii_case(b"true") {
-            None
-        } else {
-            let limit = duration(wait);
-            if limit == 0 {
-                return None;
-            }
-            Some(self.now_ms.saturating_add(limit))
-        };
-        Some(Wake::Action {
-            manager: self.processes[self.running]
-                .stack
-                .last()
-                .unwrap()
-                .chapter
-                .instance,
-            target: target.into(),
-            command: command.into(),
-            timeout,
-        })
+    fn halt(&mut self) {
+        for process in &mut self.processes {
+            process.stop();
+        }
+        if let Some(scene) = &mut self.scene {
+            scene.clear_inactive_focus(&[]);
+        }
     }
 
     pub(super) fn apply_process_events(&mut self) -> Result<()> {
         let Some(scene) = &mut self.scene else {
             return Ok(());
         };
-        for (manager, event) in scene.take_owned_events() {
+        let mut cleared_wait = false;
+        for event in scene.take_process_events() {
             match event {
-                ProcessEvent::Create { object, function } => {
-                    let chapter = self.processes[self.running].stack.last().unwrap().chapter;
-                    let id = self
+                ProcessEvent::Create {
+                    id,
+                    manager,
+                    object,
+                    function,
+                } => {
+                    let chapter = self.processes[self.running]
+                        .stack
+                        .last()
+                        .map_or(self.processes[self.running].chapter, |a| a.chapter);
+                    debug_assert_eq!(chapter.instance, manager);
+                    let entry = self
                         .sources
                         .process_frame(chapter, &function)
                         .context("missing registered process entry")?;
-                    let frame = &self.sources.files[id.slot].frames[id.frame];
-                    let mut worker = Process::new(Some(object.clone()), id, frame.body, chapter);
+                    let frame = &self.sources.files[entry.slot].frames[entry.frame];
+                    let mut worker =
+                        Process::new(Some(id), Some(Rc::from(object)), entry, frame.body, chapter);
                     worker.initializing = frame.begin != frame.body;
                     if !worker.initializing {
                         worker.wait = Some(Wait::Start);
@@ -307,19 +402,13 @@ impl Vm<'_> {
                     // One native frame has one worker thread. Rebinding a function
                     // retires its previous stack and timers, even under another name.
                     for i in 1..self.processes.len() {
-                        let old = &mut self.processes[i];
+                        let old = &self.processes[i];
                         if old.chapter == chapter
-                            && old.object.is_some()
-                            && (old.object.as_deref() == Some(&object) || old.entry == id)
+                            && old.object_id.is_some()
+                            && (old.object_id == Some(id) || old.entry == entry)
                         {
-                            old.stop();
-                            old.object = None;
-                            for parent in &mut self.processes {
-                                if matches!(parent.wait, Some(Wait::Initializer(child)) if child == i)
-                                {
-                                    parent.wait = None;
-                                }
-                            }
+                            self.retire_worker(i);
+                            cleared_wait = true;
                         }
                     }
                     let i = if let Some(i) = self
@@ -327,7 +416,7 @@ impl Vm<'_> {
                         .iter()
                         .enumerate()
                         .skip(1)
-                        .find_map(|(i, p)| p.object.is_none().then_some(i))
+                        .find_map(|(i, p)| p.object_id.is_none().then_some(i))
                     {
                         self.processes[i] = worker;
                         i
@@ -335,50 +424,76 @@ impl Vm<'_> {
                         self.processes.push(worker);
                         self.processes.len() - 1
                     };
-                    if self.processes[i].initializing && self.running != i {
+                    if self.processes[i].initializing
+                        && self.running != i
+                        && !self.processes[self.running].stack.is_empty()
+                    {
                         self.processes[self.running].wait = Some(Wait::Initializer(i));
                     }
                 }
-                ProcessEvent::Start { object, function } => {
-                    let Some(i) = self.worker(manager, &object) else {
+                ProcessEvent::Start { id } => {
+                    let Some(i) = self.worker(id) else {
                         continue;
                     };
                     let p = &mut self.processes[i];
                     let frame = &self.sources.files[p.entry.slot].frames[p.entry.frame];
-                    ensure!(frame.name == function, "process entry changed before start");
                     p.stack = vec![Activation::new(
                         p.entry,
                         frame.begin,
                         p.chapter,
-                        p.object.as_deref().map(Into::into),
+                        p.prefix.clone(),
                     )];
                     p.initializing = false;
                     p.paused = false;
                     p.wait = None;
+                    cleared_wait = true;
                 }
-                ProcessEvent::Stop { object } => {
-                    if let Some(i) = self.worker(manager, &object) {
+                ProcessEvent::Stop { id } => {
+                    if let Some(i) = self.worker(id) {
                         self.processes[i].stop();
+                        cleared_wait = true;
                     }
                 }
-                ProcessEvent::Pause { object } => {
-                    if let Some(i) = self.worker(manager, &object) {
+                ProcessEvent::Delete { id } => {
+                    if let Some(i) = self.worker(id) {
+                        self.retire_worker(i);
+                        cleared_wait = true;
+                    }
+                }
+                ProcessEvent::Pause { id } => {
+                    if let Some(i) = self.worker(id) {
                         self.processes[i].paused = true;
+                        cleared_wait = true;
                     }
                 }
-                ProcessEvent::Resume { object } => {
-                    if let Some(i) = self.worker(manager, &object) {
+                ProcessEvent::Resume { id } => {
+                    if let Some(i) = self.worker(id) {
                         self.processes[i].paused = false;
                     }
                 }
             }
         }
+        if cleared_wait {
+            let managers = self.choice_managers();
+            if let Some(scene) = &mut self.scene {
+                scene.clear_inactive_focus(&managers);
+            }
+        }
         Ok(())
     }
 
-    fn worker(&self, manager: u64, object: &[u8]) -> Option<usize> {
-        self.processes
-            .iter()
-            .position(|p| p.chapter.instance == manager && p.object.as_deref() == Some(object))
+    fn retire_worker(&mut self, i: usize) {
+        self.processes[i].stop();
+        self.processes[i].object_id = None;
+        self.processes[i].prefix = None;
+        for parent in &mut self.processes {
+            if matches!(parent.wait, Some(Wait::Initializer(child)) if child == i) {
+                parent.wait = None;
+            }
+        }
+    }
+
+    fn worker(&self, id: ObjectId) -> Option<usize> {
+        self.processes.iter().position(|p| p.object_id == Some(id))
     }
 }

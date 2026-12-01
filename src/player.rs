@@ -1,10 +1,83 @@
 use anyhow::Result;
+use nss_emulator::host::{Host, HostRequest, WallDateTime};
 use nss_emulator::script::vm::{Action, Step, Vm};
 use nss_emulator::script::ScriptContext;
+use nss_emulator::sound::{AudioBackend, NullAudio};
 use nss_emulator::vfs::{display_bytes, Vfs};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Interactive host supplying real wall/monotonic clocks and request forwarding for `play()`.
+struct PlayerHost {
+    started: Instant,
+    audio: NullAudio,
+    requests: Rc<RefCell<Vec<HostRequest>>>,
+}
+
+impl PlayerHost {
+    fn new(requests: Rc<RefCell<Vec<HostRequest>>>) -> Self {
+        Self {
+            started: Instant::now(),
+            audio: NullAudio,
+            requests,
+        }
+    }
+}
+
+impl Host for PlayerHost {
+    fn wall_datetime(&self) -> WallDateTime {
+        WallDateTime::from_unix_secs(self.unix_time_secs())
+    }
+
+    fn unix_time_secs(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64)
+    }
+
+    fn milli_time_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn audio(&self) -> &dyn AudioBackend {
+        &self.audio
+    }
+
+    fn audio_mut(&mut self) -> &mut dyn AudioBackend {
+        &mut self.audio
+    }
+
+    fn on_request(&mut self, request: HostRequest) {
+        self.requests.borrow_mut().push(request);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostAction {
+    Continue,
+    Reset,
+    Exit,
+}
+
+fn handle_host_requests(requests: &Rc<RefCell<Vec<HostRequest>>>, trace: bool) -> HostAction {
+    let mut action = HostAction::Continue;
+    for request in requests.borrow_mut().drain(..) {
+        if trace {
+            println!("host request: {request:?}");
+        }
+        match request {
+            HostRequest::Exit => action = HostAction::Exit,
+            HostRequest::Reset if action != HostAction::Exit => action = HostAction::Reset,
+            _ => {}
+        }
+    }
+    action
+}
 
 /// Execute complete guest statements until the scheduler suspends or the caller's budget expires.
-fn execute_ready(vm: &mut Vm<'_>, budget: usize, trace: bool) -> Result<usize> {
+fn execute_ready(vm: &mut Vm, budget: usize, trace: bool) -> Result<usize> {
     for completed in 0..budget {
         let Some(step) = vm.step()? else {
             return Ok(completed);
@@ -16,7 +89,7 @@ fn execute_ready(vm: &mut Vm<'_>, budget: usize, trace: bool) -> Result<usize> {
     Ok(budget)
 }
 
-fn print_position(vm: &Vm<'_>, reason: &str) {
+fn print_position(vm: &Vm, reason: &str) {
     if let Some((frame, pc)) = vm.position() {
         println!(
             "{reason} in {} / {} at byte {pc}.",
@@ -28,7 +101,7 @@ fn print_position(vm: &Vm<'_>, reason: &str) {
     }
 }
 
-pub fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Result<()> {
+pub fn run(context: &ScriptContext, vfs: Arc<Vfs>, limit: usize, trace: bool) -> Result<()> {
     let mut vm = Vm::with_vfs(context, vfs);
     let mut remaining = limit;
     while remaining > 0 {
@@ -51,10 +124,54 @@ pub fn run(context: &ScriptContext, vfs: &Vfs, limit: usize, trace: bool) -> Res
 }
 
 #[cfg(target_os = "linux")]
-pub fn play(context: &ScriptContext, vfs: &Vfs, trace: bool) -> Result<()> {
+fn deliver_frame_input(
+    vm: &mut Vm,
+    elapsed_ms: u64,
+    events: &[nss_emulator::window::InputEvent],
+    mut budget: usize,
+    trace: bool,
+    mut warp: impl FnMut((i32, i32)) -> Result<()>,
+) -> Result<bool> {
+    use nss_emulator::window::{InputEvent, WindowKey};
+
+    if events.contains(&InputEvent::Quit) {
+        return Ok(false);
+    }
+    vm.advance_to(elapsed_ms)?;
+    budget -= execute_ready(vm, budget, trace)?;
+    for &event in events {
+        match event {
+            InputEvent::Quit => return Ok(false),
+            InputEvent::PointerMoved(point) => vm.pointer(point),
+            InputEvent::PointerPressed(point) => vm.click(point),
+            InputEvent::KeyPressed(key) => match key {
+                WindowKey::Up | WindowKey::Down | WindowKey::Left | WindowKey::Right => {
+                    let direction: &[u8] = match key {
+                        WindowKey::Up => b"UP",
+                        WindowKey::Down => b"DOWN",
+                        WindowKey::Left => b"LEFT",
+                        _ => b"RIGHT",
+                    };
+                    if let Some(point) = vm.navigate(direction) {
+                        warp(point)?;
+                    }
+                }
+                WindowKey::Confirm => vm.confirm(),
+                WindowKey::Other => vm.key_pressed(),
+            },
+        }
+        if budget > 0 {
+            budget -= execute_ready(vm, budget, trace)?;
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, trace: bool) -> Result<()> {
     use nss_emulator::render::{Vulkan, FRAME_CLEAR};
-    use nss_emulator::window::{GameWindow, InputEvent, WindowKey};
-    use std::time::{Duration, Instant};
+    use nss_emulator::window::GameWindow;
+    use std::time::Duration;
 
     let mut gpu = Vulkan::new()?;
     let mut window = GameWindow::new("NSS emulator")?;
@@ -63,35 +180,38 @@ pub fn play(context: &ScriptContext, vfs: &Vfs, trace: bool) -> Result<()> {
         gpu.device_name(),
         window.device_name()
     );
-    let mut vm = Vm::with_vfs(context, vfs);
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let mut vm = Vm::with_host(
+        context,
+        Arc::clone(&vfs),
+        Box::new(PlayerHost::new(Rc::clone(&requests))),
+    );
     loop {
         let frame_start = Instant::now();
         let input = window.poll_input()?;
-        vm.advance_to(input.elapsed.as_millis() as u64)?;
-        for event in input.events {
-            match event {
-                InputEvent::Quit => return Ok(()),
-                InputEvent::PointerMoved(point) => vm.pointer(point),
-                InputEvent::PointerPressed(point) => vm.click(point),
-                InputEvent::KeyPressed(key) => match key {
-                    WindowKey::Up | WindowKey::Down | WindowKey::Left | WindowKey::Right => {
-                        let direction: &[u8] = match key {
-                            WindowKey::Up => b"UP",
-                            WindowKey::Down => b"DOWN",
-                            WindowKey::Left => b"LEFT",
-                            _ => b"RIGHT",
-                        };
-                        if let Some(point) = vm.navigate(direction) {
-                            window.warp_pointer(point)?;
-                        }
-                    }
-                    WindowKey::Confirm => vm.confirm(),
-                    WindowKey::Other => vm.key_pressed(),
-                },
+        // Keep pumping the window even when the guest enters a loop with no waits.
+        if !deliver_frame_input(
+            &mut vm,
+            input.elapsed.as_millis() as u64,
+            &input.events,
+            512,
+            trace,
+            |point| window.warp_pointer(point),
+        )? {
+            return Ok(());
+        }
+        match handle_host_requests(&requests, trace) {
+            HostAction::Continue => {}
+            HostAction::Exit => return Ok(()),
+            HostAction::Reset => {
+                vm = Vm::with_host(
+                    context,
+                    Arc::clone(&vfs),
+                    Box::new(PlayerHost::new(Rc::clone(&requests))),
+                );
+                continue;
             }
         }
-        // Keep pumping the window even when the guest enters a loop with no waits.
-        execute_ready(&mut vm, 512, trace)?;
         if vm.position().is_none() {
             println!("NSS execution complete.");
             return Ok(());
@@ -102,7 +222,11 @@ pub fn play(context: &ScriptContext, vfs: &Vfs, trace: bool) -> Result<()> {
     }
 }
 
-fn trace_step(vm: &Vm<'_>, step: Step) {
+fn trace_step(vm: &Vm, step: Step) {
+    println!("{}", format_step(vm, step));
+}
+
+fn format_step(vm: &Vm, step: Step) -> String {
     let name = display_bytes(&vm.frame(step.frame).name);
     let path = display_bytes(&vm.file(step.frame).path);
     let effect = match step.action {
@@ -162,7 +286,7 @@ fn trace_step(vm: &Vm<'_>, step: Step) {
             category,
             path,
         } => {
-            let source = match vm.sounds().and_then(|sounds| sounds.get(&name)) {
+            let source = match vm.last_step_sound(&name) {
                 Some(sound) => sound
                     .asset
                     .as_ref()
@@ -209,5 +333,248 @@ fn trace_step(vm: &Vm<'_>, step: Step) {
             )
         }
     };
-    println!("{path} / {name} @{}  {effect}", step.pc);
+    format!("{path} / {name} @{}  {effect}", step.pc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nss_emulator::script::vm::Value;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deliver_frame_input_steps_between_events_in_the_same_frame() -> Result<()> {
+        use nss_emulator::window::{InputEvent, WindowKey};
+
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("test.nss"),
+            br#"
+chapter main {
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 1, 0, 0, 8, 8, WHITE);
+    WaitKey();
+    $first = 1;
+    WaitKey();
+    $second = 1;
+    select {
+        case a: { $picked = 1; }
+    }
+}
+"#,
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+        let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+
+        let keep_running = deliver_frame_input(
+            &mut vm,
+            0,
+            &[
+                InputEvent::KeyPressed(WindowKey::Other),
+                InputEvent::KeyPressed(WindowKey::Other),
+                InputEvent::PointerPressed(Some((2, 2))),
+            ],
+            512,
+            false,
+            |_| Ok(()),
+        )?;
+        assert!(keep_running);
+        assert_eq!(vm.variables.get(b"$first"), Some(&Value::Number(1.0)));
+        assert_eq!(vm.variables.get(b"$second"), Some(&Value::Number(1.0)));
+        assert_eq!(vm.variables.get(b"$picked"), Some(&Value::Number(1.0)));
+        assert!(vm.position().is_none());
+
+        let keep_running =
+            deliver_frame_input(&mut vm, 0, &[InputEvent::Quit], 512, false, |_| Ok(()))?;
+        assert!(!keep_running);
+
+        // Quit anywhere in the frame exits cleanly without advancing guest time, executing
+        // pending statements, or firing earlier same-frame events (e.g. moving toward close).
+        fs::write(
+            dir.path().join("pending.nss"),
+            b"\nchapter main { ClearBacklog(); }\n",
+        )?;
+        let pending_ctx = ScriptContext::load(&vfs, b"pending.nss", b"main")?;
+        let mut pending_vm = Vm::with_vfs(&pending_ctx, Arc::clone(&vfs));
+        let initial_pc = pending_vm.position();
+        let keep_running =
+            deliver_frame_input(&mut pending_vm, 0, &[InputEvent::Quit], 512, false, |_| {
+                Ok(())
+            })?;
+        assert!(!keep_running);
+        assert_eq!(pending_vm.position(), initial_pc);
+
+        let keep_running = deliver_frame_input(
+            &mut pending_vm,
+            100,
+            &[
+                InputEvent::PointerMoved(Some((2, 2))),
+                InputEvent::PointerMoved(None),
+                InputEvent::Quit,
+            ],
+            512,
+            false,
+            |_| Ok(()),
+        )?;
+        assert!(!keep_running);
+        assert_eq!(pending_vm.position(), initial_pc);
+
+        // With active timed actions and waits, a frame containing Quit does not advance the clock.
+        fs::write(
+            dir.path().join("timed.nss"),
+            br#"
+chapter main {
+    CreateColor("box", 1, 0, 0, 8, 8, WHITE);
+    Fade("box", 100, 0, null, false);
+    Wait(50);
+    ClearBacklog();
+}
+"#,
+        )?;
+        let timed_ctx = ScriptContext::load(&vfs, b"timed.nss", b"main")?;
+        let mut timed_vm = Vm::with_vfs(&timed_ctx, Arc::clone(&vfs));
+        assert!(deliver_frame_input(
+            &mut timed_vm,
+            0,
+            &[],
+            512,
+            false,
+            |_| Ok(())
+        )?);
+        assert_eq!(timed_vm.next_deadline(), Some(50));
+        assert_eq!(
+            timed_vm.scene().unwrap().rectangle(b"box").unwrap().opacity,
+            255
+        );
+        let keep_running = deliver_frame_input(
+            &mut timed_vm,
+            100,
+            &[InputEvent::PointerMoved(Some((2, 2))), InputEvent::Quit],
+            512,
+            false,
+            |_| Ok(()),
+        )?;
+        assert!(!keep_running);
+        assert_eq!(timed_vm.next_deadline(), Some(50));
+        assert_eq!(
+            timed_vm.scene().unwrap().rectangle(b"box").unwrap().opacity,
+            255
+        );
+
+        // Key/click events followed by Quit in the same frame neither confirm choices,
+        // warp the pointer, nor mutate focus.
+        fs::write(
+            dir.path().join("nav.nss"),
+            br#"
+chapter main {
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 1, 0, 0, 8, 8, WHITE);
+    CreateChoice("b");
+    CreateColor("b/MouseUsual/hit", 1, 20, 0, 8, 8, WHITE);
+    SetNextFocus("a/MouseUsual/hit", "b/MouseUsual/hit", DOWN);
+    select {
+        case a: { $picked = 1; }
+        case b: { $picked = 2; }
+    }
+}
+"#,
+        )?;
+        let nav_ctx = ScriptContext::load(&vfs, b"nav.nss", b"main")?;
+        let mut nav_vm = Vm::with_vfs(&nav_ctx, vfs);
+        let keep_running = deliver_frame_input(&mut nav_vm, 0, &[], 512, false, |_| Ok(()))?;
+        assert!(keep_running);
+        assert!(nav_vm.waiting_for_choice());
+        let mut warped = false;
+        let keep_running = deliver_frame_input(
+            &mut nav_vm,
+            16,
+            &[
+                InputEvent::PointerPressed(Some((2, 2))),
+                InputEvent::KeyPressed(WindowKey::Down),
+                InputEvent::Quit,
+            ],
+            512,
+            false,
+            |_| {
+                warped = true;
+                Ok(())
+            },
+        )?;
+        assert!(!keep_running);
+        assert!(!warped);
+        assert!(nav_vm.waiting_for_choice());
+        assert_eq!(nav_vm.variables.get(b"$picked"), None);
+        assert_eq!(nav_vm.scene().unwrap().focused_choice(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn format_step_reports_create_sound_in_the_executing_chapter_manager() -> Result<()> {
+        let dir = tempdir()?;
+        fs::write(dir.path().join("root.wav"), b"root")?;
+        fs::write(dir.path().join("child.wav"), b"child")?;
+        fs::write(
+            dir.path().join("root.nss"),
+            br#"
+chapter main {
+    CreateSound("bgm", BGM, "root");
+    CreateSound("only_root", BGM, "root");
+    call_chapter child.nss;
+}
+"#,
+        )?;
+        fs::write(
+            dir.path().join("child.nss"),
+            br#"
+chapter main {
+    CreateSound("bgm", BGM, "child");
+    CreateSound("only_root", BGM, "missing");
+}
+"#,
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+        let mut vm = Vm::with_vfs(&ctx, vfs);
+        let mut lines = Vec::new();
+        while let Some(step) = vm.step()? {
+            if matches!(step.action, Action::CreateSound { .. }) {
+                lines.push(format_step(&vm, step));
+            }
+        }
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("root.wav"), "{}", lines[0]);
+        assert!(lines[1].contains("root.wav"), "{}", lines[1]);
+        assert!(lines[2].contains("child.wav"), "{}", lines[2]);
+        assert!(
+            lines[3].contains("object source: no object"),
+            "{}",
+            lines[3]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn player_host_provides_wall_clocks_and_handles_requests() {
+        let queue = Rc::new(RefCell::new(Vec::new()));
+        let mut host = PlayerHost::new(Rc::clone(&queue));
+        assert!(host.unix_time_secs() > 1_577_836_800);
+        assert!(host.wall_datetime().year >= 2020);
+        assert!(host.milli_time_ms() < 60_000);
+        assert!(host.display_profile().direct3d_hal);
+
+        host.on_request(HostRequest::SetFullscreen(true));
+        host.on_request(HostRequest::SetCursorVisible(false));
+        assert_eq!(handle_host_requests(&queue, false), HostAction::Continue);
+        assert!(queue.borrow().is_empty());
+
+        host.on_request(HostRequest::Reset);
+        assert_eq!(handle_host_requests(&queue, false), HostAction::Reset);
+
+        host.on_request(HostRequest::Reset);
+        host.on_request(HostRequest::Exit);
+        assert_eq!(handle_host_requests(&queue, false), HostAction::Exit);
+    }
 }

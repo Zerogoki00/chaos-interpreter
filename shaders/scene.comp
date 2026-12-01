@@ -7,22 +7,45 @@ const uint width = 800u;
 const uint height = 600u;
 const uint recordWords = 21u;
 
-layout(std430, set = 0, binding = 0) buffer Scene {
+layout(std430, set = 0, binding = 0) buffer Output {
+    uint frame[800 * 600];
+    uint rowCarry[600 * 4];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer FrameData {
     uint clear;
     uint layerCount;
-    uint frame[800 * 600];
     uint data[];
 };
 
-layout(push_constant) uniform Pass { uint first; uint end; uint ordered; } pass;
+layout(std430, set = 0, binding = 2) readonly buffer SurfacePool {
+    uint surfacePool[];
+};
+
+// kind: 0 = pixel-parallel range [first, end),
+//       1 = orderedMask row reduce,
+//       2 = orderedMask row prefix scan,
+//       3 = orderedMask row apply.
+layout(push_constant) uniform Pass {
+    uint first;
+    uint end;
+    uint kind;
+} pass;
 
 uvec4 words4(uint p) {
-    return uvec4(data[p], data[p+1], data[p+2], data[p+3]);
+    return uvec4(data[p], data[p + 1u], data[p + 2u], data[p + 3u]);
 }
 
-// A surface descriptor contains a solid color or image offset, X/Y map offsets and kind.
+// A surface descriptor contains a solid color or image word offset, X/Y map offsets and kind:
+// 0 = solid color, 1 = ephemeral image in FrameData, 2 = absent, 3 = persistent image in SurfacePool.
 uint sampleSurface(uvec4 s, uvec2 p) {
-    return s.w == 1u ? data[s.x + data[s.y + p.x] + data[s.z + p.y]] : s.x;
+    if (s.w == 1u) {
+        return data[s.x + data[s.y + p.x] + data[s.z + p.y]];
+    }
+    if (s.w == 3u) {
+        return surfacePool[s.x + data[s.y + p.x] + data[s.z + p.y]];
+    }
+    return s.x;
 }
 
 uint sampleMask(uvec4 s, uvec2 p) {
@@ -40,80 +63,211 @@ uint applyEffects(PixelCase pixel, ivec4 weight) {
     return packBGRA(clamp(pixel.mode == 2u ? dst + scaled : dst - scaled, ivec4(0), ivec4(255)));
 }
 
-// The unscaled opaque Add/Sub blitter at 0x4167a9 reuses its two-lane MM0 value
-// on a white mask pair. Walk only this exceptional draw in native scanline order.
-void orderedMask(uint r) {
+uint applyCarry(uint carryWord, bool reset, uint valWord, uint mode) {
+    if (reset) {
+        return valWord;
+    }
+    ivec4 c = unpackBGRA(carryWord);
+    ivec4 v = unpackBGRA(valWord);
+    return packBGRA(mode == 2u ? min(c + v, ivec4(255)) : max(c - v, ivec4(0)));
+}
+
+// The unscaled opaque Add/Sub blitter at 0x4167a9 reuses its two-lane MM0 value on a
+// white mask pair. Each scanline's net carry effect is an associative per-channel transform
+// (reset, val_or_delta), evaluated in three row-parallel passes so no single thread walks
+// all 480,000 pixels.
+void orderedMaskReduce(uint r, uint row) {
     uvec4 bounds = words4(r);
-    uvec4 source = words4(r+4u), mask = words4(r+8u);
-    uint mode = data[r+16u];
-    uvec2 carry = uvec2(0u);
-    for (uint y = bounds.y; y < bounds.w; y++) {
-        for (uint x = bounds.x; x < bounds.z; x += 2u) {
-            bool paired = x+1u < bounds.z;
-            uvec2 p = uvec2(x,y)-bounds.xy;
-            uint a = sampleMask(mask,p);
-            uint b = paired ? sampleMask(mask,p+uvec2(1,0)) : 0u;
-            if (paired && ((a|b)&0xffffffu)==0u) { continue; }
-            bool white = paired && ((a&b)&0xffffffu)==0xffffffu;
-            for(uint lane=0u; lane<(paired?2u:1u); lane++) {
-                uint i = y*width+x+lane;
-                uint src = sampleSurface(source,p+uvec2(lane,0));
-                uint dest = white ? carry[lane] : frame[i];
-                ivec4 weight = white ? ivec4(256) : unpackBGRA(lane==0u?a:b);
-                carry[lane]=applyEffects(PixelCase(mode,255u,0u,src,0u,uint(paired),dest,0u),weight);
-                frame[i] = carry[lane];
+    uvec4 source = words4(r + 4u);
+    uvec4 mask = words4(r + 8u);
+    uint mode = data[r + 16u];
+    uint y = bounds.y + row;
+    bool reset0 = false;
+    bool reset1 = false;
+    ivec4 val0 = ivec4(0);
+    ivec4 val1 = ivec4(0);
+    for (uint x = bounds.x; x < bounds.z; x += 2u) {
+        bool paired = x + 1u < bounds.z;
+        uvec2 p = uvec2(x - bounds.x, row);
+        uint a = sampleMask(mask, p);
+        uint b = paired ? sampleMask(mask, p + uvec2(1u, 0u)) : 0u;
+        if (paired && ((a | b) & 0xffffffu) == 0u) {
+            continue;
+        }
+        bool white = paired && ((a & b) & 0xffffffu) == 0xffffffu;
+        if (white) {
+            ivec4 s0 = unpackBGRA(sampleSurface(source, p));
+            ivec4 s1 = unpackBGRA(sampleSurface(source, p + uvec2(1u, 0u)));
+            // Combining two deltas always saturating-adds them for both Add and Subtract:
+            // max(max(c - d1, 0) - d2, 0) == max(c - min(d1 + d2, 255), 0).
+            if (reset0) {
+                val0 = mode == 2u ? min(val0 + s0, ivec4(255)) : max(val0 - s0, ivec4(0));
+            } else {
+                val0 = min(val0 + s0, ivec4(255));
             }
-            if(!paired){ carry.y=0u; }
+            if (reset1) {
+                val1 = mode == 2u ? min(val1 + s1, ivec4(255)) : max(val1 - s1, ivec4(0));
+            } else {
+                val1 = min(val1 + s1, ivec4(255));
+            }
+        } else {
+            uint i0 = y * width + x;
+            uint src0 = sampleSurface(source, p);
+            uint blended0 = applyEffects(
+                PixelCase(mode, 255u, 0u, src0, 0u, uint(paired), frame[i0], 0u),
+                unpackBGRA(a)
+            );
+            reset0 = true;
+            val0 = unpackBGRA(blended0);
+            if (paired) {
+                uint i1 = i0 + 1u;
+                uint src1 = sampleSurface(source, p + uvec2(1u, 0u));
+                uint blended1 = applyEffects(
+                    PixelCase(mode, 255u, 0u, src1, 0u, 1u, frame[i1], 0u),
+                    unpackBGRA(b)
+                );
+                reset1 = true;
+                val1 = unpackBGRA(blended1);
+            } else {
+                reset1 = true;
+                val1 = ivec4(0);
+            }
+        }
+    }
+    uint base = row * 4u;
+    rowCarry[base] = uint(reset0);
+    rowCarry[base + 1u] = packBGRA(val0);
+    rowCarry[base + 2u] = uint(reset1);
+    rowCarry[base + 3u] = packBGRA(val1);
+}
+
+void orderedMaskScan(uint r) {
+    uvec4 bounds = words4(r);
+    uint mode = data[r + 16u];
+    uint rows = bounds.w - bounds.y;
+    uvec2 carry = uvec2(0u);
+    for (uint row = 0u; row < rows; row++) {
+        uint base = row * 4u;
+        bool r0 = rowCarry[base] != 0u;
+        uint v0 = rowCarry[base + 1u];
+        bool r1 = rowCarry[base + 2u] != 0u;
+        uint v1 = rowCarry[base + 3u];
+        rowCarry[base] = carry.x;
+        rowCarry[base + 1u] = carry.y;
+        carry.x = applyCarry(carry.x, r0, v0, mode);
+        carry.y = applyCarry(carry.y, r1, v1, mode);
+    }
+}
+
+void orderedMaskApply(uint r, uint row) {
+    uvec4 bounds = words4(r);
+    uvec4 source = words4(r + 4u);
+    uvec4 mask = words4(r + 8u);
+    uint mode = data[r + 16u];
+    uint y = bounds.y + row;
+    uint base = row * 4u;
+    uvec2 carry = uvec2(rowCarry[base], rowCarry[base + 1u]);
+    for (uint x = bounds.x; x < bounds.z; x += 2u) {
+        bool paired = x + 1u < bounds.z;
+        uvec2 p = uvec2(x - bounds.x, row);
+        uint a = sampleMask(mask, p);
+        uint b = paired ? sampleMask(mask, p + uvec2(1u, 0u)) : 0u;
+        if (paired && ((a | b) & 0xffffffu) == 0u) {
+            continue;
+        }
+        bool white = paired && ((a & b) & 0xffffffu) == 0xffffffu;
+        for (uint lane = 0u; lane < (paired ? 2u : 1u); lane++) {
+            uint i = y * width + x + lane;
+            uint src = sampleSurface(source, p + uvec2(lane, 0u));
+            uint dest = white ? carry[lane] : frame[i];
+            ivec4 weight = white ? ivec4(256) : unpackBGRA(lane == 0u ? a : b);
+            carry[lane] = applyEffects(
+                PixelCase(mode, 255u, 0u, src, 0u, uint(paired), dest, 0u),
+                weight
+            );
+            frame[i] = carry[lane];
+        }
+        if (!paired) {
+            carry.y = 0u;
         }
     }
 }
 
 void main() {
-    uvec2 screen = gl_GlobalInvocationID.xy;
-    if (pass.ordered != 0u) {
-        if (all(equal(screen,uvec2(0u)))) { orderedMask(pass.first * recordWords); }
+    if (pass.kind != 0u) {
+        uint r = pass.first * recordWords;
+        if (pass.kind == 2u) {
+            if (gl_WorkGroupID.x == 0u && gl_LocalInvocationIndex == 0u) {
+                orderedMaskScan(r);
+            }
+            return;
+        }
+        uint row = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+        uvec4 bounds = words4(r);
+        if (row >= bounds.w - bounds.y) {
+            return;
+        }
+        if (pass.kind == 1u) {
+            orderedMaskReduce(r, row);
+        } else {
+            orderedMaskApply(r, row);
+        }
         return;
     }
-    if (screen.x >= width || screen.y >= height) { return; }
+    uvec2 screen = gl_GlobalInvocationID.xy;
+    if (screen.x >= width || screen.y >= height) {
+        return;
+    }
     uint color = pass.first == 0u ? clear : frame[screen.y * width + screen.x];
     for (uint i = pass.first; i < pass.end; i++) {
         uint r = i * recordWords;
         uvec4 bounds = words4(r);
-        if (any(lessThan(screen, bounds.xy)) || any(greaterThanEqual(screen, bounds.zw))) { continue; }
+        if (any(lessThan(screen, bounds.xy)) || any(greaterThanEqual(screen, bounds.zw))) {
+            continue;
+        }
         uvec2 p = screen - bounds.xy;
         uvec2 other = uvec2(p.x ^ 1u, p.y);
         bool paired = other.x < bounds.z - bounds.x;
-        uvec4 source = words4(r+4u);
-        uvec4 mask = words4(r+8u);
-        uvec4 modes = words4(r+16u);
+        uvec4 source = words4(r + 4u);
+        uvec4 mask = words4(r + 8u);
+        uvec4 modes = words4(r + 16u);
         uint src = sampleSurface(source, p);
         uint neighbor = paired ? sampleSurface(source, other) : 0u;
         PixelCase pixel = PixelCase(modes.x, modes.y, modes.z, src, neighbor, uint(paired), color, 0u);
         bool hasMask = mask.w != 2u;
         uint stencil = hasMask ? sampleMask(mask, p) : 0u;
-        bool straight = data[r+20u] != 0u;
+        bool straight = data[r + 20u] != 0u;
         ivec4 weight;
         if (modes.w != 0u) {
-            uint map = sampleSurface(words4(r+12u), p);
+            uint map = sampleSurface(words4(r + 12u), p);
             uint opacity = (modes.y * data[modes.w + ((map >> 8) & 255u)]) >> 8;
-            if (hasMask) { opacity = (opacity * (stencil & 255u)) >> 8; }
-            else if (modes.z != 0u && !paired && straight) { opacity = 0x30u; }
+            if (hasMask) {
+                opacity = (opacity * (stencil & 255u)) >> 8;
+            } else if (modes.z != 0u && !paired && straight) {
+                opacity = 0x30u;
+            }
             uint alpha = modes.z != 0u ? src >> 24 : 255u;
             weight = ivec4((alpha * opacity) >> 8);
         } else if (hasMask) {
             if (paired) {
                 uint next = sampleMask(mask, other);
-                if (((stencil | next) & 0xffffffu) == 0u) { continue; }
+                if (((stencil | next) & 0xffffffu) == 0u) {
+                    continue;
+                }
                 if (modes.z == 0u && modes.y == 255u && ((stencil & next) & 0xffffffu) == 0xffffffu) {
                     color = blendPixel(pixel);
                     continue;
                 }
             } else if (modes.z != 0u && straight) {
-                stencil = sampleMask(mask, uvec2(0u,p.y));
+                stencil = sampleMask(mask, uvec2(0u, p.y));
             }
             weight = unpackBGRA(stencil);
-            if (modes.z != 0u) { weight = (weight * int(src >> 24)) >> 8; }
-            if (modes.y != 255u) { weight = (weight * int(modes.y)) >> 8; }
+            if (modes.z != 0u) {
+                weight = (weight * int(src >> 24)) >> 8;
+            }
+            if (modes.y != 255u) {
+                weight = (weight * int(modes.y)) >> 8;
+            }
         } else {
             color = blendPixel(pixel);
             continue;

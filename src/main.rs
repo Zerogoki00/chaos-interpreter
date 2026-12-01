@@ -57,13 +57,13 @@ fn main() -> Result<()> {
         Command::Run { steps, trace } => {
             let vfs = Vfs::mount(&cli.game_dir)?;
             let context = ScriptContext::boot(&vfs)?;
-            player::run(&context, &vfs, steps, trace)?;
+            player::run(&context, vfs, steps, trace)?;
         }
         #[cfg(target_os = "linux")]
         Command::Play { trace } => {
             let vfs = Vfs::mount(&cli.game_dir)?;
             let context = ScriptContext::boot(&vfs)?;
-            player::play(&context, &vfs, trace)?;
+            player::play(&context, vfs, trace)?;
         }
         Command::VerifyPixels { cpu_only } => {
             let capture = pixels::NativePixels::load()?;
@@ -103,7 +103,8 @@ fn main() -> Result<()> {
             );
         }
         Command::VerifyIndex => {
-            let count = verify::verify_installation(&Vfs::mount(&cli.game_dir)?)?;
+            let vfs = Vfs::mount(&cli.game_dir)?;
+            let count = verify::verify_installation(&vfs)?;
             println!("{count} script sources and index digests match the native reference.");
         }
         Command::Asset { path } => {

@@ -92,12 +92,12 @@ fn texture_decodes_the_compressed_archive_member_before_a_loose_file() -> Result
     )?;
     let vfs = Vfs::mount(root.path())?;
     let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     vm.step()?.unwrap();
     let logo = vm.scene().unwrap().texture(b"logo").unwrap();
     assert!(matches!(
         logo.source,
-        TextureSource::Asset(Asset::Packed(_, member)) if member.name == b"image.bin"
+        TextureSource::Asset(Asset::Packed(ref packed)) if packed.member().name == b"image.bin"
     ));
     assert_eq!(
         (logo.surface.width, logo.surface.height, logo.surface.stride),
@@ -142,7 +142,7 @@ fn scene_movie_uses_a_loose_path_even_when_the_archive_contains_a_match() -> Res
     )?;
     let vfs = Vfs::mount(root.path())?;
     let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     while vm.step()?.is_some() {}
     let scene = vm.scene().unwrap();
     let movie = scene.movie(b"@active").unwrap();
@@ -180,7 +180,7 @@ chapter main {
     )?;
     let vfs = Vfs::mount(root.path())?;
     let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
-    let mut vm = Vm::with_vfs(&ctx, &vfs);
+    let mut vm = Vm::with_vfs(&ctx, vfs);
     for _ in 0..10 {
         if vm.step()?.is_none() {
             break;
@@ -198,7 +198,7 @@ chapter main {
     let packed = sounds.get(b"three").unwrap();
     assert_eq!(packed.category, Category::Voice);
     let asset = packed.asset.as_ref().unwrap();
-    assert!(matches!(asset, Asset::Packed(_, member) if member.name == b"packed.ogg"));
+    assert!(matches!(asset, Asset::Packed(packed) if packed.member().name == b"packed.ogg"));
     let mut header = [0; 4];
     asset.open_stream()?.read_exact(&mut header)?;
     assert_eq!(&header, b"RIFF");
@@ -271,5 +271,87 @@ fn reject_truncated_member_at_mount() -> Result<()> {
     data.pop();
     fs::write(root.path().join("broken"), data)?;
     assert!(Vfs::mount(root.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn asset_and_stream_are_send_sync_static_across_threads() -> Result<()> {
+    use nss_emulator::scene::Sound;
+    use nss_emulator::sound::SoundSource;
+    use nss_emulator::vfs::{AssetStream, PackedAsset};
+
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+    assert_send_sync_static::<Vfs>();
+    assert_send_sync_static::<PackedAsset>();
+    assert_send_sync_static::<Asset>();
+    assert_send_sync_static::<AssetStream>();
+    assert_send_sync_static::<SoundSource>();
+    assert_send_sync_static::<Sound>();
+
+    let root = tempdir()?;
+    let loose_bytes = b"loose audio stream payload";
+    fs::write(root.path().join("loose.bin"), loose_bytes)?;
+
+    let cipher = hex_bytes(
+        "8c8bb4b7ffd2d5d5c119d763603e7a699ab07d1069697d81e064af59666a81edf7edcba1d44a88dddee86301",
+    );
+    let plain = b"packed data with zlib and encryption";
+    let raw_data = vec![0xb9; 4200];
+    fs::write(
+        root.path().join("ex"),
+        archive(&[(b"ga", &cipher, plain.len() as u32)], true, true),
+    )?;
+    fs::write(
+        root.path().join("raw.npa"),
+        archive(&[(b"ba", &raw_data, 4200)], false, true),
+    )?;
+
+    // Resolve owned Assets and open AssetStreams, then drop Vfs before spawning the thread.
+    let (loose, compressed, encrypted, expected_encrypted, mut loose_stream, mut packed_stream) = {
+        let vfs = Vfs::mount(root.path())?;
+        let loose = vfs.resolve(b"loose.bin")?;
+        let compressed = vfs.resolve(b"ex/ga")?;
+        let encrypted = vfs.resolve(b"raw/ba")?;
+        let expected_encrypted = encrypted.read_all()?;
+        let loose_stream = loose.open_stream()?;
+        let packed_stream = encrypted.open_stream()?;
+        (
+            loose,
+            compressed,
+            encrypted,
+            expected_encrypted,
+            loose_stream,
+            packed_stream,
+        )
+    };
+
+    let compressed_clone = compressed.clone();
+    let handle = std::thread::spawn(move || -> Result<()> {
+        assert_eq!(loose.read_all()?, loose_bytes);
+        assert_eq!(compressed.read_all()?, plain);
+        assert_eq!(compressed_clone.read_all()?, plain);
+        assert!(compressed.to_string().contains(":: ga"));
+
+        let mut fresh_stream = encrypted.open_stream()?;
+        fresh_stream.seek(SeekFrom::Start(4094))?;
+        let mut window = [0; 8];
+        fresh_stream.read_exact(&mut window)?;
+        assert_eq!(window, &expected_encrypted[4094..4102]);
+
+        assert_eq!(
+            loose_stream.seek_guest_end(-7)?,
+            loose_bytes.len() as u64 - 7
+        );
+        let mut tail = Vec::new();
+        loose_stream.read_to_end(&mut tail)?;
+        assert_eq!(tail, b"payload");
+
+        assert_eq!(packed_stream.seek_guest_end(4)?, 4196);
+        let mut packed_tail = Vec::new();
+        packed_stream.read_to_end(&mut packed_tail)?;
+        assert_eq!(packed_tail, &expected_encrypted[4196..]);
+        Ok(())
+    });
+    handle.join().expect("asset worker thread panicked")?;
     Ok(())
 }

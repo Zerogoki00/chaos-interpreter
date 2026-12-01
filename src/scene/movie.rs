@@ -1,6 +1,7 @@
-use super::{exact_target, sprite_position, Kind, Node, Scene};
+use super::{exact_target, sprite_position, Kind, Node, Object, Scene, SceneScope};
 use crate::image::ImageSurface;
 use crate::movie::MovieDecoder;
+use crate::sound::AudioBackend;
 use anyhow::{Context, Result};
 use std::ops::Deref;
 use std::path::Path;
@@ -34,13 +35,12 @@ impl Movie {
     }
 
     pub(super) fn advance_to(&mut self, now: u64) -> Result<()> {
-        let elapsed = match self.clock {
-            MovieClock::Playing { started_at } => now - started_at,
-            MovieClock::Paused { elapsed } => elapsed,
-            MovieClock::Stopped => return Ok(()),
+        let MovieClock::Playing { started_at } = self.clock else {
+            return Ok(());
         };
         // The DirectShow update at 0x456FC1 copies a new sample at most every 32 ms.
         if now - self.last_copy >= 32 {
+            let elapsed = now - started_at;
             self.decoder
                 .sample(elapsed, self.looping)
                 .with_context(|| {
@@ -89,15 +89,18 @@ impl Deref for Movie {
     }
 }
 
-impl Scene<'_> {
+impl Scene {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn create_movie(
         &mut self,
+        scope: SceneScope<'_>,
         name: &[u8],
         priority: i32,
         [x, y]: [&[u8]; 2],
         looping: bool,
         packed_alpha: bool,
         path: &[u8],
+        audio: &mut dyn AudioBackend,
     ) -> Result<()> {
         if path.is_empty() || name.is_empty() {
             return Ok(());
@@ -111,23 +114,32 @@ impl Scene<'_> {
             return Ok(());
         };
         exact_target(name)?;
-        if !self.can_create(name) {
+        if !self.can_create(scope.manager, name) {
             return Ok(());
         }
         let surface = decoder.surface();
         if let Some((x, y)) = sprite_position(x, y, surface.width, surface.height)? {
-            let node = self.register(name, Kind::Movie, priority, x, y);
-            self.movies.push(Movie {
-                node,
-                decoder,
-                looping,
-                clock: MovieClock::Playing {
-                    started_at: self.now,
+            let now = self.now;
+            self.insert_object(
+                scope.manager,
+                name,
+                Kind::Movie,
+                priority,
+                x,
+                y,
+                audio,
+                |node| {
+                    Object::Movie(Box::new(Movie {
+                        node,
+                        decoder,
+                        looping,
+                        clock: MovieClock::Playing { started_at: now },
+                        last_copy: now,
+                    }))
                 },
-                last_copy: self.now,
-            });
+            );
         } else {
-            self.remove(name);
+            self.remove_at(scope.manager, name, audio);
         }
         Ok(())
     }

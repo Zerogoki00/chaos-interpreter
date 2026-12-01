@@ -1,4 +1,5 @@
 use super::{BlendMode, SpritePixel};
+use crate::image::{ImageSurface, SurfaceKey};
 use anyhow::{ensure, Context, Result};
 
 pub const FRAME_WIDTH: u32 = 800;
@@ -20,12 +21,36 @@ pub enum Surface<'a> {
     /// A uniform 0xAARRGGBB native pixel.
     Solid(u32),
     /// Top-down BGRA pixels. Stride is the distance between neighboring rows in bytes.
+    /// `key: Some(_)` opts into cross-frame GPU residency; `key: None` is ephemeral.
     Bgra {
         pixels: &'a [u8],
         width: u32,
         height: u32,
         stride: usize,
+        key: Option<SurfaceKey>,
     },
+}
+
+impl<'a> Surface<'a> {
+    pub fn from_image(image: &'a ImageSurface) -> Self {
+        Self::Bgra {
+            pixels: &image.pixels,
+            width: image.width as u32,
+            height: image.height as u32,
+            stride: image.stride,
+            key: Some(image.surface_key()),
+        }
+    }
+
+    pub fn ephemeral_bgra(pixels: &'a [u8], width: u32, height: u32, stride: usize) -> Self {
+        Self::Bgra {
+            pixels,
+            width,
+            height,
+            stride,
+            key: None,
+        }
+    }
 }
 
 /// A screen-space CreateMask. Each BGRA channel weights the matching child channel.
@@ -248,6 +273,7 @@ fn sample(
             width,
             height,
             stride,
+            ..
         } => {
             let sx = horizontal(x, destination.x, destination.width, width);
             let sy = sample_coordinate(y, destination.y, destination.height, height);
@@ -306,6 +332,7 @@ pub(super) fn visible_draws<'a>(layers: &[Layer<'a>]) -> Result<Vec<Draw<'a>>> {
                 width,
                 height,
                 stride,
+                ..
             } = surface
             {
                 ensure!(width > 0 && height > 0, "empty BGRA source");

@@ -1,10 +1,8 @@
-use crate::scene::{
-    exact_target, matches_target,
-    time::{Ease, Tween},
-    Kind, Node,
-};
 use crate::vfs::{Asset, Vfs};
-use anyhow::{ensure, Result};
+use anyhow::Result;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SoundId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
@@ -15,7 +13,7 @@ pub enum Category {
 }
 
 impl Category {
-    fn parse(token: &[u8]) -> Option<Self> {
+    pub fn parse(token: &[u8]) -> Option<Self> {
         // The constructor also accepts a digit immediately after the category.
         let end = token
             .iter()
@@ -38,116 +36,46 @@ pub enum Playback {
     Paused,
 }
 
-pub struct Sound<'a> {
-    pub(crate) node: crate::scene::Node,
+#[derive(Clone, Debug)]
+pub struct SoundSource {
     pub category: Category,
-    pub asset: Option<Asset<'a>>,
-    pub volume: i32,
-    pub loop_points_ms: Option<(i32, i32)>,
-    pub playback: Playback,
-    pub looping: bool,
-    pub disused: bool,
-    volume_action: Option<Tween<1>>,
+    pub asset: Option<Asset>,
 }
 
-impl Sound<'_> {
-    fn matches(&self, target: &[u8]) -> bool {
-        matches_target(&self.name, self.alias.as_deref(), target)
+pub trait AudioBackend {
+    fn create(&mut self, _id: SoundId, _src: &SoundSource) -> Result<()> {
+        Ok(())
     }
-    pub(crate) fn set_volume(&mut self, now: u64, duration: i32, volume: i32, ease: Ease) {
-        self.volume_action = Tween::new(now, duration, [self.volume], [volume], ease);
-        if self.volume_action.is_none() {
-            self.volume = volume;
-        }
+    fn remove(&mut self, _id: SoundId) {}
+    fn set_playback(&mut self, _id: SoundId, _p: Playback) {}
+    fn set_volume(&mut self, _id: SoundId, _vol: i32) {}
+    fn set_loop(&mut self, _id: SoundId, _looping: bool) {}
+    fn set_loop_point(&mut self, _id: SoundId, _start_ms: i32, _end_ms: i32) {}
+    fn seek_ms(&mut self, _id: SoundId, _ms: u64) {}
+    fn set_pan(&mut self, _id: SoundId, _pan: i32) {}
+    fn set_frequency(&mut self, _id: SoundId, _factor: i32) {}
+    fn set_category_gain(&mut self, _cat: Category, _enabled: bool, _vol: i32) {}
+    fn amplitude(&self, _id: SoundId) -> u32 {
+        0
     }
-}
-
-/// The sound objects in the boot chapter's root scene, in creation order.
-pub struct Sounds<'a> {
-    vfs: &'a Vfs,
-    pub(crate) objects: Vec<Sound<'a>>,
-}
-
-impl<'a> Sounds<'a> {
-    pub fn new(vfs: &'a Vfs) -> Self {
-        Self {
-            vfs,
-            objects: Vec::new(),
-        }
-    }
-
-    pub fn objects(&self) -> &[Sound<'a>] {
-        &self.objects
-    }
-
-    /// Look up the first matching sound in creation order.
-    pub fn get(&self, target: &[u8]) -> Option<&Sound<'a>> {
-        self.objects.iter().find(|sound| sound.matches(target))
-    }
-
-    fn find_asset(&self, path: &[u8]) -> Result<Option<Asset<'a>>> {
-        let mut candidate = path.to_vec();
-        for suffix in [b"".as_slice(), b".wav", b".ogg"] {
-            candidate.truncate(path.len());
-            candidate.extend_from_slice(suffix);
-            if let Some(asset) = self.vfs.find(&candidate)? {
-                return Ok(Some(asset));
-            }
-        }
-        Ok(None)
-    }
-
-    pub(crate) fn load(
-        &self,
-        name: &[u8],
-        category: &[u8],
-        path: &[u8],
-    ) -> Result<Option<Sound<'a>>> {
-        if name.is_empty() || path.is_empty() {
-            return Ok(None);
-        }
-        exact_target(name)?;
-        ensure!(
-            !name.starts_with(b"@"),
-            "creating a sound by alias is pending"
-        );
-        let Some(category) = Category::parse(category) else {
-            return Ok(None);
-        };
-        let asset = if category == Category::Silent {
-            None
-        } else {
-            // A failed native constructor leaves any previous object in place.
-            let Some(asset) = self.find_asset(path)? else {
-                return Ok(None);
-            };
-            Some(asset)
-        };
-        Ok(Some(Sound {
-            node: Node::new(name, Kind::Sound, 0, 0, 0),
-            playback: Playback::Stopped,
-            looping: false,
-            disused: false,
-            volume_action: None,
-            category,
-            asset,
-            volume: 1000,
-            loop_points_ms: None,
-        }))
-    }
-
-    pub(crate) fn advance_to(&mut self, now: u64) {
-        for sound in &mut self.objects {
-            if let Some([v]) = Tween::advance(&mut sound.volume_action, now) {
-                sound.volume = v;
-            }
-        }
+    fn is_playing(&self, _id: SoundId) -> bool {
+        false
     }
 }
 
-impl std::ops::Deref for Sound<'_> {
-    type Target = crate::scene::Node;
-    fn deref(&self) -> &Self::Target {
-        &self.node
+#[derive(Default)]
+pub struct NullAudio;
+
+impl AudioBackend for NullAudio {}
+
+pub(crate) fn find_asset(vfs: &Vfs, path: &[u8]) -> Result<Option<Asset>> {
+    let mut candidate = path.to_vec();
+    for suffix in [b"".as_slice(), b".wav", b".ogg"] {
+        candidate.truncate(path.len());
+        candidate.extend_from_slice(suffix);
+        if let Some(asset) = vfs.find(&candidate)? {
+            return Ok(Some(asset));
+        }
     }
+    Ok(None)
 }

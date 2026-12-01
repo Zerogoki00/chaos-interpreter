@@ -1,208 +1,278 @@
-use super::hierarchy::Content;
-use super::node::{join, parent, within};
-use super::{Kind, Node, ObjectId, Scene};
-use crate::sound::Playback;
+use super::{Kind, Node, Object, ObjectId, Scene, SceneScope};
+use crate::sound::{AudioBackend, NullAudio, Playback};
 
 pub(super) const STATES: [&[u8]; 4] = [b"MouseUsual", b"MouseOver", b"MouseLeave", b"MouseClick"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProcessEvent {
-    Create { object: Vec<u8>, function: Vec<u8> },
-    Start { object: Vec<u8>, function: Vec<u8> },
-    Stop { object: Vec<u8> },
-    Pause { object: Vec<u8> },
-    Resume { object: Vec<u8> },
+    Create {
+        id: ObjectId,
+        manager: u64,
+        object: Vec<u8>,
+        function: Vec<u8>,
+    },
+    Start {
+        id: ObjectId,
+    },
+    Stop {
+        id: ObjectId,
+    },
+    Delete {
+        id: ObjectId,
+    },
+    Pause {
+        id: ObjectId,
+    },
+    Resume {
+        id: ObjectId,
+    },
 }
 
-impl Scene<'_> {
+impl Scene {
     pub fn focused_choice(&self) -> Option<&[u8]> {
         self.node(self.focus?).map(|n| n.name.as_slice())
     }
+
     pub fn take_process_events(&mut self) -> Vec<ProcessEvent> {
-        self.take_owned_events()
-            .into_iter()
-            .map(|(_, event)| event)
-            .collect()
-    }
-    pub(crate) fn take_owned_events(&mut self) -> Vec<(u64, ProcessEvent)> {
         std::mem::take(&mut self.events)
     }
 
-    pub(super) fn process_request(&mut self, id: ObjectId, start: bool) {
-        let Some(extra) = self.extras.iter().find(|e| e.node.id == id) else {
-            return;
-        };
-        let Content::Process { function } = &extra.content else {
-            return;
-        };
-        let object = extra.node.name.clone();
-        self.events.push((
-            extra.node.manager,
-            if start {
-                ProcessEvent::Start {
-                    object,
-                    function: function.clone(),
-                }
-            } else {
-                ProcessEvent::Stop { object }
-            },
-        ));
+    fn collect_subtree_ids(&self, root: ObjectId, out: &mut Vec<ObjectId>) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            if let Some(node) = self.node(id) {
+                stack.extend_from_slice(&node.children);
+            }
+        }
     }
 
-    fn activate_state(&mut self, choice: ObjectId, state: &'static [u8]) {
-        let Some(extra) = self.extras.iter_mut().find(|e| e.node.id == choice) else {
-            return;
+    fn activate_state(
+        &mut self,
+        choice: ObjectId,
+        state: &'static [u8],
+        audio: &mut dyn AudioBackend,
+    ) {
+        let (prefix_len, children) = match self.objects.get_mut(&choice) {
+            Some(Object::Choice {
+                node,
+                state: current,
+            }) => {
+                *current = state;
+                (node.name.len() + 1, node.children.clone())
+            }
+            _ => return,
         };
-        extra.content = Content::Choice { state };
-        let manager = extra.node.manager;
-        let path = join(&extra.node.name, state);
-        let group = join(&extra.node.name, b"");
+        let mut processes = Vec::new();
+        let mut sounds = Vec::new();
+        let mut subtree = Vec::new();
         // The native state callbacks set the active state's sprite opacity directly,
         // including objects previously made transparent by the title's wildcard fade.
-        for node in self.nodes_mut() {
-            if node.manager != manager || !node.name.starts_with(&group) || !node.drawable() {
+        for branch_id in children {
+            let Some(branch_node) = self.node(branch_id) else {
                 continue;
-            }
-            let branch = node.name[group.len()..]
-                .split(|&b| b == b'/')
-                .next()
-                .unwrap_or_default();
+            };
+            let Some(branch) = branch_node.name.get(prefix_len..) else {
+                continue;
+            };
             if !STATES.contains(&branch) {
                 continue;
             }
-            let active = within(&node.name, &path);
-            if active && !node.erased {
-                node.opacity = 255;
-            } else if branch != b"MouseUsual" {
-                node.opacity = 0;
+            let active = branch == state;
+            let usual = branch == b"MouseUsual";
+            subtree.clear();
+            self.collect_subtree_ids(branch_id, &mut subtree);
+            for &id in &subtree {
+                let Some(obj) = self.objects.get_mut(&id) else {
+                    continue;
+                };
+                if obj.node().drawable() {
+                    let node = obj.node_mut();
+                    if active && !node.erased {
+                        node.opacity = 255;
+                    } else if !usual {
+                        node.opacity = 0;
+                    }
+                    node.fade = None;
+                }
+                if active {
+                    match obj {
+                        Object::Process { .. } => processes.push(id),
+                        Object::Sound(_) => sounds.push(id),
+                        _ => {}
+                    }
+                }
             }
-            node.fade = None;
         }
-        let processes: Vec<_> = self
-            .extras
-            .iter()
-            .filter(|e| {
-                e.node.manager == manager
-                    && within(&e.node.name, &path)
-                    && matches!(e.content, Content::Process { .. })
-            })
-            .map(|e| e.node.id)
-            .collect();
+        processes.sort_unstable();
         for id in processes {
-            self.process_request(id, true);
+            self.events.push(ProcessEvent::Start { id });
         }
-        for sound in self
-            .sounds
-            .objects
-            .iter_mut()
-            .filter(|s| s.manager == manager && within(&s.name, &path))
-        {
-            sound.playback = Playback::Playing;
+        sounds.sort_unstable();
+        for id in sounds {
+            if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
+                sound.playback = Playback::Playing;
+                audio.set_playback(sound.sound_id(), Playback::Playing);
+            }
         }
     }
 
-    pub(super) fn finish_leaves(&mut self) {
+    pub(super) fn finish_leaves(&mut self, audio: &mut dyn AudioBackend) {
         let finished: Vec<_> = self
-            .extras
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.content,
-                    Content::Choice {
-                        state: b"MouseLeave"
-                    }
-                )
+            .objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Choice {
+                    node,
+                    state: b"MouseLeave",
+                } => Some(node.id),
+                _ => None,
             })
-            .map(|e| e.node.id)
             .collect();
         for id in finished {
-            self.activate_state(id, b"MouseUsual");
+            self.activate_state(id, b"MouseUsual", audio);
         }
     }
 
-    fn focus(&mut self, choice: Option<ObjectId>) {
+    fn focus_in(
+        &mut self,
+        managers: &[u64],
+        choice: Option<ObjectId>,
+        audio: &mut dyn AudioBackend,
+    ) {
         if self.focus == choice {
             return;
         }
         if let Some(old) = self.focus.take() {
-            self.activate_state(old, b"MouseLeave");
+            if self
+                .node(old)
+                .is_some_and(|n| managers.contains(&n.manager))
+            {
+                self.activate_state(old, b"MouseLeave", audio);
+            }
         }
         if let Some(new) = choice {
-            self.activate_state(new, b"MouseOver");
+            self.activate_state(new, b"MouseOver", audio);
         }
         self.focus = choice;
     }
 
-    fn choice_of(&self, node: &Node) -> Option<ObjectId> {
-        let mut path = node.name.as_slice();
-        loop {
-            if let Some(n) = self
-                .node_at(node.manager, path)
-                .filter(|n| n.kind == Kind::Choice)
-            {
-                return Some(n.id);
-            }
-            path = parent(path)?;
+    pub(crate) fn clear_inactive_focus(&mut self, managers: &[u64]) {
+        if self
+            .focus
+            .is_some_and(|id| !self.node(id).is_some_and(|n| managers.contains(&n.manager)))
+        {
+            self.focus = None;
         }
     }
 
+    fn choice_of(&self, node: &Node) -> Option<ObjectId> {
+        let mut cursor = Some(node.id);
+        while let Some(id) = cursor {
+            let current = self.node(id)?;
+            if current.kind == Kind::Choice {
+                return Some(id);
+            }
+            cursor = current.parent;
+        }
+        None
+    }
+
     pub(super) fn choice_visible(&self, node: &Node) -> bool {
-        let mut path = node.name.as_slice();
-        while let Some(up) = parent(path) {
-            if let Some(Content::Choice { state }) = self
-                .extras
-                .iter()
-                .find(|e| e.node.manager == node.manager && e.node.name == up)
-                .map(|e| &e.content)
+        let mut child = node;
+        while let Some(parent_id) = child.parent {
+            let Some(parent_obj) = self.objects.get(&parent_id) else {
+                break;
+            };
+            if let Object::Choice {
+                node: choice_node,
+                state,
+            } = parent_obj
             {
-                let branch = &path[up.len() + 1..];
-                if STATES.contains(&branch) && branch != *state {
-                    return false;
+                if let Some(branch) = child.name.get(choice_node.name.len() + 1..) {
+                    if STATES.contains(&branch) && branch != *state {
+                        return false;
+                    }
                 }
             }
-            path = up;
+            child = parent_obj.node();
         }
         true
     }
 
-    fn default_hit_children<'a>(
-        &'a self,
-        choice: &Node,
-    ) -> impl Iterator<Item = &'a Node> + use<'a> {
-        let path = join(&choice.name, b"MouseUsual");
-        let manager = choice.manager;
-        self.nodes()
-            .filter(move |n| n.manager == manager && n.drawable() && within(&n.name, &path))
+    fn default_hit_children(&self, choice: &Node) -> Vec<&Node> {
+        let prefix_len = choice.name.len() + 1;
+        let Some(&usual_id) = choice.children.iter().find(|&&cid| {
+            self.node(cid)
+                .is_some_and(|n| n.name.get(prefix_len..) == Some(b"MouseUsual"))
+        }) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        self.collect_subtree_ids(usual_id, &mut ids);
+        ids.sort_unstable();
+        ids.into_iter()
+            .filter_map(|id| self.node(id).filter(|n| n.drawable()))
+            .collect()
     }
 
     pub fn pointer(&mut self, position: Option<(i32, i32)>) {
+        self.pointer_in(&[SceneScope::ROOT.manager], position, &mut NullAudio);
+    }
+
+    pub(crate) fn pointer_in(
+        &mut self,
+        managers: &[u64],
+        position: Option<(i32, i32)>,
+        audio: &mut dyn AudioBackend,
+    ) {
         let target = position.and_then(|(x, y)| {
-            self.extras
-                .iter()
-                .filter(|e| matches!(e.content, Content::Choice { .. }))
-                .flat_map(|e| {
-                    self.default_hit_children(&e.node)
-                        .map(move |node| (node, e.node.id))
+            self.objects
+                .values()
+                .filter_map(|obj| match obj {
+                    Object::Choice { node, .. } if managers.contains(&node.manager) => Some(node),
+                    _ => None,
+                })
+                .flat_map(|choice| {
+                    self.default_hit_children(choice)
+                        .into_iter()
+                        .map(move |node| (node, choice.id))
                 })
                 .filter(|(node, _)| self.hit(node, x, y))
                 .max_by_key(|(node, _)| (node.priority, node.id))
                 .map(|(_, id)| id)
         });
-        self.focus(target);
+        self.focus_in(managers, target, audio);
     }
 
     pub fn navigate(&mut self, direction: &[u8]) -> Option<(i32, i32)> {
+        self.navigate_in(&[SceneScope::ROOT.manager], direction, &mut NullAudio)
+    }
+
+    pub(crate) fn navigate_in(
+        &mut self,
+        managers: &[u64],
+        direction: &[u8],
+        audio: &mut dyn AudioBackend,
+    ) -> Option<(i32, i32)> {
         let direction = direction.to_ascii_uppercase();
-        let origin = self.focus.or_else(|| {
-            self.extras
-                .iter()
-                .find(|e| matches!(e.content, Content::Choice { .. }))
-                .map(|e| e.node.id)
-        })?;
+        let origin = self
+            .focus
+            .filter(|&id| self.node(id).is_some_and(|n| managers.contains(&n.manager)))
+            .or_else(|| {
+                self.objects.values().find_map(|obj| match obj {
+                    Object::Choice { node, .. } if managers.contains(&node.manager) => {
+                        Some(node.id)
+                    }
+                    _ => None,
+                })
+            })?;
         let target = self
             .default_hit_children(self.node(origin)?)
+            .into_iter()
             .find_map(|n| self.links.get(&(n.id, direction.clone())))
-            .and_then(|&id| self.node(id));
+            .and_then(|&id| self.node(id))
+            .filter(|n| managers.contains(&n.manager));
         if let Some(target) = target {
             let choice = self.choice_of(target)?;
             let (w, h) = self.dimensions(target);
@@ -210,22 +280,31 @@ impl Scene<'_> {
                 target.x.saturating_add(w / 2),
                 target.y.saturating_add(h / 2),
             );
-            self.focus(Some(choice));
+            self.focus_in(managers, Some(choice), audio);
             Some(center)
         } else {
-            self.focus(Some(origin));
+            self.focus_in(managers, Some(origin), audio);
             None
         }
     }
 
     pub fn confirm_choice(&mut self) -> Option<Vec<u8>> {
-        self.confirm_owned_choice().map(|(_, name)| name)
+        self.confirm_choice_in(&[SceneScope::ROOT.manager], &mut NullAudio)
+            .map(|(_, name)| name)
     }
 
-    pub(crate) fn confirm_owned_choice(&mut self) -> Option<(u64, Vec<u8>)> {
+    pub(crate) fn confirm_choice_in(
+        &mut self,
+        managers: &[u64],
+        audio: &mut dyn AudioBackend,
+    ) -> Option<(u64, Vec<u8>)> {
         let id = self.focus?;
-        self.activate_state(id, b"MouseClick");
         let choice = self.node(id)?;
-        Some((choice.manager, choice.name.clone()))
+        if !managers.contains(&choice.manager) {
+            return None;
+        }
+        let result = (choice.manager, choice.name.clone());
+        self.activate_state(id, b"MouseClick", audio);
+        Some(result)
     }
 }

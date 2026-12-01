@@ -52,11 +52,25 @@ pub struct WindowInput {
     pub events: Vec<InputEvent>,
 }
 
+struct FrameTexture(NonNull<render::SDL_Texture>);
+
+impl FrameTexture {
+    fn as_ptr(&self) -> *mut render::SDL_Texture {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for FrameTexture {
+    fn drop(&mut self) {
+        unsafe { render::SDL_DestroyTexture(self.0.as_ptr()) }
+    }
+}
+
 pub struct GameWindow {
     // Drop the texture and swapchain before the surface and instance.
     // The SDL window keeps its Vulkan
     // loader available until instance destruction, including on setup failure.
-    frame: NonNull<render::SDL_Texture>,
+    frame: FrameTexture,
     canvas: WindowCanvas,
     _surface: Surface,
     _instance: VulkanInstance,
@@ -104,14 +118,16 @@ impl GameWindow {
         )?;
 
         let frame = unsafe {
-            let frame = NonNull::new(render::SDL_CreateTexture(
-                canvas.raw(),
-                pixels::SDL_PIXELFORMAT_BGRA32,
-                render::SDL_TEXTUREACCESS_STREAMING,
-                FRAME_WIDTH as i32,
-                FRAME_HEIGHT as i32,
-            ))
-            .ok_or_else(sdl3::get_error)?;
+            let frame = FrameTexture(
+                NonNull::new(render::SDL_CreateTexture(
+                    canvas.raw(),
+                    pixels::SDL_PIXELFORMAT_BGRA32,
+                    render::SDL_TEXTUREACCESS_STREAMING,
+                    FRAME_WIDTH as i32,
+                    FRAME_HEIGHT as i32,
+                ))
+                .ok_or_else(sdl3::get_error)?,
+            );
             checked(render::SDL_SetTextureBlendMode(
                 frame.as_ptr(),
                 blendmode::SDL_BLENDMODE_NONE,
@@ -359,5 +375,84 @@ fn checked(success: bool) -> Result<()> {
         Ok(())
     } else {
         Err(sdl3::get_error().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // SDL3 video hints and EventPump are process-global.
+    static SDL_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetVideoDriverHint;
+
+    impl Drop for ResetVideoDriverHint {
+        fn drop(&mut self) {
+            unsafe {
+                sdl3::sys::hints::SDL_ResetHint(sdl3::sys::hints::SDL_HINT_VIDEO_DRIVER);
+            }
+        }
+    }
+
+    fn env_nonempty(name: &str) -> bool {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    }
+
+    fn open_with_driver(driver: &CStr) -> Result<GameWindow> {
+        let _reset = ResetVideoDriverHint;
+        unsafe {
+            sdl3::sys::hints::SDL_SetHintWithPriority(
+                sdl3::sys::hints::SDL_HINT_VIDEO_DRIVER,
+                driver.as_ptr(),
+                sdl3::sys::hints::SDL_HINT_OVERRIDE,
+            );
+        }
+        GameWindow::new("NSS emulator window test")
+    }
+
+    fn open_test_window() -> Result<GameWindow> {
+        if env_nonempty("SDL_VIDEODRIVER") || env_nonempty("SDL_VIDEO_DRIVER") {
+            return GameWindow::new("NSS emulator window test");
+        }
+        // Prefer offscreen so headless runs and desktop test suites do not flash a window,
+        // falling back to the platform display if offscreen lacks Vulkan surface support.
+        match open_with_driver(c"offscreen") {
+            Ok(window) => Ok(window),
+            Err(err) if env_nonempty("DISPLAY") || env_nonempty("WAYLAND_DISPLAY") => {
+                GameWindow::new("NSS emulator window test")
+                    .with_context(|| format!("offscreen also failed: {err:#}"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 presentation device"]
+    fn open_present_and_drop_game_window() -> Result<()> {
+        let _guard = SDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Verify failed setup unwinds SDL cleanly and ResetVideoDriverHint restores driver lookup.
+        if !env_nonempty("SDL_VIDEODRIVER") && !env_nonempty("SDL_VIDEO_DRIVER") {
+            assert!(open_with_driver(c"dummy").is_err());
+        }
+        let mut frame = vec![0u8; FRAME_BYTES];
+        for (i, pixel) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *pixel = [(i % 251) as u8, ((i / 251) % 251) as u8, 0x40, 0xff];
+        }
+        for _ in 0..2 {
+            let mut window = open_test_window()?;
+            assert!(!window.device_name().is_empty());
+            window.present(&frame)?;
+            assert!(window.present(&[]).is_err());
+            assert!(window.warp_pointer((-1, 0)).is_err());
+            assert!(window.warp_pointer((FRAME_WIDTH as i32, 0)).is_err());
+            assert!(window.warp_pointer((0, FRAME_HEIGHT as i32)).is_err());
+            let first = window.poll_input()?;
+            let second = window.poll_input()?;
+            assert!(second.elapsed >= first.elapsed);
+            drop(window);
+        }
+        Ok(())
     }
 }

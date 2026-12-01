@@ -1,5 +1,6 @@
 use super::color::read_color;
-use super::{exact_target, integer_token, Scene};
+use super::{exact_target, integer_token, Kind, Object, Scene, SceneScope};
+use crate::sound::AudioBackend;
 use crate::vfs::guest_char_width;
 use anyhow::{ensure, Context, Result};
 
@@ -51,8 +52,13 @@ pub struct FontGlyph {
     pub handle: u64,
 }
 
-impl Scene<'_> {
-    pub(crate) fn load_font(&mut self, args: &FontArgs) -> Result<()> {
+impl Scene {
+    pub(crate) fn load_font(
+        &mut self,
+        scope: SceneScope<'_>,
+        args: &FontArgs,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<()> {
         let roster = args
             .roster
             .as_deref()
@@ -78,7 +84,7 @@ impl Scene<'_> {
         );
         let (fill_rgb, _) = read_color(&args.fill, false)?;
         let (outline_rgb, _) = read_color(&args.outline, false)?;
-        if !self.can_create(&args.name) {
+        if !self.can_create(scope.manager, &args.name) {
             return Ok(());
         }
 
@@ -98,17 +104,27 @@ impl Scene<'_> {
             glyphs.push(FontGlyph { code, handle });
             bytes = rest;
         }
-        let node = self.register(&args.name, super::Kind::Font, 0, 0, 0);
-        self.fonts.push(Font {
-            node,
-            face: face.into(),
-            size,
-            fill_rgb,
-            outline_rgb,
-            weight: weight(&args.weight),
-            direction: direction(&args.direction),
-            glyphs,
-        });
+        self.insert_object(
+            scope.manager,
+            &args.name,
+            Kind::Font,
+            0,
+            0,
+            0,
+            audio,
+            |node| {
+                Object::Font(Font {
+                    node,
+                    face: face.into(),
+                    size,
+                    fill_rgb,
+                    outline_rgb,
+                    weight: weight(&args.weight),
+                    direction: direction(&args.direction),
+                    glyphs,
+                })
+            },
+        );
         self.last_glyph_handle = handle;
         Ok(())
     }

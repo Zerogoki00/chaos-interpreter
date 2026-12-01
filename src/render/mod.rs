@@ -1,11 +1,12 @@
 mod frame;
 pub(crate) mod instance;
 mod vulkan;
+pub use crate::image::{SurfaceId, SurfaceKey};
 pub use frame::{
     compose_cpu, Layer, Mask, Rect, Surface, Transition, FRAME_BYTES, FRAME_CLEAR, FRAME_HEIGHT,
     FRAME_WIDTH,
 };
-pub use vulkan::Vulkan;
+pub use vulkan::{UploadStats, Vulkan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

@@ -1,7 +1,7 @@
 use super::{
     decimal,
     time::{Ease, Tween},
-    Scene,
+    Node, Scene, SceneScope,
 };
 use anyhow::{ensure, Context, Result};
 
@@ -26,8 +26,8 @@ impl FadeArgs {
     }
 }
 
-impl Scene<'_> {
-    pub(crate) fn fade(&mut self, args: &FadeArgs) -> Result<()> {
+impl Scene {
+    pub(crate) fn fade(&mut self, scope: SceneScope<'_>, args: &FadeArgs) -> Result<()> {
         if args.target.is_empty() {
             return Ok(());
         }
@@ -36,16 +36,16 @@ impl Scene<'_> {
                 .as_deref()
                 .context("missing Fade argument 2")?,
         );
-        let names = self.selected(&args.target);
-        let now = self.now;
-        let ease = Ease::parse(args.ease.as_deref().unwrap_or_default());
-        let mut targets = self
-            .nodes_mut()
-            .filter(|n| n.drawable() && names.contains(&n.id))
-            .peekable();
-        if targets.peek().is_none() {
+        let ids: Vec<_> = self
+            .selected(scope.manager, &args.target)
+            .into_iter()
+            .filter(|&id| self.node(id).is_some_and(Node::drawable))
+            .collect();
+        if ids.is_empty() {
             return Ok(());
         }
+        let now = self.now;
+        let ease = Ease::parse(args.ease.as_deref().unwrap_or_default());
         let token = args.opacity.as_deref().context("missing Fade argument 3")?;
         let relative = token.strip_prefix(b"@");
         ensure!(
@@ -53,14 +53,15 @@ impl Scene<'_> {
             "relative Fade variable lookup is pending"
         );
         let value = decimal(relative.unwrap_or(token));
-        for node in targets {
+        for id in ids {
+            let node = self.node_mut(id).unwrap();
             let level = if relative.is_some() {
                 value.wrapping_add(i32::from(node.opacity) * 1000 / 255)
             } else {
                 value
             };
             let opacity = level.clamp(0, 1000) * 255 / 1000;
-            node.fade = Tween::new(now, duration, [i32::from(node.opacity)], [opacity], ease);
+            node.fade = Tween::changing(now, duration, [i32::from(node.opacity)], [opacity], ease);
             if node.fade.is_none() {
                 node.opacity = opacity as u8;
             }

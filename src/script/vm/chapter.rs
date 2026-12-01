@@ -1,7 +1,8 @@
 use super::{Action, Activation, FrameId, Kind, ScriptContext, ScriptFile, Vm};
+use crate::scene::SceneScope;
 use crate::script::source::{space, spaces, width};
-use crate::vfs::Vfs;
-use anyhow::{ensure, Context, Result};
+use crate::vfs::{normalize_guest_path, AssetKey, Vfs};
+use anyhow::{bail, ensure, Result};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -23,7 +24,9 @@ impl Chapter {
 
 pub(super) struct Sources {
     pub files: Vec<Arc<ScriptFile>>,
-    roots: HashMap<Vec<u8>, Range<usize>>,
+    roots: HashMap<AssetKey, Range<usize>>,
+    initial_root_path: Vec<u8>,
+    initial_slots: Range<usize>,
     next_instance: u64,
 }
 
@@ -38,11 +41,23 @@ impl Sources {
         (
             Self {
                 files: root.files.clone(),
-                roots: HashMap::from([(root.files[0].path.clone(), slots)]),
+                roots: HashMap::new(),
+                initial_root_path: normalize_guest_path(&root.files[0].path),
+                initial_slots: slots,
                 next_instance: 1,
             },
             chapter,
         )
+    }
+
+    pub fn with_vfs(root: &ScriptContext, vfs: &Vfs) -> (Self, Chapter) {
+        let (mut sources, chapter) = Self::new(root);
+        if let Ok(Some(asset)) = vfs.find(&root.files[0].path) {
+            sources
+                .roots
+                .insert(asset.cache_key(), sources.initial_slots.clone());
+        }
+        (sources, chapter)
     }
 
     fn open(
@@ -51,24 +66,34 @@ impl Sources {
         path: &[u8],
         name: &[u8],
     ) -> Result<Option<(FrameId, Chapter)>> {
-        let (slots, entry) = if let Some(slots) = self.roots.get(path) {
-            let Some(entry) = ScriptContext::entry(&self.files[slots.clone()], name) else {
-                return Ok(None);
-            };
-            (slots.clone(), entry)
-        } else {
-            let vfs = vfs.context("external chapter requires a mounted game")?;
+        let (slots, entry) = if let Some(vfs) = vfs {
             let Some(asset) = vfs.find(path)? else {
                 return Ok(None);
             };
-            let files = ScriptContext::read_files(vfs, path, asset)?;
-            let Some(entry) = ScriptContext::entry(&files, name) else {
+            let key = asset.cache_key();
+            if let Some(slots) = self.roots.get(&key) {
+                let Some(entry) = ScriptContext::entry(&self.files[slots.clone()], name) else {
+                    return Ok(None);
+                };
+                (slots.clone(), entry)
+            } else {
+                let files = ScriptContext::read_files(vfs, path, asset)?;
+                let Some(entry) = ScriptContext::entry(&files, name) else {
+                    return Ok(None);
+                };
+                let slots = self.files.len()..self.files.len() + files.len();
+                self.files.extend(files);
+                self.roots.insert(key, slots.clone());
+                (slots, entry)
+            }
+        } else if normalize_guest_path(path) == self.initial_root_path {
+            let Some(entry) = ScriptContext::entry(&self.files[self.initial_slots.clone()], name)
+            else {
                 return Ok(None);
             };
-            let slots = self.files.len()..self.files.len() + files.len();
-            self.files.extend(files);
-            self.roots.insert(path.into(), slots.clone());
-            (slots, entry)
+            (self.initial_slots.clone(), entry)
+        } else {
+            bail!("external chapter requires a mounted game");
         };
         let chapter = Chapter {
             instance: self.next_instance,
@@ -96,7 +121,7 @@ impl Sources {
     }
 }
 
-impl Vm<'_> {
+impl Vm {
     pub(super) fn enter_chapter_or_scene(
         &mut self,
         keyword: &[u8],
@@ -144,7 +169,7 @@ impl Vm<'_> {
                 "external call_chapter from a worker is pending"
             );
             self.sources.open(
-                self.vfs,
+                self.vfs.as_deref(),
                 path,
                 if label.is_empty() { b"main" } else { label },
             )?
@@ -157,8 +182,14 @@ impl Vm<'_> {
         let frame = &self.sources.files[id.slot].frames[id.frame];
         let prefix = if scene_call {
             let name = process.qualify(frame.name.clone());
+            let scope = SceneScope::new(local.instance, caller.prefix.as_deref());
             if let Some(scene) = &mut self.scene {
-                scene.execute_command(b"CreateName", std::slice::from_ref(&name))?;
+                scene.execute_command_in(
+                    scope,
+                    b"CreateName",
+                    std::slice::from_ref(&name),
+                    self.host.audio_mut(),
+                )?;
             }
             Some(Rc::from(name))
         } else {
@@ -185,12 +216,15 @@ impl Vm<'_> {
             if let Some(scene) = &mut self.scene {
                 if external {
                     // The external context owns a manager. Its teardown frees locked roots too.
-                    scene.drop_manager(frame.chapter.instance);
+                    scene.drop_manager(frame.chapter.instance, self.host.audio_mut());
                 } else {
                     // 0x45EF20 applies ordinary Delete to a same-context chapter or scene.
-                    scene.execute_command(
+                    let scope = SceneScope::new(frame.chapter.instance, frame.prefix.as_deref());
+                    scene.execute_command_in(
+                        scope,
                         b"Delete",
                         &[frame.prefix.as_deref().unwrap_or(b"*").into()],
+                        self.host.audio_mut(),
                     )?;
                 }
             }

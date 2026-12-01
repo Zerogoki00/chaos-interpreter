@@ -1,30 +1,15 @@
 use super::input::STATES;
 use super::node::join;
-use super::texture::LoadedImage;
-use super::{decimal, exact_target, sprite_position, Ease, Kind, Node, Scene, Tween};
+use super::{
+    decimal, exact_target, sprite_position, Ease, Kind, Node, Object, ProcessEvent, Scene,
+    SceneScope, Tween,
+};
 use crate::image::ImageSurface;
+use crate::sound::{AudioBackend, NullAudio};
 use crate::vfs::display_bytes;
 use anyhow::{bail, Context, Result};
 use std::rc::Rc;
 
-pub(super) enum Content<'a> {
-    Image(LoadedImage<'a>),
-    Mask {
-        image: LoadedImage<'a>,
-        independent: bool,
-    },
-    Choice {
-        state: &'static [u8],
-    },
-    Group,
-    Process {
-        function: Vec<u8>,
-    },
-}
-pub(super) struct Extra<'a> {
-    pub node: Node,
-    pub content: Content<'a>,
-}
 pub(super) struct Transition {
     pub image: Rc<ImageSurface>,
     pub time: Tween<1>,
@@ -33,19 +18,18 @@ pub(super) struct Transition {
     pub to: i32,
 }
 
-impl<'a> Scene<'a> {
-    fn extra(
-        &mut self,
-        name: &[u8],
-        kind: Kind,
-        priority: i32,
-        pos: (i32, i32),
-        content: Content<'a>,
-    ) {
-        let node = self.register(name, kind, priority, pos.0, pos.1);
-        self.extras.push(Extra { node, content });
-    }
+impl Scene {
     pub fn execute_command(&mut self, command: &[u8], args: &[Vec<u8>]) -> Result<()> {
+        self.execute_command_in(SceneScope::ROOT, command, args, &mut NullAudio)
+    }
+
+    pub fn execute_command_in(
+        &mut self,
+        scope: SceneScope<'_>,
+        command: &[u8],
+        args: &[Vec<u8>],
+        audio: &mut dyn AudioBackend,
+    ) -> Result<()> {
         let arg = |i: usize| {
             args.get(i)
                 .map(Vec::as_slice)
@@ -59,22 +43,29 @@ impl<'a> Scene<'a> {
                 let [looping, packed_alpha] =
                     [arg(4)?, arg(5)?].map(|flag| !flag.eq_ignore_ascii_case(b"false"));
                 self.create_movie(
+                    scope,
                     name,
                     decimal(arg(1)?),
                     [arg(2)?, arg(3)?],
                     looping,
                     packed_alpha,
                     arg(6)?,
+                    audio,
                 )?;
             }
             b"LoadImage" | b"CreateMask" => {
                 let mask = command == b"CreateMask";
                 let source = arg(if mask { 4 } else { 1 })?;
-                let Some(image) = self.image_source(source)? else {
+                let Some(image) = (if mask {
+                    self.mask_image_source(scope, source)?
+                } else {
+                    // Native LoadImage (0x40A8C0) loads via 0x4523C0 only, not named images.
+                    self.file_image(source, true)?
+                }) else {
                     return Ok(());
                 };
                 exact_target(name)?;
-                if !self.can_create(name) {
+                if !self.can_create(scope.manager, name) {
                     return Ok(());
                 }
                 if mask {
@@ -84,85 +75,109 @@ impl<'a> Scene<'a> {
                         image.surface.width,
                         image.surface.height,
                     )?;
-                    let independent = args.get(5).is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
-                    if let Some(pos) = pos {
-                        self.extra(
+                    let inherit_position =
+                        args.get(5).is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
+                    if let Some((x, y)) = pos {
+                        self.insert_object(
+                            scope.manager,
                             name,
                             Kind::Mask,
                             decimal(arg(1)?),
-                            pos,
-                            Content::Mask { image, independent },
+                            x,
+                            y,
+                            audio,
+                            |node| Object::Mask {
+                                node,
+                                image,
+                                inherit_position,
+                            },
                         );
                     } else {
-                        self.remove(name);
+                        self.remove_at(scope.manager, name, audio);
                     }
                 } else {
-                    self.extra(name, Kind::Image, 0, (0, 0), Content::Image(image));
+                    self.insert_object(scope.manager, name, Kind::Image, 0, 0, 0, audio, |node| {
+                        Object::Image { node, image }
+                    });
                 }
             }
             b"CreateName" => {
                 exact_target(name)?;
-                if self.can_create(name) {
-                    self.extra(name, Kind::Group, 0, (0, 0), Content::Group);
+                if self.can_create(scope.manager, name) {
+                    self.insert_object(
+                        scope.manager,
+                        name,
+                        Kind::Group,
+                        0,
+                        0,
+                        0,
+                        audio,
+                        Object::Group,
+                    );
                 }
             }
             b"CreateChoice" => {
                 exact_target(name)?;
-                if self.can_create(name) {
-                    self.extra(
-                        name,
-                        Kind::Choice,
-                        0,
-                        (0, 0),
-                        Content::Choice {
+                if self.can_create(scope.manager, name) {
+                    self.insert_object(scope.manager, name, Kind::Choice, 0, 0, 0, audio, |node| {
+                        Object::Choice {
+                            node,
                             state: b"MouseUsual",
-                        },
-                    );
+                        }
+                    });
                     for state in STATES {
-                        self.extra(&join(name, state), Kind::Group, 0, (0, 0), Content::Group);
+                        self.insert_object(
+                            scope.manager,
+                            &join(name, state),
+                            Kind::Group,
+                            0,
+                            0,
+                            0,
+                            audio,
+                            Object::Group,
+                        );
                     }
                 }
             }
             b"CreateProcess" => {
                 exact_target(name)?;
                 let function = arg(4)?;
-                if !function.is_empty() && self.can_create(name) {
-                    self.extra(
+                if !function.is_empty() && self.can_create(scope.manager, name) {
+                    let id = self.insert_object(
+                        scope.manager,
                         name,
                         Kind::Process,
                         decimal(arg(1)?),
-                        (decimal(arg(2)?), decimal(arg(3)?)),
-                        Content::Process {
+                        decimal(arg(2)?),
+                        decimal(arg(3)?),
+                        audio,
+                        |node| Object::Process {
+                            node,
                             function: function.to_vec(),
                         },
                     );
-                    self.events.push((
-                        self.manager,
-                        super::ProcessEvent::Create {
-                            object: name.into(),
-                            function: function.into(),
-                        },
-                    ));
+                    self.events.push(ProcessEvent::Create {
+                        id,
+                        manager: scope.manager,
+                        object: name.into(),
+                        function: function.into(),
+                    });
                 }
             }
             b"Delete" => {
-                for id in self.selected(name) {
-                    if let Some(node) = self.node(id).filter(|n| !n.locked) {
-                        let (manager, path) = (node.manager, node.name.clone());
-                        self.remove_objects(manager, Some(&path));
+                for id in self.selected(scope.manager, name) {
+                    if self.node(id).is_some_and(|n| !n.locked) {
+                        self.remove_subtree(id, audio);
                     }
                 }
             }
             b"SetLoop" => {
                 let enabled = arg(1)?.eq_ignore_ascii_case(b"true");
-                let names = self.selected(name);
-                for s in self
-                    .sounds
-                    .objects
-                    .iter_mut()
-                    .filter(|s| names.contains(&s.id))
-                {
-                    s.looping = enabled;
+                for id in self.selected(scope.manager, name) {
+                    if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
+                        sound.looping = enabled;
+                        audio.set_loop(sound.sound_id(), enabled);
+                    }
                 }
             }
             b"Move" | b"Zoom" => {
@@ -170,7 +185,7 @@ impl<'a> Scene<'a> {
                 let xy = [arg(2)?, arg(3)?];
                 let ease = Ease::parse(args.get(4).map_or(&[], Vec::as_slice));
                 let now = self.now;
-                for id in self.selected(name) {
+                for id in self.selected(scope.manager, name) {
                     let node = self.node_mut(id).unwrap();
                     let moving = command == b"Move";
                     let from = if moving { [node.x, node.y] } else { node.zoom };
@@ -179,7 +194,7 @@ impl<'a> Scene<'a> {
                             .strip_prefix(b"@")
                             .map_or_else(|| decimal(xy[i]), |v| from[i].wrapping_add(decimal(v)))
                     });
-                    let tween = Tween::new(now, duration, from, to, ease);
+                    let tween = Tween::timed(now, duration, from, to, ease);
                     if moving {
                         node.movement = tween;
                         if tween.is_none() {
@@ -199,24 +214,31 @@ impl<'a> Scene<'a> {
                 let to = decimal(arg(3)?).clamp(0, 1000);
                 let edge = decimal(arg(4)?).clamp(0, 1000);
                 let ease = Ease::parse(arg(5)?);
-                let mut names = self.selected(name);
-                names.retain(|&id| self.node(id).is_some_and(Node::drawable));
-                if names.is_empty() {
+                let mut ids = self.selected(scope.manager, name);
+                ids.retain(|&id| self.node(id).is_some_and(Node::drawable));
+                if ids.is_empty() {
                     return Ok(());
                 }
                 let source = arg(6)?;
+                if source.eq_ignore_ascii_case(b"null") {
+                    for id in ids {
+                        self.transitions.remove(&id);
+                    }
+                    return Ok(());
+                }
                 if source == b"SCREEN" {
                     // The native callback clears each target's old transition before its own capture.
                     bail!("DrawTransition SCREEN capture per target is pending");
                 }
-                let Some(image) = self.image_source(source)? else {
+                // Native DrawTransition callback (0x440440) loads via 0x46F980 only (no named images).
+                let Some(image) = self.file_image(source, false)? else {
                     return Ok(());
                 };
-                for id in names {
+                for id in ids {
                     self.transitions.remove(&id);
                     let first = from * 255 / 1000;
                     let last = to * 255 / 1000;
-                    let movement = Tween::new(self.now, duration, [first], [last], ease);
+                    let movement = Tween::timed(self.now, duration, [first], [last], ease);
                     if let Some(time) =
                         movement.or_else(|| (to < 1000).then(|| Tween::finished(self.now, [last])))
                     {
@@ -236,9 +258,10 @@ impl<'a> Scene<'a> {
             b"SetNextFocus" => {
                 let dest = arg(1)?;
                 let direction = arg(2)?.to_ascii_uppercase();
-                if let (Some(&source), Some(&dest)) =
-                    (self.selected(name).first(), self.selected(dest).first())
-                {
+                if let (Some(&source), Some(&dest)) = (
+                    self.selected(scope.manager, name).first(),
+                    self.selected(scope.manager, dest).first(),
+                ) {
                     self.links.insert((source, direction), dest);
                 }
             }

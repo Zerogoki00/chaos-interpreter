@@ -1,6 +1,6 @@
-use super::{decimal, exact_target, sprite_position, Scene};
-use super::{hierarchy::Content, Kind};
+use super::{decimal, exact_target, qualify, sprite_position, Kind, Object, Scene, SceneScope};
 use crate::image::{decode_image, ImageSurface};
+use crate::sound::AudioBackend;
 use crate::vfs::{display_bytes, Asset};
 use anyhow::{bail, Context, Result};
 use std::rc::Rc;
@@ -23,25 +23,50 @@ impl TextureArgs {
 
 /// Origin of a sprite's pixels, retained when it borrows a named image.
 #[derive(Clone)]
-pub enum TextureSource<'a> {
-    Asset(Asset<'a>),
+pub enum TextureSource {
+    Asset(Asset),
     Screen,
 }
 
-pub struct Texture<'a> {
+pub struct Texture {
     pub(crate) node: crate::scene::Node,
-    pub source: TextureSource<'a>,
+    pub source: TextureSource,
     pub surface: Rc<ImageSurface>,
 }
 
 #[derive(Clone)]
-pub(super) struct LoadedImage<'a> {
-    pub source: TextureSource<'a>,
+pub(super) struct LoadedImage {
+    pub source: TextureSource,
     pub surface: Rc<ImageSurface>,
 }
 
-impl<'a> Scene<'a> {
-    pub(super) fn image_source(&self, source: &[u8]) -> Result<Option<LoadedImage<'a>>> {
+impl Scene {
+    fn named_image(&self, scope: SceneScope<'_>, source: &[u8]) -> Option<LoadedImage> {
+        // Native 0x43A180 resolves @alias globally and qualifies non-@ names with the
+        // calling frame's scene/process prefix inside the current manager.
+        let target = qualify(scope, source);
+        if !target.starts_with(b"@") && !target.contains(&b'*') {
+            return match self
+                .id_at(scope.manager, &target)
+                .and_then(|id| self.objects.get(&id))
+            {
+                Some(Object::Image { image, .. }) => Some(image.clone()),
+                _ => None,
+            };
+        }
+        self.objects.values().find_map(|obj| match obj {
+            Object::Image { node, image } if self.matches(node, &target, Some(scope.manager)) => {
+                Some(image.clone())
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn file_image(
+        &self,
+        source: &[u8],
+        record_gallery: bool,
+    ) -> Result<Option<LoadedImage>> {
         match source {
             b"" => return Ok(None),
             b"SCREEN" => {
@@ -54,32 +79,16 @@ impl<'a> Scene<'a> {
             b"VIDEO" => bail!("CreateTexture VIDEO capture is pending"),
             _ => {}
         }
-        let named = || {
-            self.extras.iter().find_map(|e| {
-                if !self.matches(&e.node, source, Some(self.manager)) {
-                    return None;
-                }
-                match &e.content {
-                    Content::Image(resource) => Some(resource.clone()),
-                    _ => None,
-                }
-            })
-        };
-        if source.contains(&b'/') {
-            if let Some(image) = named() {
-                return Ok(Some(image));
-            }
-        }
         let Some(asset) = self.vfs.find(source)? else {
-            return Ok(named());
+            return Ok(None);
         };
         let bytes = asset.read_all()?;
         let Some(surface) =
             decode_image(&bytes).with_context(|| format!("loading texture {asset}"))?
         else {
-            return Ok(named());
+            return Ok(None);
         };
-        if records_gallery_progress(source) {
+        if record_gallery && records_gallery_progress(source) {
             bail!(
                 "CreateTexture gallery progress is pending for {}",
                 display_bytes(source)
@@ -91,25 +100,76 @@ impl<'a> Scene<'a> {
         }))
     }
 
-    pub(crate) fn create_texture(&mut self, args: &TextureArgs) -> Result<()> {
-        let Some(image) = self.image_source(&args.source)? else {
+    /// Native CreateTexture (0x4083C0): checks named image first when raw source has `/`,
+    /// then file/SCREEN/VIDEO (with gallery hook), then named image fallback.
+    fn texture_image_source(
+        &self,
+        scope: SceneScope<'_>,
+        source: &[u8],
+    ) -> Result<Option<LoadedImage>> {
+        if matches!(source, b"" | b"SCREEN" | b"VIDEO") {
+            return self.file_image(source, true);
+        }
+        if source.contains(&b'/') {
+            if let Some(image) = self.named_image(scope, source) {
+                return Ok(Some(image));
+            }
+        }
+        match self.file_image(source, true)? {
+            Some(image) => Ok(Some(image)),
+            None => Ok(self.named_image(scope, source)),
+        }
+    }
+
+    /// Native CreateMask (0x408DE0): tries file/SCREEN/VIDEO first, then named image.
+    pub(super) fn mask_image_source(
+        &self,
+        scope: SceneScope<'_>,
+        source: &[u8],
+    ) -> Result<Option<LoadedImage>> {
+        if matches!(source, b"" | b"SCREEN" | b"VIDEO") {
+            return self.file_image(source, false);
+        }
+        match self.file_image(source, false)? {
+            Some(image) => Ok(Some(image)),
+            None => Ok(self.named_image(scope, source)),
+        }
+    }
+
+    pub(crate) fn create_texture(
+        &mut self,
+        scope: SceneScope<'_>,
+        args: &TextureArgs,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<()> {
+        let Some(image) = self.texture_image_source(scope, &args.source)? else {
             return Ok(());
         };
         exact_target(&args.name)?;
-        if !self.can_create(&args.name) {
+        if !self.can_create(scope.manager, &args.name) {
             return Ok(());
         }
         let position =
             sprite_position(&args.x, &args.y, image.surface.width, image.surface.height)?;
         if let Some((x, y)) = position {
-            let node = self.register(&args.name, Kind::Texture, decimal(&args.priority), x, y);
-            self.textures.push(Texture {
-                node,
-                source: image.source,
-                surface: image.surface,
-            });
+            self.insert_object(
+                scope.manager,
+                &args.name,
+                Kind::Texture,
+                decimal(&args.priority),
+                x,
+                y,
+                audio,
+                |node| {
+                    Object::Texture(Texture {
+                        node,
+                        source: image.source,
+                        surface: image.surface,
+                    })
+                },
+            );
         } else {
-            self.remove(&args.name);
+            self.remove_at(scope.manager, &args.name, audio);
         }
         Ok(())
     }
@@ -133,7 +193,7 @@ fn records_gallery_progress(source: &[u8]) -> bool {
     basename.starts_with(b"ev") || basename.starts_with(b"bg")
 }
 
-impl std::ops::Deref for Texture<'_> {
+impl std::ops::Deref for Texture {
     type Target = crate::scene::Node;
     fn deref(&self) -> &Self::Target {
         &self.node
