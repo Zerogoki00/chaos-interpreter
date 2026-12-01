@@ -2,6 +2,8 @@
 
 These instructions apply throughout this repository. Read the README and inspect the affected modules before editing. Write comments and code-authored strings in English. Preserve original guest names, paths, and script literals. The native engine analysis lives in `../nss_analysis/` alongside this checkout in the game installation. [Project README](README.md)
 
+For analyzing native code, prefer ida-pro-mcp.
+
 ## Current architecture
 
 The Cargo package builds the NSS library and Linux player. `src/main.rs` mounts the game and loads the configured script index. `src/player.rs` drives the same `Vm::with_vfs` for both `run` and `play`. The headless runner advances a virtual clock to guest deadlines. The window supplies elapsed time and input edges, then presents the scene through Vulkan. The CLI also exposes `boot`, `asset`, `verify-index` and `verify-pixels`.
