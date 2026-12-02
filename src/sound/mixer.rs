@@ -267,7 +267,7 @@ impl Track {
             Category::Voice => 50,
             Category::Silent => 0,
         };
-        let seg_frames = ((u64::from(info.sample_rate) / 1000) * seg_ms).max(1) as usize;
+        let seg_frames = ((u64::from(info.sample_rate) * seg_ms) / 1000).max(1) as usize;
         Ok(Self {
             category: src.category,
             decoder,
@@ -392,13 +392,15 @@ impl Track {
             return;
         }
         let mut target = frame.min(self.info.total_frames);
-        if self.playback == Playback::Playing && self.looping && target >= self.info.total_frames {
+        if self.playback == Playback::Playing && self.looping {
             let (loop_start, limit) = self.active_loop_range();
             if limit == 0 || loop_start >= limit {
                 self.stop_at_eof();
                 return;
             }
-            target = loop_start;
+            if target >= limit {
+                target = loop_start;
+            }
         }
         self.frame_pos = target;
         self.frac_pos = 0.0;
@@ -532,6 +534,7 @@ impl Track {
         let need_from = self.buf_start + self.buf.len() as u64;
         if self.decoder_pos != need_from {
             if self.decoder.seek_frame(need_from).is_err() {
+                self.decoder_pos = u64::MAX;
                 return false;
             }
             self.decoder_pos = need_from;
@@ -554,6 +557,7 @@ impl Track {
                 }
                 Err(_) => {
                     self.buf.truncate(old_len);
+                    self.decoder_pos = u64::MAX;
                     break;
                 }
             }
@@ -730,7 +734,7 @@ impl Track {
 
                 let next_pos = self.frac_pos + step;
                 let advance = next_pos.floor() as u64;
-                self.frac_pos = next_pos - (advance as f64);
+                self.frac_pos = (next_pos - (advance as f64)).clamp(0.0, 1.0 - f64::EPSILON);
                 if advance > 0 {
                     self.advance_cursor_frames(advance, loop_start, limit);
                     if self.playback != Playback::Playing {
@@ -836,6 +840,10 @@ impl Track {
             return;
         }
         let target_frame = self.frame_pos;
+        if !self.looping && !self.ensure_buffered(target_frame, 1) {
+            self.stop_at_eof();
+            return;
+        }
         self.frac_pos = new_frac;
         self.fill_trailing_amp_window(target_frame, wrapped, loop_start, limit);
     }

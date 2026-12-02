@@ -336,9 +336,10 @@ impl Scene {
     }
 
     pub(crate) fn sync_all_audio(&mut self, audio: &mut dyn AudioBackend) -> Result<()> {
-        audio.sync_clock_ms(self.now);
+        // Phase 1: open/probe all audio tracks before starting playback or mutating scene state so
+        // a failure rolls back cleanly without emitting a brief audio blip on real-time backends.
         let mut created = Vec::new();
-        for obj in self.objects.values_mut() {
+        for obj in self.objects.values() {
             if let Object::Sound(sound) = obj {
                 let id = sound.sound_id();
                 let source = SoundSource {
@@ -352,6 +353,14 @@ impl Scene {
                     return Err(err);
                 }
                 created.push(id);
+            }
+        }
+
+        // Phase 2 (infallible): sync headless clock and configure parameters/positions/playback.
+        audio.sync_clock_ms(self.now);
+        for obj in self.objects.values_mut() {
+            if let Object::Sound(sound) = obj {
+                let id = sound.sound_id();
                 audio.set_volume(id, sound.volume);
                 audio.set_pan(id, sound.pan);
                 audio.set_frequency(id, sound.frequency);
@@ -374,14 +383,19 @@ impl Scene {
                         }
                     }
                     Playback::Paused => {
-                        if pos > 0 {
-                            audio.seek_ms(id, pos);
+                        if !sound.looping && duration > 0 && pos >= duration {
+                            sound.playback = Playback::Stopped;
+                            audio.set_playback(id, Playback::Stopped);
+                        } else {
+                            if pos > 0 {
+                                audio.seek_ms(id, pos);
+                            }
+                            audio.set_playback(id, Playback::Paused);
                         }
-                        audio.set_playback(id, Playback::Paused);
                     }
                     Playback::Stopped => {
                         audio.set_playback(id, Playback::Stopped);
-                        if pos > 0 {
+                        if pos > 0 && (duration == 0 || pos < duration) {
                             audio.seek_ms(id, pos);
                         }
                     }

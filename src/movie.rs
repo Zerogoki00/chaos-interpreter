@@ -120,6 +120,40 @@ impl MovieDecoder {
         self.known_end_ms().or(self.reader.probed_duration_ms)
     }
 
+    /// Seek to `ms` only when strictly within the stream's duration, returning `Ok(true)` if the
+    /// seek took effect or `Ok(false)` if `ms >= duration_ms` (leaving the displayed picture
+    /// pixel-identical, even on containers without header duration).
+    pub fn seek_within_duration(&mut self, ms: u64, looping: bool) -> Result<bool> {
+        if self.duration_ms().is_some_and(|dur| ms >= dur) {
+            return Ok(false);
+        }
+        let prev_pts = self.current_pts;
+        let prev_finished = self.finished;
+        self.sample(ms, looping)?;
+        if self.known_end_ms().is_some_and(|dur| ms >= dur) {
+            // Rewind and restore the exact previously displayed presentation timestamp in
+            // time_base units so an ignored seek never advances a paused or mid-interval frame.
+            self.restore_pts(prev_pts, prev_finished)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn restore_pts(&mut self, target_pts: u64, finished: bool) -> Result<()> {
+        self.reader.rewind()?;
+        self.next = Some(self.reader.next_picture()?.ok_or(ffmpeg::Error::Eof)?);
+        self.current_pts = 0;
+        while self.next.as_ref().is_some_and(|p| p.pts <= target_pts) {
+            let picture = self.next.as_ref().unwrap();
+            self.scaler.run(&picture.frame, &mut self.bgr)?;
+            copy_pixels(&self.bgr, &mut self.surface);
+            self.current_pts = picture.pts;
+            self.next = self.reader.next_picture()?;
+        }
+        self.finished = finished;
+        Ok(())
+    }
+
     pub fn sample(&mut self, elapsed_ms: u64, looping: bool) -> Result<()> {
         let Rational(num, den) = self.reader.time_base;
         let elapsed = u128::from(elapsed_ms) * den as u128 / (num as u128 * 1000);

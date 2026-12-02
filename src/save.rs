@@ -613,6 +613,8 @@ pub enum SavedObjectPayload {
         last_copy: u64,
         #[serde(default)]
         seek_offset_ms: u64,
+        #[serde(default)]
+        finished: bool,
     },
     Sound {
         category: SavedCategory,
@@ -1515,6 +1517,7 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                 clock: m.clock.into(),
                 last_copy: m.last_copy,
                 seek_offset_ms: m.seek_offset_ms,
+                finished: m.is_finished(),
             },
             Object::Sound(s) => {
                 let (playing, raw_pos) = audio.playback_state(s.sound_id());
@@ -1679,6 +1682,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 clock,
                 last_copy,
                 seek_offset_ms,
+                finished,
             } => {
                 ensure!(
                     *last_copy <= saved.now,
@@ -1706,6 +1710,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     (*clock).into(),
                     *last_copy,
                     *seek_offset_ms,
+                    *finished,
                     saved.now,
                 )?;
                 Object::Movie(Box::new(movie))

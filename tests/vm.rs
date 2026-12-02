@@ -4836,3 +4836,254 @@ chapter main {
     assert_eq!(vm.host().audio().playback_state(hover_id), (true, 0));
     Ok(())
 }
+
+#[test]
+fn movie_eof_save_restore_paused_ignored_set_stream_and_audio_sync_hardening() -> Result<()> {
+    use nss_emulator::host::HeadlessHost;
+    use nss_emulator::scene::SceneScope;
+    use nss_emulator::sound::{AudioBackend, Playback, SoundId, SoundSource};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let root = tempdir()?;
+    let frames = vec![[8_000i16, 8_000i16]; 8_820]; // 200 ms WAV
+    fs::write(root.path().join("se.wav"), synth_wav_16(44_100, 2, &frames))?;
+    fs::write(
+        root.path().join("se2.wav"),
+        synth_wav_16(44_100, 2, &frames),
+    )?;
+    fs::write(
+        root.path().join("clip.nut"),
+        include_bytes!("../fixtures/movie_timestamps.nut"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+
+    // 1. Finished non-looping movie saved at EOF must stay at EOF (final frame + RemainTime==0)
+    //    across Save/Load even if SetStream was previously used before EOF.
+    let ctx = context(
+        br#"
+chapter main {
+    CreateMovie("mv", 1, 0, 0, false, false, "clip.nut");
+    SetStream("mv", 80);
+    Wait(224);
+    $rem_before = RemainTime("mv");
+    Save(1);
+    WaitKey();
+}
+"#,
+    )?;
+    let mut vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    for _ in 0..200 {
+        if vm.step()?.is_some() {
+            continue;
+        }
+        if let Some(d) = vm.next_deadline() {
+            vm.advance_to(d)?;
+        } else {
+            break;
+        }
+    }
+    assert_eq!(vm.variables.get(b"$rem_before"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        vm.scene().unwrap().movie(b"mv").unwrap().frame_pts_us(),
+        160_000
+    );
+    assert!(vm.scene().unwrap().movie(b"mv").unwrap().is_finished());
+
+    vm.load_save(1, false)?;
+    let mv_restored = vm.scene().unwrap().movie(b"mv").unwrap();
+    assert!(!mv_restored.is_playing());
+    assert!(mv_restored.is_finished());
+    assert_eq!(mv_restored.frame_pts_us(), 160_000);
+    assert_eq!(
+        vm.scene()
+            .unwrap()
+            .remain_time_with(SceneScope::ROOT, b"mv", vm.host().audio()),
+        0
+    );
+
+    // 2. Paused movie on container without header duration (`clip.nut`) must keep its exact
+    //    displayed frame when an out-of-range SetStream(9999) is ignored.
+    let ctx2 = context(
+        br#"
+chapter main {
+    CreateMovie("mv", 1, 0, 0, false, false, "clip.nut");
+    Wait(39);
+    Wait(6);
+    Request("mv", Pause);
+    SetStream("mv", 9999);
+    WaitKey();
+}
+"#,
+    )?;
+    let mut vm2 = Vm::with_host(
+        &ctx2,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    while vm2.step()?.is_some() {}
+    vm2.advance_to(39)?;
+    while vm2.step()?.is_some() {}
+    vm2.advance_to(45)?;
+    while vm2.step()?.is_some() {}
+    let mv2 = vm2.scene().unwrap().movie(b"mv").unwrap();
+    assert!(!mv2.is_playing());
+    assert_eq!(mv2.frame_pts_us(), 0);
+
+    // 3. Restoring a Stopped sound with out-of-range position_ms >= duration_ms must ignore the
+    //    out-of-range offset so a subsequent Request(Play) plays normally from frame 0, while
+    //    restoring a Paused non-looping sound at position_ms >= duration_ms settles to Stopped.
+    let ctx3 = context(
+        br#"
+chapter main {
+    CreateSound("s_stop", SE, "se");
+    CreateSound("s_pause", SE, "se2");
+    Request("s_pause", Play);
+    Request("s_pause", Pause);
+    Save(2);
+    WaitKey();
+    Request("s_stop", Play);
+    $rem_play = RemainTime("s_stop");
+    $rem_pause = RemainTime("s_pause");
+}
+"#,
+    )?;
+    let mut vm3 = Vm::with_host(
+        &ctx3,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    while vm3.step()?.is_some() {}
+    let raw = vm3.host().read_save(2)?.unwrap();
+    let json = String::from_utf8(raw)?;
+    let tampered = json.replace("\"position_ms\": 0", "\"position_ms\": 500");
+    assert_ne!(json, tampered);
+    vm3.host_mut().write_save(2, tampered.as_bytes())?;
+    vm3.load_save(2, false)?;
+    assert_eq!(
+        vm3.scene()
+            .unwrap()
+            .sounds()
+            .get(b"s_pause")
+            .unwrap()
+            .playback,
+        Playback::Stopped
+    );
+    while vm3.step()?.is_some() {}
+    vm3.key_pressed();
+    while vm3.step()?.is_some() {}
+    assert_eq!(vm3.variables.get(b"$rem_play"), Some(&Value::Number(200.0)));
+    assert_eq!(vm3.variables.get(b"$rem_pause"), Some(&Value::Number(0.0)));
+
+    // 4. Two-phase `sync_all_audio` rollback: if restoring sound #2 fails `audio.create`, sound #1
+    //    must NEVER be started (`Playback::Playing`) on the backend before rollback!
+    // 5. `activate_state` on a non-tracking backend must emit `Stopped` before `Playing` when a
+    //    choice sound was `Paused` even at `position_ms == 0`.
+    struct SpyAudio {
+        events: Rc<RefCell<Vec<(SoundId, &'static str)>>>,
+        fail_on_create_count: Rc<RefCell<Option<usize>>>,
+        creates: usize,
+    }
+    impl AudioBackend for SpyAudio {
+        fn create(&mut self, id: SoundId, _src: &SoundSource) -> Result<()> {
+            self.creates += 1;
+            self.events.borrow_mut().push((id, "create"));
+            if *self.fail_on_create_count.borrow() == Some(self.creates) {
+                anyhow::bail!("simulated audio create failure");
+            }
+            Ok(())
+        }
+        fn remove(&mut self, id: SoundId) {
+            self.events.borrow_mut().push((id, "remove"));
+        }
+        fn set_playback(&mut self, id: SoundId, p: Playback) {
+            let tag = match p {
+                Playback::Stopped => "stop",
+                Playback::Playing => "play",
+                Playback::Paused => "pause",
+            };
+            self.events.borrow_mut().push((id, tag));
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let fail_on = Rc::new(RefCell::new(None));
+    let ctx4 = context(
+        br#"
+chapter main {
+    CreateSound("a", SE, "se");
+    Request("a", Play);
+    CreateSound("b", SE, "se2");
+    Request("b", Play);
+    CreateChoice("btn");
+    CreateColor("btn/MouseUsual/hit", 1, 0, 0, 20, 20, WHITE);
+    CreateSound("btn/MouseOver/hover", SE, "se");
+    Request("btn/MouseOver/hover", Play);
+    Request("btn/MouseOver/hover", Pause);
+    Save(3);
+    select {
+        case btn: {}
+    }
+}
+"#,
+    )?;
+    let mut vm4 = Vm::with_host(
+        &ctx4,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::new().with_audio(Box::new(SpyAudio {
+            events: Rc::clone(&events),
+            fail_on_create_count: Rc::clone(&fail_on),
+            creates: 0,
+        }))),
+    );
+    while vm4.step()?.is_some() {}
+    assert!(vm4.waiting_for_choice());
+
+    // Hover button whose sound is Paused at pos 0 on non-tracking backend -> must Stop then Play!
+    events.borrow_mut().clear();
+    let hover_id = vm4
+        .scene()
+        .unwrap()
+        .sounds()
+        .get(b"btn/MouseOver/hover")
+        .unwrap()
+        .sound_id();
+    vm4.pointer(Some((5, 5)));
+    assert_eq!(
+        *events.borrow(),
+        vec![(hover_id, "stop"), (hover_id, "play")],
+        "Paused choice sound at pos=0 on non-tracking backend must stop before playing"
+    );
+
+    // Fail Load on the 2nd sound's create (after 3 initial creates -> create #5 fails):
+    // Sound #1 ("a") must NEVER receive "play" during the failed new-scene sync!
+    events.borrow_mut().clear();
+    *fail_on.borrow_mut() = Some(5);
+    assert!(vm4.load_save(3, false).is_err());
+    let log = events.borrow();
+    let first_remove_idx = log.iter().position(|&(_, tag)| tag == "remove").unwrap();
+    // After clearing old scene (3 removes), new scene creates #1, fails #2, removes #1, then rolls back.
+    // Find the window between the initial clear and the rollback creates.
+    let new_sync_start = log[first_remove_idx..]
+        .iter()
+        .position(|&(_, tag)| tag == "create")
+        .unwrap()
+        + first_remove_idx;
+    let rollback_remove = log[new_sync_start..]
+        .iter()
+        .position(|&(_, tag)| tag == "remove")
+        .unwrap()
+        + new_sync_start;
+    assert!(
+        !log[new_sync_start..=rollback_remove]
+            .iter()
+            .any(|&(_, tag)| tag == "play"),
+        "failed sync_all_audio started playback on sound #1 before sound #2 opened: {:?}",
+        &log[new_sync_start..=rollback_remove]
+    );
+    Ok(())
+}

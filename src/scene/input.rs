@@ -117,7 +117,11 @@ impl Scene {
                 // Skip the redundant Stop on non-tracking mock backends when idle so their
                 // callback logs stay minimal.
                 let (playing, pos) = audio.playback_state(sid);
-                if audio.tracks_playback() || playing || pos > 0 {
+                if audio.tracks_playback()
+                    || sound.playback == Playback::Paused
+                    || playing
+                    || pos > 0
+                {
                     audio.set_playback(sid, Playback::Stopped);
                 }
                 sound.playback = Playback::Playing;

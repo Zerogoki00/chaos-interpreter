@@ -789,6 +789,36 @@ fn installed_ogg_vorbis_ch00_and_00100010ta_timing_loop_seek_amplitude_and_wait_
             mv_vm.variables.get(b"$mv_rem64"),
             Some(&Value::Number((mv_dur0 - 64) as f64))
         );
+
+        // Advance `dx/mvout.ngs` to EOF, save, and reload: must keep final frame and RemainTime == 0.
+        let eof_t = mv_vm.guest_time_ms() + mv_dur0 + 100;
+        mv_vm.advance_to(eof_t)?;
+        let eof_pts = mv_vm.scene().unwrap().movie(b"mv").unwrap().frame_pts_us();
+        assert!(!mv_vm.scene().unwrap().movie(b"mv").unwrap().is_playing());
+        assert!(mv_vm.scene().unwrap().movie(b"mv").unwrap().is_finished());
+        assert!(eof_pts > 0);
+        assert_eq!(
+            mv_vm.scene().unwrap().remain_time_with(
+                nss_emulator::scene::SceneScope::ROOT,
+                b"mv",
+                mv_vm.host().audio(),
+            ),
+            0
+        );
+        let snap = mv_vm.save_snapshot()?;
+        mv_vm.restore_snapshot(&snap)?;
+        let mv_after = mv_vm.scene().unwrap().movie(b"mv").unwrap();
+        assert!(!mv_after.is_playing());
+        assert!(mv_after.is_finished());
+        assert_eq!(mv_after.frame_pts_us(), eof_pts);
+        assert_eq!(
+            mv_vm.scene().unwrap().remain_time_with(
+                nss_emulator::scene::SceneScope::ROOT,
+                b"mv",
+                mv_vm.host().audio(),
+            ),
+            0
+        );
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&tmp);

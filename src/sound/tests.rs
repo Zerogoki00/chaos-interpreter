@@ -748,15 +748,19 @@ fn vorbis_seek_matches_linear_decode_across_short_mid_and_near_eof_offsets() -> 
     };
 
     // Representative matrix covering stereo BGM, mono voice, single-audio-page SE (EOS padding),
-    // multi-page SE with continuation EOS pages, and tiny trailing continuation pages.
+    // multi-page SE with continuation EOS pages, single-packet continuation EOS, 48 kHz SE, and
+    // installed PCM WAVE.
     for path in [
         "sound/bgm/ch00.ogg",
         "voice/ch01/00100010ta.ogg",
+        "voice/ch04/09000040ay.ogg",
         "sound/se/se_擬音_杭_突き刺さる.ogg",
         "sound/se/se_日常_pc_マウスクリック03.ogg",
         "sound/se/se_映像_拓巳光と消える.ogg",
+        "sound/se/se_映像_七海消える.ogg",
         "sound/se/se_擬音_地を蹴る.ogg",
         "sound/se/se_背景_崩壊渋谷_神泉駅ホーム_loop.ogg",
+        "cg/sys/config/test.wav",
     ] {
         check_file(path)?;
     }
@@ -1137,5 +1141,458 @@ fn mixer_advance_to_is_monotonic_pause_if_playing_rejects_eof_and_loop_seek_wrap
     audio.seek_ms(id, 200);
     assert_eq!(audio.playback_state(id), (true, 100));
     assert_eq!(audio.amplitude(id), 12_000);
+    Ok(())
+}
+
+#[test]
+fn mixer_custom_loop_end_seek_and_48khz_resampling_parity() -> Result<()> {
+    let dir = tempdir()?;
+    // 200 ms stereo 44.1 kHz WAV: [0..100ms)=4000, [100..150ms)=12000, [150..200ms)=20000.
+    let mut frames = Vec::with_capacity(8_820);
+    frames.extend(std::iter::repeat_n([4_000i16, 4_000i16], 4_410));
+    frames.extend(std::iter::repeat_n([12_000i16, 12_000i16], 2_205));
+    frames.extend(std::iter::repeat_n([20_000i16, 20_000i16], 2_205));
+    fs::write(
+        dir.path().join("tone44.wav"),
+        make_wav(44_100, 2, 16, &[], &pcm16_bytes(&frames, 2)),
+    )?;
+
+    // 250 ms stereo 48 kHz WAV (matching shipped 48 kHz SE files): [0..125ms)=5000, [125..250ms)=15000.
+    let mut frames48 = Vec::with_capacity(12_000);
+    frames48.extend(std::iter::repeat_n([5_000i16, 5_000i16], 6_000));
+    frames48.extend(std::iter::repeat_n([15_000i16, 15_000i16], 6_000));
+    fs::write(
+        dir.path().join("tone48.wav"),
+        make_wav(48_000, 2, 16, &[], &pcm16_bytes(&frames48, 2)),
+    )?;
+
+    let vfs = Vfs::mount(dir.path())?;
+    let src44 = SoundSource {
+        category: Category::Bgm,
+        asset: find_asset(&vfs, b"tone44")?,
+    };
+    let mut audio = SoftwareAudio::new();
+    let id = SoundId(1);
+    audio.create(id, &src44)?;
+    audio.set_loop(id, true);
+    audio.set_loop_point(id, 100, 150);
+    audio.set_playback(id, Playback::Playing);
+
+    // Seeking a Playing looping track to 170 ms (between custom loop_end=150 and duration=200)
+    // must immediately wrap to loop_start=100 (matching set_playback/mix_into/advance_headless).
+    audio.seek_ms(id, 170);
+    assert_eq!(audio.playback_state(id), (true, 100));
+    assert_eq!(audio.amplitude(id), 12_000);
+
+    // 48 kHz resampling parity: compare real-time `mix_into`, small-step `advance_to`, and
+    // single-jump fast-forward `advance_to` on looping and non-looping tracks.
+    let src48 = SoundSource {
+        category: Category::Se,
+        asset: find_asset(&vfs, b"tone48")?,
+    };
+    let mut realtime = SoftwareAudio::new();
+    let mut stepped = SoftwareAudio::new();
+    let mut jumped = SoftwareAudio::new();
+    for m in [&mut realtime, &mut stepped, &mut jumped] {
+        m.create(id, &src48)?;
+        m.set_loop(id, true);
+        m.set_loop_point(id, 100, 200);
+        m.set_playback(id, Playback::Playing);
+    }
+
+    // Advance 350 ms (= 15,435 output frames at 44.1 kHz): 0..200ms then wraps to 100ms + 150ms = 150ms.
+    let mut scratch = vec![0.0f32; 441 * 2];
+    for _ in 0..35 {
+        realtime.mix_into(&mut scratch);
+    }
+    for step in 1..=35 {
+        stepped.advance_to(step * 10);
+    }
+    jumped.advance_to(350);
+
+    let (rt_play, rt_pos) = realtime.playback_state(id);
+    let (st_play, st_pos) = stepped.playback_state(id);
+    let (jp_play, jp_pos) = jumped.playback_state(id);
+    assert!(rt_play && st_play && jp_play);
+    assert!(
+        rt_pos.abs_diff(150) <= 1 && st_pos.abs_diff(150) <= 1 && jp_pos.abs_diff(150) <= 1,
+        "48 kHz loop wrap mismatch: rt={rt_pos}, stepped={st_pos}, jumped={jp_pos}"
+    );
+    assert!(realtime.amplitude(id) > 0 && stepped.amplitude(id) > 0 && jumped.amplitude(id) > 0);
+
+    // Non-looping 48 kHz EOF parity across all three paths (250 ms = 11,025 output frames).
+    for m in [&mut realtime, &mut stepped, &mut jumped] {
+        m.set_loop(id, false);
+        m.set_playback(id, Playback::Stopped);
+        m.set_playback(id, Playback::Playing);
+    }
+    for _ in 0..26 {
+        realtime.mix_into(&mut scratch);
+    }
+    stepped.sync_clock_ms(0);
+    for step in 1..=26 {
+        stepped.advance_to(step * 10);
+    }
+    jumped.sync_clock_ms(0);
+    jumped.advance_to(260);
+    assert!(!realtime.is_playing(id) && !stepped.is_playing(id) && !jumped.is_playing(id));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sdl_audio_dummy_driver_concurrent_controls_and_pause_near_eof_are_race_free() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let _sdl_guard = crate::window::SDL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct ResetAudioDriverHint;
+    impl Drop for ResetAudioDriverHint {
+        fn drop(&mut self) {
+            unsafe {
+                sdl3::sys::hints::SDL_ResetHint(sdl3::sys::hints::SDL_HINT_AUDIO_DRIVER);
+            }
+        }
+    }
+    let _reset = ResetAudioDriverHint;
+    unsafe {
+        sdl3::sys::hints::SDL_SetHintWithPriority(
+            sdl3::sys::hints::SDL_HINT_AUDIO_DRIVER,
+            c"dummy".as_ptr(),
+            sdl3::sys::hints::SDL_HINT_OVERRIDE,
+        );
+    }
+
+    let dir = tempdir()?;
+    // 35 ms loud WAV so repeated cycles cross EOF under live callback mixing.
+    let frames = vec![[10_000i16, -10_000i16]; 1_544];
+    fs::write(
+        dir.path().join("short.wav"),
+        make_wav(44_100, 2, 16, &[], &pcm16_bytes(&frames, 2)),
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let src = SoundSource {
+        category: Category::Se,
+        asset: find_asset(&vfs, b"short")?,
+    };
+
+    let mut sdl = SdlAudio::open()?;
+    assert_eq!(sdl.driver_name(), "dummy");
+    let id = SoundId(1);
+    sdl.create(id, &src)?;
+
+    for round in 0..12u64 {
+        sdl.set_playback(id, Playback::Stopped);
+        sdl.set_volume(id, 800 + (round as i32 % 3) * 100);
+        sdl.set_pan(id, ((round as i32 % 5) - 2) * 200);
+        sdl.set_frequency(id, 1000 + (round as i32 % 3) * 100);
+        sdl.set_playback(id, Playback::Playing);
+
+        // Hammer state queries, seeks, and atomic pause_if_playing near EOF while callback runs.
+        std::thread::sleep(Duration::from_millis((round % 4) * 12));
+        let (playing_before, pos_before) = sdl.playback_state(id);
+        if playing_before {
+            assert!(pos_before <= 35);
+        }
+        let paused = sdl.pause_if_playing(id);
+        let (playing_after, pos_after) = sdl.playback_state(id);
+        assert!(!playing_after);
+        if !paused {
+            // Once EOF wins the race, pause_if_playing must NOT resurrect Paused with remain > 0.
+            assert_eq!(sdl.remain_ms(id), 0);
+            assert_eq!(sdl.amplitude(id), 0);
+            assert_eq!(pos_after, 0);
+        } else {
+            // If paused while active, resuming must play cleanly to EOF.
+            sdl.set_playback(id, Playback::Playing);
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while sdl.is_playing(id) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!sdl.is_playing(id), "round {round} did not reach EOF");
+        }
+    }
+    sdl.remove(id);
+    drop(sdl);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn vorbis_handles_large_chained_same_serial_and_corrupt_continuation_eos() -> Result<()> {
+    use super::decode::AudioDecoder;
+    use std::path::PathBuf;
+
+    fn ogg_crc32(page: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for (i, &byte) in page.iter().enumerate() {
+            let b = if (22..26).contains(&i) { 0 } else { byte };
+            crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                if (crc & 0x8000_0000) != 0 {
+                    crc = (crc << 1) ^ 0x04c1_1db7;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    fn shift_ogg_granules(orig: &[u8], delta: i64) -> Vec<u8> {
+        let mut out = orig.to_vec();
+        let mut pos = 0usize;
+        while pos + 27 <= out.len() {
+            assert_eq!(&out[pos..pos + 4], b"OggS");
+            let nsegs = usize::from(out[pos + 26]);
+            let body: usize = out[pos + 27..pos + 27 + nsegs]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            let end = pos + 27 + nsegs + body;
+            let granule = i64::from_le_bytes(out[pos + 6..pos + 14].try_into().unwrap());
+            if granule > 0 {
+                let new_g = granule + delta;
+                assert!(new_g > 0);
+                out[pos + 6..pos + 14].copy_from_slice(&new_g.to_le_bytes());
+                let crc = ogg_crc32(&out[pos..end]);
+                out[pos + 22..pos + 26].copy_from_slice(&crc.to_le_bytes());
+            }
+            pos = end;
+        }
+        out
+    }
+
+    fn corrupt_page_seq(orig: &[u8], target_seq: u32) -> Vec<u8> {
+        let mut out = orig.to_vec();
+        let mut pos = 0usize;
+        while pos + 27 <= out.len() {
+            let seq = u32::from_le_bytes(out[pos + 18..pos + 22].try_into().unwrap());
+            let nsegs = usize::from(out[pos + 26]);
+            let body: usize = out[pos + 27..pos + 27 + nsegs]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            let end = pos + 27 + nsegs + body;
+            if seq == target_seq {
+                out[pos + 22] ^= 0xff;
+                break;
+            }
+            pos = end;
+        }
+        out
+    }
+
+    fn page_seqs(orig: &[u8]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 27 <= orig.len() {
+            let seq = u32::from_le_bytes(orig[pos + 18..pos + 22].try_into().unwrap());
+            let nsegs = usize::from(orig[pos + 26]);
+            let body: usize = orig[pos + 27..pos + 27 + nsegs]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            out.push(seq);
+            pos += 27 + nsegs + body;
+        }
+        out
+    }
+
+    let game_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let dir = tempdir()?;
+    let mut chunk = vec![[0i16; 2]; 8192];
+
+    let voice_orig = fs::read(game_dir.join("voice/ch01/00100010ta.ogg"))?;
+    let ch00_orig = fs::read(game_dir.join("sound/bgm/ch00.ogg"))?;
+    let cont_eos_orig = fs::read(game_dir.join("sound/se/se_映像_拓巳光と消える.ogg"))?;
+    let one_pkt_cont_orig = fs::read(game_dir.join("voice/ch04/09000040ay.ogg"))?;
+
+    // 1. Same-serial chained Ogg (`cat voice.ogg voice.ogg`) stops cleanly at stream 1 EOS.
+    let mut same_serial = voice_orig.clone();
+    same_serial.extend_from_slice(&voice_orig);
+    fs::write(dir.path().join("voice_orig.ogg"), &voice_orig)?;
+    fs::write(dir.path().join("same_serial.ogg"), &same_serial)?;
+
+    // 2. > 256 KiB chained Ogg where stream 1 has a continuation EOS page (`htype & 5 == 5`):
+    //    bisection must recover stream 1's exact penultimate/EOS granulepos so near-EOF seeks
+    //    stay sample-accurate (fixing symphonia continuation-EOS timestamp skew).
+    let mut cont_big_chain = cont_eos_orig.clone();
+    cont_big_chain.extend_from_slice(&ch00_orig);
+    fs::write(dir.path().join("cont_orig.ogg"), &cont_eos_orig)?;
+    fs::write(dir.path().join("cont_big_chain.ogg"), &cont_big_chain)?;
+
+    // 3. > 256 KiB chained Ogg reusing stream 1's serial: ResetRequired must still terminate
+    //    linear decode at stream 1's EOS without feeding stream 2 packets into stream 1's decoder.
+    let voice_serial = u32::from_le_bytes(voice_orig[14..18].try_into().unwrap());
+    let mut ch00_same_ser = ch00_orig.clone();
+    {
+        let mut pos = 0usize;
+        while pos + 27 <= ch00_same_ser.len() {
+            let nsegs = usize::from(ch00_same_ser[pos + 26]);
+            let body: usize = ch00_same_ser[pos + 27..pos + 27 + nsegs]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            let end = pos + 27 + nsegs + body;
+            ch00_same_ser[pos + 14..pos + 18].copy_from_slice(&voice_serial.to_le_bytes());
+            let crc = ogg_crc32(&ch00_same_ser[pos..end]);
+            ch00_same_ser[pos + 22..pos + 26].copy_from_slice(&crc.to_le_bytes());
+            pos = end;
+        }
+    }
+    let mut big_same_serial = voice_orig.clone();
+    big_same_serial.extend_from_slice(&ch00_same_ser);
+    fs::write(dir.path().join("big_same_serial.ogg"), &big_same_serial)?;
+
+    // 4. Corrupt penultimate page followed by continuation EOS (`htype & 5 == 5`) + start_delay=700.
+    let ce_seqs = page_seqs(&cont_eos_orig);
+    let cont_corrupt_delay = corrupt_page_seq(
+        &shift_ogg_granules(&cont_eos_orig, -700),
+        ce_seqs[ce_seqs.len() - 2],
+    );
+    fs::write(
+        dir.path().join("cont_corrupt_delay.ogg"),
+        &cont_corrupt_delay,
+    )?;
+
+    // 5. Corrupt penultimate page followed by single-packet continuation EOS (`09000040ay.ogg`).
+    let one_seqs = page_seqs(&one_pkt_cont_orig);
+    let one_pkt_corrupt = corrupt_page_seq(&one_pkt_cont_orig, one_seqs[one_seqs.len() - 2]);
+    fs::write(dir.path().join("one_pkt_corrupt.ogg"), &one_pkt_corrupt)?;
+
+    let tvfs = Vfs::mount(dir.path())?;
+    let voice_total = AudioDecoder::open(&SoundSource {
+        category: Category::Voice,
+        asset: Some(tvfs.resolve(b"voice_orig.ogg")?),
+    })?
+    .info()
+    .total_frames;
+
+    // Verify 1: same-serial chained stream.
+    let mut dec = AudioDecoder::open(&SoundSource {
+        category: Category::Voice,
+        asset: Some(tvfs.resolve(b"same_serial.ogg")?),
+    })?;
+    assert_eq!(dec.info().total_frames, voice_total);
+    let mut read_total = 0u64;
+    loop {
+        let n = dec.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        read_total += n as u64;
+    }
+    assert_eq!(read_total, voice_total);
+
+    // Verify 2: > 256 KiB chained stream with continuation-EOS stream 1.
+    let mut orig_c = AudioDecoder::open(&SoundSource {
+        category: Category::Se,
+        asset: Some(tvfs.resolve(b"cont_orig.ogg")?),
+    })?;
+    let mut orig_c_all = Vec::new();
+    loop {
+        let n = orig_c.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        orig_c_all.extend_from_slice(&chunk[..n]);
+    }
+    let mut chain_c = AudioDecoder::open(&SoundSource {
+        category: Category::Se,
+        asset: Some(tvfs.resolve(b"cont_big_chain.ogg")?),
+    })?;
+    assert_eq!(chain_c.info().total_frames as usize, orig_c_all.len());
+    let t = orig_c_all.len() - 500;
+    chain_c.seek_frame(t as u64)?;
+    let mut got = vec![[0i16; 2]; 512];
+    let n = chain_c.read_frames(&mut got)?;
+    assert_eq!(n, 500);
+    let max_diff = got[..n]
+        .iter()
+        .zip(&orig_c_all[t..t + n])
+        .map(|(a, b)| {
+            (i32::from(a[0]) - i32::from(b[0]))
+                .abs()
+                .max((i32::from(a[1]) - i32::from(b[1])).abs())
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "chained >256KiB continuation-EOS seek desynced by {max_diff}"
+    );
+
+    // Verify 3: > 256 KiB same-serial chain stops at ResetRequired instead of decoding stream 2.
+    let mut dec = AudioDecoder::open(&SoundSource {
+        category: Category::Voice,
+        asset: Some(tvfs.resolve(b"big_same_serial.ogg")?),
+    })?;
+    let mut big_same_read = 0u64;
+    loop {
+        let n = dec.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        big_same_read += n as u64;
+    }
+    assert!(
+        big_same_read <= voice_total + 4_096,
+        "same-serial chained stream leaked into stream 2 ({big_same_read} frames)"
+    );
+
+    // Verify 4: corrupt penultimate + continuation EOS + start_delay=700.
+    let mut dec = AudioDecoder::open(&SoundSource {
+        category: Category::Se,
+        asset: Some(tvfs.resolve(b"cont_corrupt_delay.ogg")?),
+    })?;
+    let tot = dec.info().total_frames as usize;
+    let mut lin = Vec::with_capacity(tot);
+    loop {
+        let n = dec.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        lin.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(lin.len(), tot);
+    for &seek_pos in &[0usize, 1000, tot / 2, tot - 500, tot - 10] {
+        dec.seek_frame(seek_pos as u64)?;
+        let mut sbuf = vec![[0i16; 2]; 256];
+        let sn = dec.read_frames(&mut sbuf)?;
+        assert_eq!(sn, (tot - seek_pos).min(256));
+        let diff = sbuf[..sn]
+            .iter()
+            .zip(&lin[seek_pos..seek_pos + sn])
+            .map(|(a, b)| (i32::from(a[0]) - i32::from(b[0])).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(diff <= 1, "cont_corrupt_delay seek({seek_pos}) diff={diff}");
+    }
+
+    // Verify 5: corrupt penultimate + single-packet continuation EOS pads tail cleanly to total_frames.
+    let mut dec = AudioDecoder::open(&SoundSource {
+        category: Category::Voice,
+        asset: Some(tvfs.resolve(b"one_pkt_corrupt.ogg")?),
+    })?;
+    let tot5 = dec.info().total_frames as usize;
+    let mut lin5 = Vec::with_capacity(tot5);
+    loop {
+        let n = dec.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        lin5.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(lin5.len(), tot5);
+    dec.seek_frame((tot5 - 500) as u64)?;
+    let mut tail5 = vec![[0i16; 2]; 600];
+    let n5 = dec.read_frames(&mut tail5)?;
+    assert_eq!(n5, 500);
+    assert_eq!(&tail5[..500], &lin5[tot5 - 500..]);
     Ok(())
 }
