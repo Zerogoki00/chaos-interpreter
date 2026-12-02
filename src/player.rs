@@ -85,6 +85,8 @@ trait WindowControl {
     fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()>;
     fn set_cursor_visible(&mut self, visible: bool) -> Result<()>;
     fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()>;
+    #[cfg(target_os = "linux")]
+    fn warp_pointer(&mut self, point: (i32, i32)) -> Result<()>;
 }
 
 #[cfg(target_os = "linux")]
@@ -99,6 +101,10 @@ impl WindowControl for nss_emulator::window::GameWindow {
 
     fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
         Self::set_video_aspect_mode(self, mode)
+    }
+
+    fn warp_pointer(&mut self, point: (i32, i32)) -> Result<()> {
+        Self::warp_pointer(self, point)
     }
 }
 
@@ -235,6 +241,122 @@ fn deliver_frame_input(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameStatus {
+    Present,
+    Reset,
+    Exit,
+}
+
+#[cfg(target_os = "linux")]
+struct PlayerSession<'a> {
+    context: &'a ScriptContext,
+    vfs: Arc<Vfs>,
+    save_dir: PathBuf,
+    trace: bool,
+    requests: Rc<RefCell<Vec<HostRequest>>>,
+    vm: Vm,
+    last_elapsed_ms: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> PlayerSession<'a> {
+    fn new(
+        context: &'a ScriptContext,
+        vfs: Arc<Vfs>,
+        save_dir: PathBuf,
+        trace: bool,
+        window: &mut dyn WindowControl,
+    ) -> Result<Self> {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let mut vm = Vm::with_host(
+            context,
+            Arc::clone(&vfs),
+            Box::new(PlayerHost::new(save_dir.clone(), Rc::clone(&requests))),
+        );
+        if let Err(err) = vm.load_common() {
+            eprintln!("warning: failed to load common variables: {err:#}");
+        }
+        handle_host_requests(&requests, Some(window), trace)?;
+        Ok(Self {
+            context,
+            vfs,
+            save_dir,
+            trace,
+            requests,
+            vm,
+            last_elapsed_ms: 0,
+        })
+    }
+
+    fn reset(&mut self, window: &mut dyn WindowControl) -> Result<()> {
+        let prev_full = self.vm.system().window_full;
+        let prev_cursor = self.vm.system().show_cursor;
+        let prev_aspect = self.vm.system().video_aspect_fixed;
+        self.vm = Vm::with_host(
+            self.context,
+            Arc::clone(&self.vfs),
+            Box::new(PlayerHost::new(
+                self.save_dir.clone(),
+                Rc::clone(&self.requests),
+            )),
+        );
+        if let Err(err) = self.vm.load_common() {
+            eprintln!("warning: failed to load common variables: {err:#}");
+        }
+        // Drop queued startup requests and apply exact window diffs against pre-Reset state.
+        self.requests.borrow_mut().clear();
+        let next = self.vm.system();
+        if next.window_full != prev_full {
+            window.set_fullscreen(next.window_full)?;
+        }
+        if next.show_cursor != prev_cursor {
+            window.set_cursor_visible(next.show_cursor)?;
+        }
+        if next.video_aspect_fixed != prev_aspect {
+            window.set_video_aspect_mode(next.video_aspect_fixed)?;
+        }
+        Ok(())
+    }
+
+    fn step_frame(
+        &mut self,
+        elapsed_ms: u64,
+        events: &[nss_emulator::window::InputEvent],
+        window: &mut dyn WindowControl,
+    ) -> Result<FrameStatus> {
+        let delta_ms = elapsed_ms.saturating_sub(self.last_elapsed_ms);
+        self.last_elapsed_ms = elapsed_ms;
+        let next_guest_ms = self.vm.guest_time_ms().saturating_add(delta_ms);
+        // Keep pumping the window even when the guest enters a loop with no waits.
+        if !deliver_frame_input(
+            &mut self.vm,
+            next_guest_ms,
+            events,
+            512,
+            self.trace,
+            |point| window.warp_pointer(point),
+        )? {
+            return Ok(FrameStatus::Exit);
+        }
+        match handle_host_requests(&self.requests, Some(window), self.trace)? {
+            HostAction::Continue => {
+                if self.vm.position().is_none() {
+                    Ok(FrameStatus::Exit)
+                } else {
+                    Ok(FrameStatus::Present)
+                }
+            }
+            HostAction::Exit => Ok(FrameStatus::Exit),
+            HostAction::Reset => {
+                self.reset(window)?;
+                Ok(FrameStatus::Reset)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn play(
     context: &ScriptContext,
     vfs: Arc<Vfs>,
@@ -252,54 +374,26 @@ pub fn play(
         gpu.device_name(),
         window.device_name()
     );
-    let requests = Rc::new(RefCell::new(Vec::new()));
-    let mut vm = Vm::with_host(
-        context,
-        Arc::clone(&vfs),
-        Box::new(PlayerHost::new(save_dir.clone(), Rc::clone(&requests))),
-    );
-    if let Err(err) = vm.load_common() {
-        eprintln!("warning: failed to load common variables: {err:#}");
-    }
-    let mut last_elapsed_ms = 0u64;
+    let mut session = PlayerSession::new(context, vfs, save_dir, trace, &mut window)?;
     loop {
         let frame_start = Instant::now();
         let input = window.poll_input()?;
         let elapsed_ms = input.elapsed.as_millis() as u64;
-        let delta_ms = elapsed_ms.saturating_sub(last_elapsed_ms);
-        last_elapsed_ms = elapsed_ms;
-        let next_guest_ms = vm.guest_time_ms().saturating_add(delta_ms);
-        // Keep pumping the window even when the guest enters a loop with no waits.
-        if !deliver_frame_input(
-            &mut vm,
-            next_guest_ms,
-            &input.events,
-            512,
-            trace,
-            |point| window.warp_pointer(point),
-        )? {
-            return Ok(());
-        }
-        match handle_host_requests(&requests, Some(&mut window), trace)? {
-            HostAction::Continue => {}
-            HostAction::Exit => return Ok(()),
-            HostAction::Reset => {
-                vm = Vm::with_host(
-                    context,
-                    Arc::clone(&vfs),
-                    Box::new(PlayerHost::new(save_dir.clone(), Rc::clone(&requests))),
-                );
-                if let Err(err) = vm.load_common() {
-        eprintln!("warning: failed to load common variables: {err:#}");
-    }
-                continue;
+        match session.step_frame(elapsed_ms, &input.events, &mut window)? {
+            FrameStatus::Exit => {
+                if session.vm.position().is_none() {
+                    println!("NSS execution complete.");
+                }
+                return Ok(());
             }
+            FrameStatus::Reset => continue,
+            FrameStatus::Present => {}
         }
-        if vm.position().is_none() {
-            println!("NSS execution complete.");
-            return Ok(());
-        }
-        let layers = vm.scene().expect("game VM owns its scene").layers();
+        let layers = session
+            .vm
+            .scene()
+            .expect("game VM owns its scene")
+            .layers();
         window.present(gpu.compose(FRAME_CLEAR, &layers)?)?;
         std::thread::sleep(Duration::from_micros(16_667).saturating_sub(frame_start.elapsed()));
     }
@@ -660,6 +754,10 @@ chapter main {
                 self.aspect_mode = Some(mode);
                 Ok(())
             }
+            #[cfg(target_os = "linux")]
+            fn warp_pointer(&mut self, _point: (i32, i32)) -> Result<()> {
+                Ok(())
+            }
         }
 
         let dir = tempdir()?;
@@ -702,6 +800,105 @@ chapter main {
             handle_host_requests(&queue, Some(&mut win), false)?,
             HostAction::Exit
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn player_session_handles_startup_common_load_clock_rollback_reset_and_exit() -> Result<()> {
+        use nss_emulator::save::{CommonSnapshot, GuestBytes, SavedValue, SavedVar, SCHEMA_VERSION};
+
+        #[derive(Default)]
+        struct RecordingWindow {
+            fullscreen: Vec<bool>,
+            cursor: Vec<bool>,
+            aspect: Vec<i32>,
+        }
+        impl WindowControl for RecordingWindow {
+            fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
+                self.fullscreen.push(fullscreen);
+                Ok(())
+            }
+            fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+                self.cursor.push(visible);
+                Ok(())
+            }
+            fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
+                self.aspect.push(mode);
+                Ok(())
+            }
+            fn warp_pointer(&mut self, _point: (i32, i32)) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempdir()?;
+        let save_dir = tempdir()?;
+        // Pre-seed common.json with fullscreen=true so startup applies it before frame 1.
+        let store = DiskSaveStore::new(save_dir.path().to_path_buf());
+        let seeded = CommonSnapshot {
+            schema_version: SCHEMA_VERSION,
+            common: vec![SavedVar {
+                name: GuestBytes(b"#SYSTEM_window_full".to_vec()),
+                value: SavedValue::Number(1.0),
+            }],
+        };
+        store.write_common(&seeded.to_json_bytes()?)?;
+
+        fs::write(
+            dir.path().join("flow.nss"),
+            br#"
+chapter main {
+    Wait(50);
+    if (#stage == 0) {
+        Save(1);
+        Wait(200);
+        if (#reloaded == 0) {
+            #reloaded = 1;
+            Load(1, false);
+        }
+        // After Load(1) rolls guest time back from 250ms to 50ms, Wait(200) runs again to 250ms.
+        #stage = 1;
+        // Set scenario-only window overrides, then Reset -- window must reconcile back!
+        $SYSTEM_show_cursor = false;
+        $SYSTEM_video_aspect_fixed = 2;
+        Save(0);
+        Reset();
+    }
+    if (#stage == 1) {
+        Exit();
+    }
+}
+"#,
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"flow.nss", b"main")?;
+        let mut win = RecordingWindow::default();
+        let mut session =
+            PlayerSession::new(&ctx, Arc::clone(&vfs), save_dir.path().to_path_buf(), false, &mut win)?;
+        // Startup common.json immediately applied SetFullscreen(true).
+        assert_eq!(win.fullscreen, vec![true]);
+
+        // Frame 1 (t=0): reaches Wait(50).
+        assert_eq!(session.step_frame(0, &[], &mut win)?, FrameStatus::Present);
+        // Frame 2 (t=50): completes Wait(50), executes Save(1), parks at Wait(200) (until 250).
+        assert_eq!(session.step_frame(50, &[], &mut win)?, FrameStatus::Present);
+        assert!(store.save_exists(1));
+        // Frame 3 (t=260): completes Wait(200), executes Load(1) rolling guest_time_ms back to 50!
+        assert_eq!(session.step_frame(260, &[], &mut win)?, FrameStatus::Present);
+        assert_eq!(session.vm.guest_time_ms(), 50);
+        // Frame 4 (t=276, delta=+16): guest clock advances monotonically from 50 -> 66 (no backwards error!).
+        assert_eq!(session.step_frame(276, &[], &mut win)?, FrameStatus::Present);
+        assert_eq!(session.vm.guest_time_ms(), 66);
+        // Frame 5 (t=476, delta=+200 -> guest 266 >= 250): wakes Wait(200), sets cursor=false & aspect=2, calls Reset()!
+        assert_eq!(session.step_frame(476, &[], &mut win)?, FrameStatus::Reset);
+        // Reset reconciled scenario-only cursor=false -> true and aspect=2 -> 0, while keeping common fullscreen=true!
+        assert_eq!(win.cursor, vec![false, true]);
+        assert_eq!(win.aspect, vec![2, 0]);
+        assert_eq!(win.fullscreen, vec![true]);
+        // Frame 6 & 7: freshly reset VM loads #stage=1 from common.json, waits 50ms, and executes Exit().
+        assert_eq!(session.step_frame(476, &[], &mut win)?, FrameStatus::Present);
+        assert_eq!(session.step_frame(530, &[], &mut win)?, FrameStatus::Exit);
         Ok(())
     }
 }

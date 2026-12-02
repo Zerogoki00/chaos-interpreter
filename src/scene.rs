@@ -316,22 +316,37 @@ impl Scene {
         }
     }
 
-    pub(crate) fn sync_all_audio(&self, audio: &mut dyn AudioBackend) -> Result<()> {
-        for obj in self.objects.values() {
+    pub(crate) fn sync_all_audio(&mut self, audio: &mut dyn AudioBackend) -> Result<()> {
+        let mut created = Vec::new();
+        for obj in self.objects.values_mut() {
             if let Object::Sound(sound) = obj {
+                let id = sound.sound_id();
                 let source = SoundSource {
                     category: sound.category,
                     asset: sound.asset.clone(),
                 };
-                audio.create(sound.sound_id(), &source)?;
-                audio.set_volume(sound.sound_id(), sound.volume);
-                audio.set_pan(sound.sound_id(), sound.pan);
-                audio.set_frequency(sound.sound_id(), sound.frequency);
-                audio.set_loop(sound.sound_id(), sound.looping);
-                if let Some((start_ms, end_ms)) = sound.loop_points_ms {
-                    audio.set_loop_point(sound.sound_id(), start_ms, end_ms);
+                if let Err(err) = audio.create(id, &source) {
+                    for prev in created {
+                        audio.remove(prev);
+                    }
+                    return Err(err);
                 }
-                audio.set_playback(sound.sound_id(), sound.playback);
+                created.push(id);
+                audio.set_volume(id, sound.volume);
+                audio.set_pan(id, sound.pan);
+                audio.set_frequency(id, sound.frequency);
+                audio.set_loop(id, sound.looping);
+                if let Some((start_ms, end_ms)) = sound.loop_points_ms {
+                    audio.set_loop_point(id, start_ms, end_ms);
+                }
+                audio.set_playback(id, sound.playback);
+                sound.backend_playing = sound.playback == Playback::Playing && audio.is_playing(id);
+                if sound.playback == Playback::Playing
+                    && audio.tracks_playback()
+                    && !sound.backend_playing
+                {
+                    sound.playback = Playback::Stopped;
+                }
             }
         }
         Ok(())
@@ -624,6 +639,7 @@ impl Scene {
                 frequency: 1000,
                 loop_points_ms: None,
                 playback: Playback::Stopped,
+                backend_playing: false,
                 looping: false,
                 volume_action: None,
                 pan_action: None,
@@ -952,13 +968,19 @@ impl Scene {
                 (b"Play" | b"Resume", Object::Sound(sound)) => {
                     sound.playback = Playback::Playing;
                     audio.set_playback(sound.sound_id(), Playback::Playing);
+                    sound.backend_playing = audio.is_playing(sound.sound_id());
+                    if audio.tracks_playback() && !sound.backend_playing {
+                        sound.playback = Playback::Stopped;
+                    }
                 }
                 (b"Stop", Object::Sound(sound)) => {
                     sound.playback = Playback::Stopped;
+                    sound.backend_playing = false;
                     audio.set_playback(sound.sound_id(), Playback::Stopped);
                 }
                 (b"Pause", Object::Sound(sound)) => {
                     sound.playback = Playback::Paused;
+                    sound.backend_playing = false;
                     audio.set_playback(sound.sound_id(), Playback::Paused);
                 }
                 (b"CompulsorySuspend" | b"EntrustSuspend", Object::Sound(_)) => {
@@ -1016,6 +1038,14 @@ impl Scene {
                             audio.set_frequency(sound.sound_id(), f);
                         }
                     }
+                    if sound.playback == Playback::Playing {
+                        if audio.is_playing(sound.sound_id()) {
+                            sound.backend_playing = true;
+                        } else if sound.backend_playing || audio.tracks_playback() {
+                            sound.backend_playing = false;
+                            sound.playback = Playback::Stopped;
+                        }
+                    }
                 }
                 Object::Movie(movie) => {
                     if let Err(cause) = movie.advance_to(now) {
@@ -1047,13 +1077,13 @@ impl Scene {
         }
         match obj {
             Object::Sound(sound) => {
-                sound.playback != Playback::Playing
+                sound.playback == Playback::Stopped
                     && !audio.is_playing(sound.sound_id())
                     && sound.volume_action.is_none()
                     && sound.pan_action.is_none()
                     && sound.frequency_action.is_none()
             }
-            Object::Movie(movie) => !movie.is_playing(),
+            Object::Movie(movie) => matches!(movie.clock, MovieClock::Stopped),
             Object::Process { active, .. } => !*active,
             _ => true,
         }

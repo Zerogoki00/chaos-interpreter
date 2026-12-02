@@ -158,23 +158,11 @@ impl Variables {
         entries
     }
 
-    /// Replace the `$` scenario table transactionally after validating prefixes and capacity.
-    pub(crate) fn replace_scenario(
-        &mut self,
-        entries: impl IntoIterator<Item = (Vec<u8>, Value)>,
-    ) -> Result<()> {
-        let mut next = HashMap::new();
-        for (name, value) in entries {
-            ensure!(
-                name.starts_with(b"$"),
-                "invalid scenario variable {:?}",
-                display_bytes(&name)
-            );
-            next.insert(name, value);
-        }
-        ensure!(next.len() <= 2048, "NSS variable table full");
+    /// Commit a pre-validated `$` scenario table without possibility of failure.
+    pub(crate) fn replace_scenario_map(&mut self, next: HashMap<Vec<u8>, Value>) {
+        debug_assert!(next.len() <= 2048);
+        debug_assert!(next.keys().all(|k| k.starts_with(b"$")));
         self.scenario = next;
-        Ok(())
     }
 
     /// Replace the `#` common table transactionally after validating prefixes and capacity.
@@ -187,6 +175,11 @@ impl Variables {
             ensure!(
                 name.starts_with(b"#"),
                 "invalid common variable {:?}",
+                display_bytes(&name)
+            );
+            ensure!(
+                !next.contains_key(&name),
+                "duplicate common variable {:?}",
                 display_bytes(&name)
             );
             next.insert(name, value);

@@ -73,7 +73,7 @@ impl Node {
         }
     }
 
-    pub(super) fn drawable(&self) -> bool {
+    pub(crate) fn drawable(&self) -> bool {
         matches!(
             self.kind,
             Kind::Rectangle | Kind::Texture | Kind::Movie | Kind::Mask

@@ -121,16 +121,23 @@ impl Sources {
         path: &[u8],
     ) -> Result<Range<usize>> {
         if let Some(vfs) = vfs {
-            let asset = vfs.resolve(path)?;
-            let key = asset.cache_key();
-            if let Some(slots) = self.roots.get(&key) {
-                return Ok(slots.clone());
+            if let Some(asset) = vfs.find(path)? {
+                let key = asset.cache_key();
+                if let Some(slots) = self.roots.get(&key) {
+                    return Ok(slots.clone());
+                }
+                let files = ScriptContext::read_files(vfs, path, asset)?;
+                let slots = self.files.len()..self.files.len() + files.len();
+                self.files.extend(files);
+                self.roots.insert(key, slots.clone());
+                return Ok(slots);
             }
-            let files = ScriptContext::read_files(vfs, path, asset)?;
-            let slots = self.files.len()..self.files.len() + files.len();
-            self.files.extend(files);
-            self.roots.insert(key, slots.clone());
-            Ok(slots)
+            if normalize_guest_path(path) == self.initial_root_path {
+                return Ok(self.initial_slots.clone());
+            }
+            // Surface the standard VFS missing-file error for unknown chapter paths.
+            vfs.resolve(path)?;
+            unreachable!()
         } else if normalize_guest_path(path) == self.initial_root_path {
             Ok(self.initial_slots.clone())
         } else {

@@ -1381,3 +1381,142 @@ fn create_window_validates_dimensions_and_stores_bounds() -> Result<()> {
     assert_eq!(s.image_dimensions(SceneScope::ROOT, b"box10"), Some((600, 200)));
     Ok(())
 }
+
+#[test]
+fn disused_tracks_backend_playback_completion_and_preserves_paused_media() -> Result<()> {
+    #[derive(Default)]
+    struct LiveAudio {
+        playing: std::collections::HashSet<SoundId>,
+        removed: Vec<SoundId>,
+    }
+    impl AudioBackend for LiveAudio {
+        fn remove(&mut self, id: SoundId) {
+            self.playing.remove(&id);
+            self.removed.push(id);
+        }
+        fn set_playback(&mut self, id: SoundId, p: Playback) {
+            match p {
+                Playback::Playing => {
+                    self.playing.insert(id);
+                }
+                Playback::Paused | Playback::Stopped => {
+                    self.playing.remove(&id);
+                }
+            }
+        }
+        fn is_playing(&self, id: SoundId) -> bool {
+            self.playing.contains(&id)
+        }
+    }
+
+    let dir = tempdir()?;
+    fs::write(dir.path().join("se.ogg"), b"OggS")?;
+    fs::write(
+        dir.path().join("clip.nut"),
+        include_bytes!("../../fixtures/movie_timestamps.nut"),
+    )?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut audio = LiveAudio::default();
+
+    // 1. Disused sound on a playback-tracking backend stays alive while playing, transitions to
+    //    Stopped and prunes once the backend finishes playback (calling audio.remove).
+    s.create_sound(SceneScope::ROOT, b"se", b"SE", b"se", &mut audio)?;
+    let se_id = s.sound_id(SceneScope::ROOT, b"se").unwrap();
+    s.request(SceneScope::ROOT, b"se", Some(b"Play"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"se", Some(b"Disused"), &mut audio)?;
+    s.advance_to_with(50, &mut audio)?;
+    assert!(s.sounds().get(b"se").is_some());
+    // Simulate clip ending naturally in the backend.
+    audio.playing.remove(&se_id);
+    s.advance_to_with(100, &mut audio)?;
+    assert!(s.sounds().get(b"se").is_none());
+    assert_eq!(audio.removed, vec![se_id]);
+
+    // 2. Non-disused sound also updates playback to Stopped when backend playback finishes.
+    s.create_sound(SceneScope::ROOT, b"keep", b"SE", b"se", &mut audio)?;
+    let keep_id = s.sound_id(SceneScope::ROOT, b"keep").unwrap();
+    s.request(SceneScope::ROOT, b"keep", Some(b"Play"), &mut audio)?;
+    assert_eq!(s.sounds().get(b"keep").unwrap().playback, Playback::Playing);
+    audio.playing.remove(&keep_id);
+    s.advance_to_with(120, &mut audio)?;
+    assert_eq!(s.sounds().get(b"keep").unwrap().playback, Playback::Stopped);
+
+    // 3. Paused sound marked Disused survives advance_to_with until explicitly stopped.
+    s.create_sound(SceneScope::ROOT, b"paused_se", b"SE", b"se", &mut audio)?;
+    s.request(SceneScope::ROOT, b"paused_se", Some(b"Play"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"paused_se", Some(b"Disused"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"paused_se", Some(b"Pause"), &mut audio)?;
+    s.advance_to_with(150, &mut audio)?;
+    assert!(s.sounds().get(b"paused_se").is_some());
+    s.request(SceneScope::ROOT, b"paused_se", Some(b"Stop"), &mut audio)?;
+    s.advance_to_with(160, &mut audio)?;
+    assert!(s.sounds().get(b"paused_se").is_none());
+
+    // 4. Paused movie marked Disused survives advance_to_with, then prunes after Resume + EOF.
+    command_in(
+        &mut s,
+        SceneScope::ROOT,
+        b"CreateMovie",
+        &[b"mv", b"1", b"0", b"0", b"false", b"false", b"clip.nut"],
+        &mut audio,
+    )?;
+    s.request(SceneScope::ROOT, b"mv", Some(b"Disused"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"mv", Some(b"Pause"), &mut audio)?;
+    s.advance_to_with(500, &mut audio)?;
+    assert!(s.movie(b"mv").is_some());
+    s.request(SceneScope::ROOT, b"mv", Some(b"Resume"), &mut audio)?;
+    // Movie is 200ms long: after 256ms of playback it reaches EOF and prunes.
+    s.advance_to_with(800, &mut audio)?;
+    assert!(s.movie(b"mv").is_none());
+    Ok(())
+}
+
+#[test]
+fn movie_replay_remaining_ms_never_schedules_dead_wake_before_sample_tick() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("clip.nut"),
+        include_bytes!("../../fixtures/movie_timestamps.nut"),
+    )?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut audio = NullAudio;
+    command_in(
+        &mut s,
+        SceneScope::ROOT,
+        b"CreateMovie",
+        &[b"mv", b"1", b"0", b"0", b"false", b"false", b"clip.nut"],
+        &mut audio,
+    )?;
+    // First pass learns known_end_ms = Some(200).
+    s.advance_to_with(224, &mut audio)?;
+    assert!(!s.movie(b"mv").unwrap().is_playing());
+    // Second pass at t = 1000: advance to 1192 (last_copy = 1192, end_at = 1200).
+    s.advance_to_with(1000, &mut audio)?;
+    s.request(SceneScope::ROOT, b"mv", Some(b"Play"), &mut audio)?;
+    for tick in [1032, 1064, 1096, 1128, 1160, 1192] {
+        s.advance_to_with(tick, &mut audio)?;
+    }
+    assert!(s.movie(b"mv").unwrap().is_playing());
+    // Must wait for the real 32ms sample tick (1224), not schedule a no-op wake at 1200 (8ms).
+    assert_eq!(s.movie(b"mv").unwrap().remaining_ms(1192), Some(32));
+    s.advance_to_with(1224, &mut audio)?;
+    assert!(!s.movie(b"mv").unwrap().is_playing());
+    Ok(())
+}
+
+#[test]
+fn gallery_progress_flag_handles_backslashes_and_cp932_trail_bytes() {
+    use super::texture::gallery_progress_flag;
+    assert_eq!(
+        gallery_progress_flag(b"cg\\bg\\bg001.jpg"),
+        Some(b"#bg001".to_vec())
+    );
+    // CP932 "ソ" is 0x83 0x5C (trail byte 0x5C == '\\') — must NOT split inside "ソ".
+    let mut path = b"cg/bg/bg_".to_vec();
+    path.extend_from_slice(&[0x83, 0x5C]);
+    path.extend_from_slice(b"test.png");
+    let mut expected = b"#bg_".to_vec();
+    expected.extend_from_slice(&[0x83, 0x5C]);
+    expected.extend_from_slice(b"test");
+    assert_eq!(gallery_progress_flag(&path), Some(expected));
+}

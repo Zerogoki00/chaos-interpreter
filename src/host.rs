@@ -335,7 +335,10 @@ impl DiskSaveStore {
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().context("save path has no parent directory")?;
-    fs::create_dir_all(dir).with_context(|| format!("creating save directory {}", dir.display()))?;
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("creating save directory {}", dir.display()))?;
+    }
     let name = path
         .file_name()
         .and_then(|s| s.to_str())

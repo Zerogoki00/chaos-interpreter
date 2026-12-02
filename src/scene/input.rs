@@ -113,6 +113,10 @@ impl Scene {
             if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
                 sound.playback = Playback::Playing;
                 audio.set_playback(sound.sound_id(), Playback::Playing);
+                sound.backend_playing = audio.is_playing(sound.sound_id());
+                if audio.tracks_playback() && !sound.backend_playing {
+                    sound.playback = Playback::Stopped;
+                }
             }
         }
     }

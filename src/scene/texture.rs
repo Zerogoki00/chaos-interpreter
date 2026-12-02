@@ -200,7 +200,18 @@ pub(crate) fn gallery_progress_flag(source: &[u8]) -> Option<Vec<u8>> {
     } else {
         source.len() - 1
     };
-    let basename = source[..end].rsplit(|&b| b == b'/').next()?;
+    let prefix = &source[..end];
+    // Walk on CP932 boundaries so 0x5C trail bytes are never mistaken for a '\' path separator.
+    let mut start = 0;
+    let mut p = 0;
+    while p < prefix.len() {
+        let len = crate::vfs::guest_char_width(prefix, p);
+        if len == 1 && matches!(prefix[p], b'/' | b'\\') {
+            start = p + 1;
+        }
+        p += len;
+    }
+    let basename = &prefix[start..];
     if basename.starts_with(b"ev") || basename.starts_with(b"bg") {
         let mut flag = Vec::with_capacity(basename.len() + 1);
         flag.push(b'#');

@@ -2484,6 +2484,18 @@ fn transactional_system_hooks_dispatch_audio_and_host_requests_only_on_commit() 
         fn audio_mut(&mut self) -> &mut dyn AudioBackend {
             self.inner.audio_mut()
         }
+        fn save_exists(&self, slot: u32) -> bool {
+            self.inner.save_exists(slot)
+        }
+        fn write_save(&mut self, slot: u32, bytes: &[u8]) -> Result<()> {
+            self.inner.write_save(slot, bytes)
+        }
+        fn read_save(&self, slot: u32) -> Result<Option<Vec<u8>>> {
+            self.inner.read_save(slot)
+        }
+        fn delete_save(&mut self, slot: u32) -> Result<()> {
+            self.inner.delete_save(slot)
+        }
         fn display_profile(&self) -> DisplayProfile {
             self.inner.display_profile()
         }
@@ -3309,5 +3321,740 @@ chapter main {
     run_to_end(&mut del_vm)?;
     assert_eq!(del_vm.variables.get(b"$exists"), Some(&Value::Number(0.0)));
     assert!(!store.save_exists(5));
+    Ok(())
+}
+
+#[test]
+fn save_and_load_mid_select_transition_movies_paused_worker_and_present_process() -> Result<()> {
+    use nss_emulator::save::Snapshot;
+
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("mask.jpg"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    fs::write(
+        root.path().join("clip.nut"),
+        include_bytes!("../fixtures/movie_timestamps.nut"),
+    )?;
+    fs::write(
+        root.path().join("sub.nss"),
+        br#"
+chapter main {
+    $sub_pp = $SYSTEM_present_process;
+    CreateColor("target", 1, 0, 0, 8, 8, WHITE);
+    DrawTransition("target", 200, 0, 1000, 100, null, "mask.jpg", false);
+    CreateMovie("playing_mv", 2, 0, 0, false, false, "clip.nut");
+    CreateMovie("paused_mv", 3, 0, 0, false, false, "clip.nut");
+    Request("paused_mv", Pause);
+    CreateProcess("worker", 0, 0, 0, "Worker");
+    Request("worker", Start);
+    Wait(50);
+    Request("worker", Pause);
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 10, 0, 0, 8, 8, WHITE);
+    CreateChoice("b");
+    CreateColor("b/MouseUsual/hit", 10, 20, 0, 8, 8, WHITE);
+    SetNextFocus("a/MouseUsual/hit", "b/MouseUsual/hit", RIGHT);
+    select {
+        case a: { $picked = 1; }
+        case b: {
+            $picked = 2;
+            Request("worker", Resume);
+            WaitAction("worker", null);
+            WaitAction("target", null);
+        }
+    }
+    $sub_done = 1;
+}
+function Worker() {
+    $worker_steps += 1;
+    Wait(100);
+    $worker_steps += 1;
+}
+"#,
+    )?;
+    fs::write(
+        root.path().join("root.nss"),
+        br#"
+chapter main {
+    call_chapter sub.nss;
+    $root_pp_after = $SYSTEM_present_process;
+    $root_done = 1;
+}
+"#,
+    )?;
+
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+
+    // 1. Capture immediately after `call_chapter sub.nss` while `needs_present_process_sync` is true.
+    let step = vm.step()?.unwrap();
+    assert!(matches!(step.action, Action::CallChapter(_)));
+    let after_call_json = vm.save_snapshot()?.to_json_bytes()?;
+    let mut fresh_pp = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    fresh_pp.restore_snapshot(&Snapshot::from_json_bytes(&after_call_json)?)?;
+    // First step in restored sub.nss must sync `$SYSTEM_present_process` to "main".
+    fresh_pp.step()?.unwrap();
+    assert_eq!(
+        fresh_pp.variables.get(b"$sub_pp"),
+        Some(&Value::Text(b"main".into()))
+    );
+
+    // 2. Step to t = 32 (sampling playing_mv with last_copy = 32, pts = 0), then to Wait::Choice
+    //    at t = 50 (50 - 32 < 32 so playing_mv keeps last_copy = 32 and pts = 0 before save!).
+    while vm.step()?.is_some() {}
+    vm.advance_to(32)?;
+    while vm.step()?.is_some() {}
+    vm.advance_to(50)?;
+    while vm.step()?.is_some() {}
+    assert!(vm.waiting_for_choice());
+    assert_eq!(vm.guest_time_ms(), 50);
+    assert_eq!(
+        vm.scene().unwrap().movie(b"playing_mv").unwrap().frame_pts_us(),
+        0
+    );
+    vm.pointer(Some((2, 2)));
+    vm.navigate(b"RIGHT");
+    assert_eq!(vm.scene().unwrap().focused_choice(), Some(b"b".as_slice()));
+
+    // Save mid-select (Wait::Choice) with active DrawTransition, playing/paused Movies, paused Worker.
+    let mid_select_bytes = vm.save_snapshot()?.to_json_bytes()?;
+    let mid_select = Snapshot::from_json_bytes(&mid_select_bytes)?;
+
+    // Restore into a completely fresh VM and confirm the focused choice `b`.
+    let mut restored = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    restored.restore_snapshot(&mid_select)?;
+    assert!(restored.waiting_for_choice());
+    assert_eq!(restored.guest_time_ms(), 50);
+    assert_eq!(restored.scene().unwrap().focused_choice(), Some(b"b".as_slice()));
+    // Exact movie frame PTS (from last_copy=32, NOT now=50) must be preserved!
+    assert_eq!(
+        restored
+            .scene()
+            .unwrap()
+            .movie(b"playing_mv")
+            .unwrap()
+            .frame_pts_us(),
+        0
+    );
+    assert!(restored
+        .scene()
+        .unwrap()
+        .movie(b"playing_mv")
+        .unwrap()
+        .is_playing());
+    assert!(!restored
+        .scene()
+        .unwrap()
+        .movie(b"paused_mv")
+        .unwrap()
+        .is_playing());
+    assert_eq!(
+        restored
+            .scene()
+            .unwrap()
+            .action_left(b"target", b"DrawTransition"),
+        150
+    );
+
+    // Confirm choice `b` -> now `top.selecting` is `Some((sel, b"b"))` BEFORE `case a:`/`case b:` runs!
+    restored.confirm();
+    let mid_selecting_bytes = restored.save_snapshot()?.to_json_bytes()?;
+    let mut restored2 = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    restored2.restore_snapshot(&Snapshot::from_json_bytes(&mid_selecting_bytes)?)?;
+
+    // Run restored2 to completion: enters case b, resumes paused worker, waits for transition, returns to root.nss.
+    for _ in 0..2000 {
+        if restored2.step()?.is_some() {
+            continue;
+        }
+        let Some(deadline) = restored2.next_deadline() else {
+            break;
+        };
+        restored2.advance_to(deadline)?;
+    }
+    assert!(restored2.position().is_none());
+    assert_eq!(restored2.variables.get(b"$picked"), Some(&Value::Number(2.0)));
+    assert_eq!(
+        restored2.variables.get(b"$worker_steps"),
+        Some(&Value::Number(2.0))
+    );
+    assert_eq!(
+        restored2.variables.get(b"$sub_done"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        restored2.variables.get(b"$root_done"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        restored2.variables.get(b"$root_pp_after"),
+        Some(&Value::Text(b"main".into()))
+    );
+
+    // 3. Non-looping 200ms movie saved at t=210 (last_copy=192, not yet EOF-sampled) MUST stay
+    //    Playing on restore rather than prematurely flipping to Stopped!
+    let mv_ctx = context(
+        br#"
+chapter main {
+    CreateMovie("m", 1, 0, 0, false, false, "clip.nut");
+    WaitAction("m", null);
+    $done = 1;
+}
+"#,
+    )?;
+    let mut mv_vm = Vm::with_vfs(&mv_ctx, Arc::clone(&vfs));
+    for tick in [0, 32, 64, 96, 128, 160, 192, 210] {
+        mv_vm.advance_to(tick)?;
+        while mv_vm.step()?.is_some() {}
+    }
+    assert!(mv_vm.scene().unwrap().movie(b"m").unwrap().is_playing());
+    assert_eq!(
+        mv_vm.scene().unwrap().movie(b"m").unwrap().frame_pts_us(),
+        160_000
+    );
+    let snap210 = Snapshot::from_json_bytes(&mv_vm.save_snapshot()?.to_json_bytes()?)?;
+    let mut mv_restored = Vm::with_vfs(&mv_ctx, vfs);
+    mv_restored.restore_snapshot(&snap210)?;
+    assert!(mv_restored.scene().unwrap().movie(b"m").unwrap().is_playing());
+    assert_eq!(
+        mv_restored.scene().unwrap().movie(b"m").unwrap().frame_pts_us(),
+        160_000
+    );
+    mv_restored.advance_to(224)?;
+    while mv_restored.step()?.is_some() {}
+    assert_eq!(mv_restored.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    Ok(())
+}
+
+#[test]
+fn save_restore_reconciles_system_hooks_atomically_and_rolls_back_audio_failures() -> Result<()> {
+    use nss_emulator::host::{DisplayProfile, HeadlessHost, HostRequest};
+    use nss_emulator::save::Snapshot;
+    use nss_emulator::sound::{AudioBackend, SoundId, SoundSource};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let root = tempdir()?;
+    fs::write(root.path().join("s.ogg"), b"OggS")?;
+    let vfs = Vfs::mount(root.path())?;
+
+    // 1. `$SYSTEM_show_cursor = false; $SYSTEM_break_play_movie = true;` must survive Save/Load
+    //    without `show_cursor`'s fallthrough clobbering `break_play_movie`, and without emitting
+    //    spurious duplicate `SetCursorVisible(false)` when cursor was already hidden.
+    let ctx1 = context(
+        br#"
+chapter main {
+    $SYSTEM_window_full = true;
+    $SYSTEM_show_cursor = false;
+    $SYSTEM_break_play_movie = true;
+    $SYSTEM_video_aspect_fixed = 2;
+    Save(1);
+    $after = 1;
+}
+"#,
+    )?;
+    let mut vm1 = Vm::with_host(&ctx1, Arc::clone(&vfs), Box::new(HeadlessHost::new()));
+    run_to_end(&mut vm1)?;
+    assert!(!vm1.system().show_cursor);
+    assert!(vm1.system().break_play_movie);
+    assert!(vm1.system().window_full);
+    assert_eq!(vm1.system().video_aspect_fixed, 2);
+    let snap1 = Snapshot::from_json_bytes(&vm1.host().read_save(1)?.unwrap())?;
+
+    // Test with ObsHost to observe exact HostRequests across restore scenarios.
+    struct ObsHost {
+        inner: HeadlessHost,
+        reqs: Rc<RefCell<Vec<HostRequest>>>,
+    }
+    impl nss_emulator::host::Host for ObsHost {
+        fn wall_datetime(&self) -> nss_emulator::host::WallDateTime {
+            self.inner.wall_datetime()
+        }
+        fn unix_time_secs(&self) -> i64 {
+            self.inner.unix_time_secs()
+        }
+        fn milli_time_ms(&self) -> u64 {
+            self.inner.milli_time_ms()
+        }
+        fn set_guest_time_ms(&mut self, ms: u64) {
+            self.inner.set_guest_time_ms(ms);
+        }
+        fn audio(&self) -> &dyn AudioBackend {
+            self.inner.audio()
+        }
+        fn audio_mut(&mut self) -> &mut dyn AudioBackend {
+            self.inner.audio_mut()
+        }
+        fn save_exists(&self, slot: u32) -> bool {
+            self.inner.save_exists(slot)
+        }
+        fn write_save(&mut self, slot: u32, bytes: &[u8]) -> Result<()> {
+            self.inner.write_save(slot, bytes)
+        }
+        fn read_save(&self, slot: u32) -> Result<Option<Vec<u8>>> {
+            self.inner.read_save(slot)
+        }
+        fn delete_save(&mut self, slot: u32) -> Result<()> {
+            self.inner.delete_save(slot)
+        }
+        fn display_profile(&self) -> DisplayProfile {
+            self.inner.display_profile()
+        }
+        fn on_request(&mut self, request: HostRequest) {
+            self.reqs.borrow_mut().push(request.clone());
+            self.inner.on_request(request);
+        }
+    }
+
+    let reqs = Rc::new(RefCell::new(Vec::new()));
+    let mut obs_vm = Vm::with_host(
+        &ctx1,
+        Arc::clone(&vfs),
+        Box::new(ObsHost {
+            inner: HeadlessHost::new(),
+            reqs: Rc::clone(&reqs),
+        }),
+    );
+    run_to_end(&mut obs_vm)?;
+    reqs.borrow_mut().clear();
+    obs_vm.restore_snapshot(&snap1)?;
+    assert!(!obs_vm.system().show_cursor);
+    assert!(obs_vm.system().break_play_movie);
+    assert!(
+        reqs.borrow().is_empty(),
+        "unchanged window state emitted spurious requests: {:?}",
+        *reqs.borrow()
+    );
+
+    // 2. Restoring a snapshot with NO SYSTEM_* variables resets all three changed window props.
+    let empty_ctx = context(b"\nchapter main { $plain = 1; }\n")?;
+    let empty_vm = Vm::with_vfs(&empty_ctx, Arc::clone(&vfs));
+    let empty_snap = empty_vm.save_snapshot()?;
+    obs_vm.restore_snapshot(&empty_snap)?;
+    assert_eq!(
+        *reqs.borrow(),
+        vec![
+            HostRequest::SetFullscreen(false),
+            HostRequest::SetCursorVisible(true),
+            HostRequest::SetVideoAspectMode(0),
+        ]
+    );
+
+    // 3. When direct3d_hal == false and live VM has aspect=2, loading a snapshot with
+    //    `$SYSTEM_video_aspect_fixed = 1` resets both the variable AND emits SetVideoAspectMode(0)!
+    let reqs_nohal = Rc::new(RefCell::new(Vec::new()));
+    let aspect2_ctx = context(b"\nchapter main { $SYSTEM_video_aspect_fixed = 2; }\n")?;
+    let mut nohal_vm = Vm::with_host(
+        &aspect2_ctx,
+        Arc::clone(&vfs),
+        Box::new(ObsHost {
+            inner: HeadlessHost::new().with_display_profile(DisplayProfile {
+                direct3d_hal: false,
+            }),
+            reqs: Rc::clone(&reqs_nohal),
+        }),
+    );
+    run_to_end(&mut nohal_vm)?;
+    assert_eq!(nohal_vm.system().video_aspect_fixed, 2);
+    reqs_nohal.borrow_mut().clear();
+
+    let mut snap_mode1 = empty_snap.clone();
+    snap_mode1
+        .variables
+        .scenario
+        .push(nss_emulator::save::SavedVar {
+            name: b"$SYSTEM_video_aspect_fixed".as_slice().into(),
+            value: nss_emulator::save::SavedValue::Number(1.0),
+        });
+    nohal_vm.restore_snapshot(&snap_mode1)?;
+    assert_eq!(nohal_vm.system().video_aspect_fixed, 0);
+    assert_eq!(
+        nohal_vm.variables.get(b"$SYSTEM_video_aspect_fixed"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        *reqs_nohal.borrow(),
+        vec![HostRequest::SetVideoAspectMode(0)]
+    );
+
+    // 4. Transactional rollback when `AudioBackend::create` fails on the 2nd restored sound:
+    //    live VM fields and old scene sound must remain completely intact!
+    let two_sounds_ctx = context(
+        br#"
+chapter main {
+    CreateSound("a", SE, "s");
+    CreateSound("b", SE, "s");
+    $target_state = 99;
+}
+"#,
+    )?;
+    let mut two_vm = Vm::with_vfs(&two_sounds_ctx, Arc::clone(&vfs));
+    run_to_end(&mut two_vm)?;
+    let two_snap = two_vm.save_snapshot()?;
+
+    let one_sound_ctx = context(
+        br#"
+chapter main {
+    CreateSound("orig", BGM, "s");
+    $orig_var = 123;
+    Wait(50);
+}
+"#,
+    )?;
+    struct FailOnceAudio {
+        live: Rc<RefCell<Vec<SoundId>>>,
+        fail_on_call: Rc<RefCell<Option<usize>>>,
+        calls: usize,
+    }
+    impl AudioBackend for FailOnceAudio {
+        fn create(&mut self, id: SoundId, _src: &SoundSource) -> Result<()> {
+            self.calls += 1;
+            if *self.fail_on_call.borrow() == Some(self.calls) {
+                *self.fail_on_call.borrow_mut() = None;
+                anyhow::bail!("simulated audio failure on create #{}", self.calls);
+            }
+            self.live.borrow_mut().push(id);
+            Ok(())
+        }
+        fn remove(&mut self, id: SoundId) {
+            self.live.borrow_mut().retain(|&x| x != id);
+        }
+    }
+    let live_ids = Rc::new(RefCell::new(Vec::new()));
+    let fail_on = Rc::new(RefCell::new(None));
+    let mut live_vm = Vm::with_host(
+        &one_sound_ctx,
+        vfs,
+        Box::new(HeadlessHost::new().with_audio(Box::new(FailOnceAudio {
+            live: Rc::clone(&live_ids),
+            fail_on_call: Rc::clone(&fail_on),
+            calls: 0,
+        }))),
+    );
+    run_to_end(&mut live_vm)?;
+    let orig_id = live_vm
+        .scene()
+        .unwrap()
+        .sounds()
+        .get(b"orig")
+        .unwrap()
+        .sound_id();
+    assert_eq!(*live_ids.borrow(), vec![orig_id]);
+    // Call #1 already happened for `orig`; restore will do call #2 (`a`) then fail on call #3 (`b`).
+    *fail_on.borrow_mut() = Some(3);
+    let pos_before = live_vm.position();
+    assert!(live_vm.restore_snapshot(&two_snap).is_err());
+    assert_eq!(live_vm.position(), pos_before);
+    assert_eq!(
+        live_vm.variables.get(b"$orig_var"),
+        Some(&Value::Number(123.0))
+    );
+    assert!(live_vm.variables.get(b"$target_state").is_none());
+    assert!(live_vm.scene().unwrap().sounds().get(b"orig").is_some());
+    assert!(live_vm.scene().unwrap().sounds().get(b"a").is_none());
+    assert_eq!(*live_ids.borrow(), vec![orig_id]);
+    Ok(())
+}
+
+#[test]
+fn malformed_snapshots_are_rejected_without_panicking_or_mutating_live_vm() -> Result<()> {
+    use nss_emulator::save::{
+        CommonSnapshot, GuestBytes, SavedEase, SavedImageSource, SavedMovieClock,
+        SavedObjectPayload, SavedTransition, SavedTween1, SavedValue, SavedVar, SavedWait,
+        Snapshot, SCHEMA_VERSION,
+    };
+
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("card.jpg"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    fs::write(
+        root.path().join("clip.nut"),
+        include_bytes!("../fixtures/movie_timestamps.nut"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    CreateName("grp");
+    CreateColor("grp/box", 1, 0, 0, 8, 8, WHITE);
+    CreateMovie("mv", 2, 0, 0, false, false, "clip.nut");
+    CreateProcess("w1", 0, 0, 0, "W1");
+    CreateProcess("w2", 0, 0, 0, "W2");
+    Fade("grp/box", 200, 0, null, false);
+    Wait(50);
+    $ok = 1;
+}
+function W1() { Wait(100); }
+function W2() { Wait(100); }
+"#,
+    )?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    run_to_end(&mut vm)?;
+    vm.advance_to(25)?;
+    let base = vm.save_snapshot()?;
+    let live_pos = vm.position();
+
+    let assert_rejected = |vm: &mut Vm, bad: Snapshot, label: &str| {
+        let err = vm
+            .restore_snapshot(&bad)
+            .expect_err(&format!("expected malformed snapshot '{label}' to fail"));
+        assert!(!err.to_string().is_empty(), "{label}");
+        assert_eq!(vm.position(), live_pos, "VM mutated on '{label}'");
+        assert_eq!(vm.guest_time_ms(), 25, "clock mutated on '{label}'");
+    };
+
+    // 1. Tween start > end (would panic in Tween::value on u64 underflow).
+    let mut s = base.clone();
+    s.scene.as_mut().unwrap().objects[1].node.fade = Some(SavedTween1 {
+        start: 200,
+        end: 100,
+        from: [255],
+        to: [0],
+        ease: SavedEase::Linear,
+    });
+    assert_rejected(&mut vm, s, "tween start > end");
+
+    // 2. Tween start == end > now (would divide 0.0 / 0.0 = NaN).
+    let mut s = base.clone();
+    s.scene.as_mut().unwrap().objects[1].node.fade = Some(SavedTween1 {
+        start: 500,
+        end: 500,
+        from: [255],
+        to: [0],
+        ease: SavedEase::Linear,
+    });
+    assert_rejected(&mut vm, s, "tween start == end > now");
+
+    // 3. Invalid negative ease power.
+    let mut s = base.clone();
+    s.scene.as_mut().unwrap().objects[1].node.fade = Some(SavedTween1 {
+        start: 0,
+        end: 100,
+        from: [255],
+        to: [0],
+        ease: SavedEase::Accel { power: -1 },
+    });
+    assert_rejected(&mut vm, s, "negative ease power");
+
+    // 4. Duplicate child IDs on parent node.
+    let mut s = base.clone();
+    let child_id = s.scene.as_ref().unwrap().objects[0].node.children[0];
+    s.scene.as_mut().unwrap().objects[0].node.children.push(child_id);
+    assert_rejected(&mut vm, s, "duplicate children");
+
+    // 5. Orphan child (child.parent = Some(P), but P.children does not list child).
+    let mut s = base.clone();
+    s.scene.as_mut().unwrap().objects[0].node.children.clear();
+    assert_rejected(&mut vm, s, "orphan child not in parent.children");
+
+    // 6. Cross-manager parent/child mismatch.
+    let mut s = base.clone();
+    s.scene.as_mut().unwrap().objects[1].node.manager = 99;
+    assert_rejected(&mut vm, s, "cross-manager parent/child");
+
+    // 7. Foreground process referencing a scene object_id.
+    let mut s = base.clone();
+    s.vm.processes[0].object_id = Some(1);
+    assert_rejected(&mut vm, s, "foreground process object_id");
+
+    // 8. Worker object_id referencing non-Process object (grp/box).
+    let mut s = base.clone();
+    let box_id = s.scene.as_ref().unwrap().objects[1].node.id;
+    s.vm.processes[1].object_id = Some(box_id);
+    assert_rejected(&mut vm, s, "worker object_id pointing to non-Process");
+
+    // 9. Duplicate worker object_id across two workers.
+    let mut s = base.clone();
+    s.vm.processes[2].object_id = s.vm.processes[1].object_id;
+    assert_rejected(&mut vm, s, "duplicate worker object_id");
+
+    // 10. Wait::Initializer self-wait and cycle.
+    let mut s = base.clone();
+    s.vm.processes[1].wait = Some(SavedWait::Initializer { worker: 1 });
+    assert_rejected(&mut vm, s, "self Wait::Initializer");
+
+    let mut s = base.clone();
+    s.vm.processes[1].wait = Some(SavedWait::Initializer { worker: 2 });
+    s.vm.processes[2].wait = Some(SavedWait::Initializer { worker: 1 });
+    assert_rejected(&mut vm, s, "cyclic Wait::Initializer");
+
+    // 11. Mismatched guest_time_ms vs scene.now.
+    let mut s = base.clone();
+    s.scene.as_mut().unwrap().now = 999;
+    assert_rejected(&mut vm, s, "scene.now != guest_time_ms");
+
+    // 12. Movie started_at > saved.now and last_copy > saved.now.
+    let mut s = base.clone();
+    if let SavedObjectPayload::Movie { clock, .. } = &mut s.scene.as_mut().unwrap().objects[2].payload
+    {
+        *clock = SavedMovieClock::Playing { started_at: 100 };
+    }
+    assert_rejected(&mut vm, s, "movie started_at > now");
+
+    let mut s = base.clone();
+    if let SavedObjectPayload::Movie { last_copy, .. } =
+        &mut s.scene.as_mut().unwrap().objects[2].payload
+    {
+        *last_copy = 100;
+    }
+    assert_rejected(&mut vm, s, "movie last_copy > now");
+
+    // 13. Focus pointing to non-Choice object.
+    let mut s = base.clone();
+    s.scene.as_mut().unwrap().focus = Some(box_id);
+    assert_rejected(&mut vm, s, "focus non-Choice");
+
+    // 14. Transition on non-drawable object (Group).
+    let mut s = base.clone();
+    let grp_id = s.scene.as_ref().unwrap().objects[0].node.id;
+    s.scene.as_mut().unwrap().transitions.push(SavedTransition {
+        target_id: grp_id,
+        source: SavedImageSource::Asset {
+            path: b"card.jpg".as_slice().into(),
+        },
+        time: SavedTween1 {
+            start: 0,
+            end: 100,
+            from: [0],
+            to: [255],
+            ease: SavedEase::Linear,
+        },
+        edge: 100,
+        from: 0,
+        to: 1000,
+    });
+    assert_rejected(&mut vm, s, "transition on non-drawable");
+
+    // 15. Invalid backlog word_in_row = 0.
+    let mut s = base.clone();
+    s.backlog.word_in_row = 0;
+    assert_rejected(&mut vm, s, "backlog word_in_row = 0");
+
+    // 16. Oversized inline Screen dimensions (prevents multi-GB allocation).
+    let mut s = base.clone();
+    s.scene.as_mut().unwrap().objects[1].payload = SavedObjectPayload::Texture {
+        source: SavedImageSource::Screen {
+            width: 32_768,
+            height: 32_768,
+            has_alpha: false,
+            pixels_zlib_b64: String::new(),
+        },
+    };
+    assert_rejected(&mut vm, s, "oversized inline screen");
+
+    // 17. Direct NaN in Snapshot::restore and CommonSnapshot::restore + duplicate common var.
+    let mut s = base.clone();
+    s.variables.scenario.push(SavedVar {
+        name: GuestBytes(b"$nan".to_vec()),
+        value: SavedValue::Number(f64::NAN),
+    });
+    assert_rejected(&mut vm, s, "NaN scenario variable");
+
+    let bad_common = CommonSnapshot {
+        schema_version: SCHEMA_VERSION,
+        common: vec![SavedVar {
+            name: GuestBytes(b"#nan".to_vec()),
+            value: SavedValue::Number(f64::INFINITY),
+        }],
+    };
+    assert!(bad_common.restore(&mut vm.variables).is_err());
+
+    let dup_common = CommonSnapshot {
+        schema_version: SCHEMA_VERSION,
+        common: vec![
+            SavedVar {
+                name: GuestBytes(b"#dup".to_vec()),
+                value: SavedValue::Number(1.0),
+            },
+            SavedVar {
+                name: GuestBytes(b"#dup".to_vec()),
+                value: SavedValue::Number(2.0),
+            },
+        ],
+    };
+    assert!(dup_common.restore(&mut vm.variables).is_err());
+    Ok(())
+}
+
+#[test]
+fn disused_process_pruning_full_common_gallery_and_string_relative_audio() -> Result<()> {
+    let root = tempdir()?;
+    fs::create_dir_all(root.path().join("cg/bg"))?;
+    fs::write(
+        root.path().join("cg/bg/bg001.jpg"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    fs::write(root.path().join("rain.ogg"), b"OggS")?;
+    let vfs = Vfs::mount(root.path())?;
+
+    // 1. Disused process worker finishes -> vm.advance_to prunes it AND immediately retires the
+    //    worker slot so save_snapshot() right after advance_to (before step()) round-trips cleanly!
+    let proc_ctx = context(
+        br#"
+chapter main {
+    CreateProcess("p", 0, 0, 0, "Worker");
+    Request("p", Start);
+    Request("p", Disused);
+    Wait(50);
+    $done = 1;
+}
+function Worker() {
+    Wait(20);
+    $worker_finished = 1;
+}
+"#,
+    )?;
+    let mut vm = Vm::with_vfs(&proc_ctx, Arc::clone(&vfs));
+    run_to_end(&mut vm)?;
+    vm.advance_to(20)?;
+    run_to_end(&mut vm)?;
+    assert_eq!(
+        vm.variables.get(b"$worker_finished"),
+        Some(&Value::Number(1.0))
+    );
+    // Advance to t=30: prune_disused deletes `p` AND advance_to drains ProcessEvent::Delete!
+    vm.advance_to(30)?;
+    let snap = vm.save_snapshot()?;
+    let mut restored = Vm::with_vfs(&proc_ctx, Arc::clone(&vfs));
+    restored.restore_snapshot(&snap)?;
+    restored.advance_to(50)?;
+    run_to_end(&mut restored)?;
+    assert_eq!(restored.variables.get(b"$done"), Some(&Value::Number(1.0)));
+
+    // 2. Full 2048-slot `#` common table + CreateTexture gallery path does NOT park/fail half-mutated,
+    //    and SetPan/SetFrequency accept string-typed relative `@$var` operands!
+    let full_ctx = context(
+        br#"
+chapter main {
+    CreateTexture("bg", 100, 0, 0, "cg/bg/bg001.jpg");
+    CreateSound("rain", SE, "rain");
+    $pan_str = "-250";
+    $freq_str = "500";
+    SetPan("rain", 0, @$pan_str, null);
+    SetFrequency("rain", 0, @$freq_str, null);
+    $reached_end = 1;
+}
+"#,
+    )?;
+    let mut full_vm = Vm::with_vfs(&full_ctx, vfs);
+    for i in 0..2048 {
+        full_vm
+            .variables
+            .set(format!("#slot{i}").as_bytes(), Value::Number(0.0))?;
+    }
+    run_to_end(&mut full_vm)?;
+    assert_eq!(
+        full_vm.variables.get(b"$reached_end"),
+        Some(&Value::Number(1.0))
+    );
+    assert!(full_vm.scene().unwrap().texture(b"bg").is_some());
+    assert!(full_vm.variables.get(b"#bg001").is_none());
+    let rain = full_vm.scene().unwrap().sounds().get(b"rain").unwrap();
+    assert_eq!((rain.pan, rain.frequency), (-250, 1500));
     Ok(())
 }

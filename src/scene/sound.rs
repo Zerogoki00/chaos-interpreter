@@ -14,6 +14,7 @@ pub struct Sound {
     pub frequency: i32,
     pub loop_points_ms: Option<(i32, i32)>,
     pub playback: Playback,
+    pub(crate) backend_playing: bool,
     pub looping: bool,
     pub(crate) volume_action: Option<Tween<1>>,
     pub(crate) pan_action: Option<Tween<1>>,

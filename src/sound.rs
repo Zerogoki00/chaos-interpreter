@@ -61,6 +61,11 @@ pub trait AudioBackend {
     fn is_playing(&self, _id: SoundId) -> bool {
         false
     }
+    /// Returns `true` if this backend accurately reports active playback via [`Self::is_playing`].
+    /// `NullAudio` returns `false` so headless scripts keep `Playing` sounds alive until `Stop`.
+    fn tracks_playback(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]

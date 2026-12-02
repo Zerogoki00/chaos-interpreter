@@ -177,7 +177,7 @@ impl<const N: usize> Tween<N> {
         self.end.saturating_sub(self.start)
     }
     pub(crate) fn value(&self, now: u64) -> [i32; N] {
-        if now >= self.end {
+        if now >= self.end || self.end <= self.start {
             return self.to;
         }
         let progress = self

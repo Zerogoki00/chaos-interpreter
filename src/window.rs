@@ -473,6 +473,11 @@ mod tests {
         for _ in 0..2 {
             let mut window = open_test_window()?;
             assert!(!window.device_name().is_empty());
+            window.set_cursor_visible(false)?;
+            window.set_cursor_visible(true)?;
+            window.set_video_aspect_mode(0)?;
+            window.set_video_aspect_mode(1)?;
+            window.set_fullscreen(false)?;
             window.present(&frame)?;
             assert!(window.present(&[]).is_err());
             assert!(window.warp_pointer((-1, 0)).is_err());

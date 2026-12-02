@@ -456,8 +456,7 @@ impl Vm {
         };
         let common = CommonSnapshot::from_json_bytes(&bytes)?;
         common.restore(&mut self.variables)?;
-        let writes = self.variables.system_entries();
-        self.apply_system_hooks(&writes);
+        self.rebuild_system_state_and_reconcile_host();
         Ok(true)
     }
 
@@ -853,7 +852,8 @@ impl Vm {
                     scene.create_texture(scope, args, audio)?
                 };
                 if let Some(flag) = gallery {
-                    self.variables.set(&flag, Value::Number(1.0))?;
+                    // Native 0x450690 ignores allocation failure if the 2048-slot `#` table is full.
+                    let _ = self.variables.set(&flag, Value::Number(1.0));
                 }
                 Ok(CommandOutcome::Continue)
             }
@@ -864,7 +864,7 @@ impl Vm {
                     scene.load_image(scope, bound.get_or_empty(0), bound.get_or_empty(1), audio)?
                 };
                 if let Some(flag) = gallery {
-                    self.variables.set(&flag, Value::Number(1.0))?;
+                    let _ = self.variables.set(&flag, Value::Number(1.0));
                 }
                 Ok(CommandOutcome::Continue)
             }
@@ -1149,6 +1149,65 @@ impl Vm {
     }
 
     pub(crate) fn apply_system_hooks(&mut self, writes: &[(Vec<u8>, Value)]) {
+        self.apply_system_hooks_inner(writes, true);
+    }
+
+    /// Rebuild `SystemState` from all live `#SYSTEM_*` and `$SYSTEM_*` variables (after `Load`
+    /// or `load_common`) and emit only the host-visible diffs and audio category gains.
+    pub(crate) fn rebuild_system_state_and_reconcile_host(&mut self) {
+        let prev_window_full = self.system.window_full;
+        let prev_show_cursor = self.system.show_cursor;
+        let prev_video_aspect = self.system.video_aspect_fixed;
+        self.system = SystemState::default();
+        let mut system_writes = self.variables.system_entries();
+        // Apply `SYSTEM_show_cursor` before `SYSTEM_break_play_movie` so its native fallthrough
+        // does not clobber an explicit `SYSTEM_break_play_movie` value, and apply lock flags last
+        // so active locks enforce their invariants regardless of variable name sort order.
+        system_writes.sort_by_key(|(name, _)| {
+            let rank = match name.get(1..) {
+                Some(b"SYSTEM_show_cursor") => 0u8,
+                Some(
+                    b"SYSTEM_break_play_movie"
+                    | b"SYSTEM_menu_lock"
+                    | b"SYSTEM_skip_lock"
+                    | b"SYSTEM_text_erase_lock",
+                ) => 2u8,
+                _ => 1u8,
+            };
+            (rank, name.clone())
+        });
+        self.apply_system_hooks_inner(&system_writes, false);
+        if self.system.window_full != prev_window_full {
+            self.host
+                .on_request(HostRequest::SetFullscreen(self.system.window_full));
+        }
+        if self.system.show_cursor != prev_show_cursor {
+            self.host
+                .on_request(HostRequest::SetCursorVisible(self.system.show_cursor));
+        }
+        if self.system.video_aspect_fixed != prev_video_aspect {
+            self.host
+                .on_request(HostRequest::SetVideoAspectMode(self.system.video_aspect_fixed));
+        }
+        let audio = self.host.audio_mut();
+        audio.set_category_gain(
+            Category::Bgm,
+            self.system.sound_bgm,
+            self.system.sound_volume_bgm,
+        );
+        audio.set_category_gain(
+            Category::Se,
+            self.system.sound_se,
+            self.system.sound_volume_se,
+        );
+        audio.set_category_gain(
+            Category::Voice,
+            self.system.sound_voice,
+            self.system.sound_volume_voice,
+        );
+    }
+
+    fn apply_system_hooks_inner(&mut self, writes: &[(Vec<u8>, Value)], emit_side_effects: bool) {
         for (name, value) in writes {
             let Some(prop) = name.get(1..) else {
                 continue;
@@ -1159,57 +1218,71 @@ impl Vm {
                 }
                 b"SYSTEM_sound_bgm" => {
                     self.system.sound_bgm = value_as_bool(value);
-                    self.host.audio_mut().set_category_gain(
-                        Category::Bgm,
-                        self.system.sound_bgm,
-                        self.system.sound_volume_bgm,
-                    );
+                    if emit_side_effects {
+                        self.host.audio_mut().set_category_gain(
+                            Category::Bgm,
+                            self.system.sound_bgm,
+                            self.system.sound_volume_bgm,
+                        );
+                    }
                 }
                 b"SYSTEM_sound_se" => {
                     self.system.sound_se = value_as_bool(value);
-                    self.host.audio_mut().set_category_gain(
-                        Category::Se,
-                        self.system.sound_se,
-                        self.system.sound_volume_se,
-                    );
+                    if emit_side_effects {
+                        self.host.audio_mut().set_category_gain(
+                            Category::Se,
+                            self.system.sound_se,
+                            self.system.sound_volume_se,
+                        );
+                    }
                 }
                 b"SYSTEM_sound_voice" => {
                     self.system.sound_voice = value_as_bool(value);
-                    self.host.audio_mut().set_category_gain(
-                        Category::Voice,
-                        self.system.sound_voice,
-                        self.system.sound_volume_voice,
-                    );
+                    if emit_side_effects {
+                        self.host.audio_mut().set_category_gain(
+                            Category::Voice,
+                            self.system.sound_voice,
+                            self.system.sound_volume_voice,
+                        );
+                    }
                 }
                 b"SYSTEM_sound_volume_bgm" => {
                     self.system.sound_volume_bgm = value_as_i32(value).clamp(0, 1000);
-                    self.host.audio_mut().set_category_gain(
-                        Category::Bgm,
-                        self.system.sound_bgm,
-                        self.system.sound_volume_bgm,
-                    );
+                    if emit_side_effects {
+                        self.host.audio_mut().set_category_gain(
+                            Category::Bgm,
+                            self.system.sound_bgm,
+                            self.system.sound_volume_bgm,
+                        );
+                    }
                 }
                 b"SYSTEM_sound_volume_se" => {
                     self.system.sound_volume_se = value_as_i32(value).clamp(0, 1000);
-                    self.host.audio_mut().set_category_gain(
-                        Category::Se,
-                        self.system.sound_se,
-                        self.system.sound_volume_se,
-                    );
+                    if emit_side_effects {
+                        self.host.audio_mut().set_category_gain(
+                            Category::Se,
+                            self.system.sound_se,
+                            self.system.sound_volume_se,
+                        );
+                    }
                 }
                 b"SYSTEM_sound_volume_voice" => {
                     self.system.sound_volume_voice = value_as_i32(value).clamp(0, 1000);
-                    self.host.audio_mut().set_category_gain(
-                        Category::Voice,
-                        self.system.sound_voice,
-                        self.system.sound_volume_voice,
-                    );
+                    if emit_side_effects {
+                        self.host.audio_mut().set_category_gain(
+                            Category::Voice,
+                            self.system.sound_voice,
+                            self.system.sound_volume_voice,
+                        );
+                    }
                 }
                 b"SYSTEM_window_full" => {
                     let full = value_as_bool(value);
                     if full != self.system.window_full {
                         self.system.window_full = full;
-                        self.host.on_request(HostRequest::SetFullscreen(full));
+                        if emit_side_effects {
+                            self.host.on_request(HostRequest::SetFullscreen(full));
+                        }
                     }
                 }
                 b"SYSTEM_menu_lock" => {
@@ -1295,7 +1368,9 @@ impl Vm {
                     self.system.show_cursor = visible;
                     // Native 0x468BEE falls through into 0x468C18 (`break_play_movie`).
                     self.system.break_play_movie = visible;
-                    self.host.on_request(HostRequest::SetCursorVisible(visible));
+                    if emit_side_effects {
+                        self.host.on_request(HostRequest::SetCursorVisible(visible));
+                    }
                 }
                 b"SYSTEM_break_play_movie" => {
                     self.system.break_play_movie = value_as_bool(value);
@@ -1319,8 +1394,10 @@ impl Vm {
                             0
                         };
                         self.system.video_aspect_fixed = effective;
-                        self.host
-                            .on_request(HostRequest::SetVideoAspectMode(effective));
+                        if emit_side_effects {
+                            self.host
+                                .on_request(HostRequest::SetVideoAspectMode(effective));
+                        }
                     }
                 }
                 b"SYSTEM_save_lock" => {
@@ -1396,7 +1473,11 @@ fn parse_relative_int(token: &[u8], vars: &Variables) -> Option<RelativeInt> {
     if let Some(rest) = token.strip_prefix(b"@") {
         if variable(rest) {
             let value = vars.get(rest)?;
-            Some(RelativeInt::Relative(value_as_i32(value)))
+            let delta = match value {
+                Value::Number(n) => *n as i32,
+                Value::Text(bytes) => decimal(bytes),
+            };
+            Some(RelativeInt::Relative(delta))
         } else {
             Some(RelativeInt::Relative(decimal(rest)))
         }

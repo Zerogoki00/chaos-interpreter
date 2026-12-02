@@ -261,6 +261,7 @@ impl Vm {
         if let Some(scene) = &mut self.scene {
             scene.advance_to_with(ms, self.host.audio_mut())?;
         }
+        self.apply_process_events()?;
         self.wake_ready();
         Ok(())
     }

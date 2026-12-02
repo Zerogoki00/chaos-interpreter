@@ -9,7 +9,7 @@
 //! backlog, and scenario variable table are validated and reconstructed before mutating the
 //! running VM, preserving live `#` common variables and leaving the VM untouched on any error.
 
-use crate::backlog::{Backlog, BacklogEntry};
+use crate::backlog::{Backlog, BacklogEntry, MAX_WORD_IN_ROW};
 use crate::image::{decode_image, ImageSurface};
 use crate::movie::MovieDecoder;
 use crate::render::BlendMode;
@@ -19,7 +19,7 @@ use crate::scene::{
     Transition, Tween, Window, CHOICE_STATES,
 };
 use crate::script::vm::{
-    Activation, Chapter, Process, Selection, SystemState, Value, Variables, Vm, Wait, Wake,
+    Activation, Chapter, Process, Selection, Value, Variables, Vm, Wait, Wake,
 };
 use crate::script::FrameId;
 use crate::sound::{find_asset, Category, Playback};
@@ -36,6 +36,10 @@ use std::sync::Arc;
 
 /// Current portable snapshot schema version.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Safety cap for inline `SCREEN` image surfaces decoded from untrusted snapshot JSON.
+const MAX_INLINE_IMAGE_DIM: i32 = 16_384;
+const MAX_INLINE_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Lossless JSON encoding for raw guest CP932 byte strings.
 ///
@@ -143,6 +147,7 @@ impl CommonSnapshot {
             self.schema_version,
             SCHEMA_VERSION
         );
+        validate_finite_vars(&self.common)?;
         variables.replace_common(
             self.common
                 .iter()
@@ -320,6 +325,8 @@ pub struct SavedVm {
     pub running: usize,
     pub next_process: usize,
     pub pointer_position: Option<(i32, i32)>,
+    #[serde(default)]
+    pub needs_present_process_sync: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -843,6 +850,7 @@ impl Snapshot {
                 running: vm.running,
                 next_process,
                 pointer_position: vm.pointer_position,
+                needs_present_process_sync: vm.needs_present_process_sync,
             },
             scene,
         })
@@ -879,19 +887,63 @@ impl Snapshot {
             self.schema_version,
             SCHEMA_VERSION
         );
+        let proc_count = self.vm.processes.len();
+        ensure!(proc_count > 0, "snapshot contains no foreground process");
         ensure!(
-            !self.vm.processes.is_empty(),
-            "snapshot contains no foreground process"
-        );
-        ensure!(
-            self.vm.running < self.vm.processes.len()
-                && self.vm.next_process < self.vm.processes.len(),
+            self.vm.running < proc_count && self.vm.next_process < proc_count,
             "snapshot process scheduler index out of bounds"
         );
+        ensure!(
+            self.vm.processes[0].object_id.is_none(),
+            "snapshot foreground process cannot reference a scene object"
+        );
+        ensure!(
+            (1..=MAX_WORD_IN_ROW).contains(&self.backlog.word_in_row),
+            "invalid snapshot backlog word_in_row {}",
+            self.backlog.word_in_row
+        );
+        ensure!(
+            self.backlog.rows >= 0 && self.backlog.lines >= 0,
+            "invalid snapshot backlog counters (rows={}, lines={})",
+            self.backlog.rows,
+            self.backlog.lines
+        );
+        if let Some(saved_scene) = &self.scene {
+            ensure!(
+                saved_scene.now == self.guest_time_ms,
+                "snapshot scene time {} does not match guest_time_ms {}",
+                saved_scene.now,
+                self.guest_time_ms
+            );
+        }
 
-        // 1. Validate scenario variables before mutating anything.
-        let mut restored_scenario = Vec::with_capacity(self.variables.scenario.len());
-        let mut seen_scenario = HashSet::with_capacity(self.variables.scenario.len());
+        // Validate Wait::Initializer bounds and acyclicity before loading any chapters or assets.
+        for (proc_idx, saved) in self.vm.processes.iter().enumerate() {
+            if let Some(SavedWait::Initializer { worker }) = &saved.wait {
+                ensure!(
+                    *worker > 0 && *worker < proc_count && *worker != proc_idx,
+                    "invalid snapshot initializer worker index {worker} for process {proc_idx}"
+                );
+                let mut cur = Some(*worker);
+                let mut depth = 0usize;
+                while let Some(idx) = cur {
+                    depth += 1;
+                    ensure!(
+                        idx != proc_idx && depth <= proc_count,
+                        "snapshot initializer wait chain contains a cycle at process {proc_idx}"
+                    );
+                    cur = match &self.vm.processes[idx].wait {
+                        Some(SavedWait::Initializer { worker: next }) => Some(*next),
+                        _ => None,
+                    };
+                }
+            }
+        }
+
+        // 1. Validate scenario (and common) variables before mutating anything.
+        validate_finite_vars(&self.variables.scenario)?;
+        validate_finite_vars(&self.variables.common)?;
+        let mut restored_scenario = HashMap::with_capacity(self.variables.scenario.len());
         for var in &self.variables.scenario {
             ensure!(
                 var.name.0.starts_with(b"$"),
@@ -899,18 +951,45 @@ impl Snapshot {
                 display_bytes(&var.name.0)
             );
             ensure!(
-                seen_scenario.insert(var.name.0.as_slice()),
+                restored_scenario
+                    .insert(var.name.0.clone(), Value::from(&var.value))
+                    .is_none(),
                 "duplicate snapshot scenario variable {:?}",
                 display_bytes(&var.name.0)
             );
-            restored_scenario.push((var.name.0.clone(), Value::from(&var.value)));
         }
         ensure!(
             restored_scenario.len() <= 2048,
             "snapshot exceeds 2048 scenario variables"
         );
 
-        // 2. Load or reuse every chapter referenced in the snapshot into `vm.sources`
+        // 2. Reconstruct Scene if present (before chapter loading so scene errors avoid touching `vm.sources`).
+        let mut restored_scene = match (&self.scene, &vm.vfs) {
+            (Some(saved_scene), Some(vfs)) => Some(restore_scene(saved_scene, Arc::clone(vfs))?),
+            (Some(_), None) => bail!("restoring a scene snapshot requires a mounted VFS"),
+            (None, _) => None,
+        };
+
+        // Cross-validate worker process object IDs against the restored scene.
+        let mut seen_worker_oids = HashSet::new();
+        for (proc_idx, saved) in self.vm.processes.iter().enumerate().skip(1) {
+            if let Some(raw_oid) = saved.object_id {
+                let oid = ObjectId(raw_oid);
+                ensure!(
+                    seen_worker_oids.insert(oid),
+                    "duplicate snapshot worker object_id {raw_oid}"
+                );
+                let scene = restored_scene.as_ref().with_context(|| {
+                    format!("snapshot worker {proc_idx} references object {raw_oid} without a scene")
+                })?;
+                ensure!(
+                    matches!(scene.objects.get(&oid), Some(Object::Process { .. })),
+                    "snapshot worker {proc_idx} object_id {raw_oid} does not reference a Process object"
+                );
+            }
+        }
+
+        // 3. Load or reuse every chapter referenced in the snapshot into `vm.sources`
         //    (preserving previously cached slots so older traced FrameIds remain valid).
         let mut chapter_map: HashMap<u64, Chapter> = HashMap::with_capacity(self.vm.chapters.len());
         let mut max_instance = self.vm.next_instance;
@@ -940,28 +1019,30 @@ impl Snapshot {
             max_instance = max_instance.max(saved.instance.saturating_add(1));
         }
 
-        let resolve_frame = |instance: u64, slot_offset: usize, frame: usize| -> Result<(Chapter, FrameId)> {
-            let &chapter = chapter_map
-                .get(&instance)
-                .with_context(|| format!("unknown snapshot chapter instance {instance}"))?;
-            let slot = chapter
-                .first
-                .checked_add(slot_offset)
-                .filter(|&s| s < chapter.end)
-                .with_context(|| {
-                    format!("snapshot file slot {slot_offset} out of range for chapter {instance}")
-                })?;
-            let file = &vm.sources.files[slot];
-            ensure!(
-                frame < file.frames.len(),
-                "snapshot frame index {frame} out of range for {}",
-                display_bytes(&file.path)
-            );
-            Ok((chapter, FrameId { slot, frame }))
-        };
+        let resolve_frame =
+            |instance: u64, slot_offset: usize, frame: usize| -> Result<(Chapter, FrameId)> {
+                let &chapter = chapter_map
+                    .get(&instance)
+                    .with_context(|| format!("unknown snapshot chapter instance {instance}"))?;
+                let slot = chapter
+                    .first
+                    .checked_add(slot_offset)
+                    .filter(|&s| s < chapter.end)
+                    .with_context(|| {
+                        format!(
+                            "snapshot file slot {slot_offset} out of range for chapter {instance}"
+                        )
+                    })?;
+                let file = &vm.sources.files[slot];
+                ensure!(
+                    frame < file.frames.len(),
+                    "snapshot frame index {frame} out of range for {}",
+                    display_bytes(&file.path)
+                );
+                Ok((chapter, FrameId { slot, frame }))
+            };
 
-        // 3. Reconstruct processes and validate all PCs, selections, and waits.
-        let proc_count = self.vm.processes.len();
+        // 4. Reconstruct processes and validate all PCs, selections, and waits.
         let mut processes = Vec::with_capacity(proc_count);
         for saved in &self.vm.processes {
             let (chapter, entry) =
@@ -985,21 +1066,24 @@ impl Snapshot {
                     display_bytes(&act.frame_name.0),
                     display_bytes(&frame.name)
                 );
+                let pc_limit = frame.end.saturating_add(1).min(file.bytes.len());
                 ensure!(
-                    act.pc <= file.bytes.len(),
-                    "snapshot pc {} exceeds file length {}",
+                    act.pc >= frame.body && act.pc <= pc_limit,
+                    "snapshot pc {} outside frame bounds {}..={pc_limit}",
                     act.pc,
-                    file.bytes.len()
+                    frame.body
                 );
                 if let Some((cond, end)) = act.active_loop {
                     ensure!(
-                        cond <= end && end < file.bytes.len(),
-                        "invalid snapshot loop bounds ({cond}, {end})"
+                        cond >= frame.body && cond <= end && end <= frame.end && end < file.bytes.len(),
+                        "invalid snapshot loop bounds ({cond}, {end}) for frame {}..={}",
+                        frame.body,
+                        frame.end
                     );
                 }
                 let selecting = match &act.selecting {
                     Some(sel) => {
-                        let s = validate_selection(&sel.selection, file.bytes.len())?;
+                        let s = validate_selection(&sel.selection, frame.body, frame.end, file.bytes.len())?;
                         Some((s, sel.choice.0.clone()))
                     }
                     None => None,
@@ -1013,32 +1097,31 @@ impl Snapshot {
                     selecting,
                 });
             }
-            let top_file_len = stack
-                .last()
-                .map(|a| vm.sources.files[a.id.slot].bytes.len())
-                .unwrap_or(0);
+            let top_bounds = stack.last().map(|a| {
+                let file = &vm.sources.files[a.id.slot];
+                let f = &file.frames[a.id.frame];
+                (f.body, f.end, file.bytes.len())
+            });
             let wait = match &saved.wait {
                 Some(SavedWait::Call { resume, on }) => {
+                    let (body, end, file_len) =
+                        top_bounds.context("snapshot call wait has empty stack")?;
+                    let resume_limit = end.saturating_add(1).min(file_len);
                     ensure!(
-                        !stack.is_empty() && *resume <= top_file_len,
-                        "invalid snapshot wait resume offset {resume}"
+                        *resume >= body && *resume <= resume_limit,
+                        "invalid snapshot wait resume offset {resume} for frame {body}..={resume_limit}"
                     );
                     Some(Wait::Call {
                         resume: *resume,
                         on: restore_wake(on),
                     })
                 }
-                Some(SavedWait::Initializer { worker }) => {
-                    ensure!(
-                        *worker < proc_count,
-                        "snapshot initializer worker index {worker} out of bounds"
-                    );
-                    Some(Wait::Initializer(*worker))
-                }
+                Some(SavedWait::Initializer { worker }) => Some(Wait::Initializer(*worker)),
                 Some(SavedWait::Start) => Some(Wait::Start),
                 Some(SavedWait::Choice { selection }) => {
-                    ensure!(!stack.is_empty(), "snapshot choice wait has empty stack");
-                    Some(Wait::Choice(validate_selection(selection, top_file_len)?))
+                    let (body, end, file_len) =
+                        top_bounds.context("snapshot choice wait has empty stack")?;
+                    Some(Wait::Choice(validate_selection(selection, body, end, file_len)?))
                 }
                 None => None,
             };
@@ -1054,7 +1137,7 @@ impl Snapshot {
             });
         }
 
-        // 4. Reconstruct frame locals.
+        // 5. Reconstruct frame locals.
         let mut locals = HashMap::with_capacity(self.vm.locals.len());
         for saved in &self.vm.locals {
             let (_, id) = resolve_frame(saved.chapter_instance, saved.chapter_slot, saved.frame)?;
@@ -1063,13 +1146,6 @@ impl Snapshot {
                 saved.values.iter().map(|v| v.0.clone()).collect(),
             );
         }
-
-        // 5. Reconstruct Scene if present.
-        let restored_scene = match (&self.scene, &vm.vfs) {
-            (Some(saved_scene), Some(vfs)) => Some(restore_scene(saved_scene, Arc::clone(vfs))?),
-            (Some(_), None) => bail!("restoring a scene snapshot requires a mounted VFS"),
-            (None, _) => None,
-        };
 
         // 6. Reconstruct Backlog.
         let backlog = Backlog {
@@ -1092,11 +1168,21 @@ impl Snapshot {
                 .collect(),
         };
 
-        // 7. Commit transactionally: tear down old audio, swap state, replay SYSTEM_* hooks,
-        //    and sync restored sounds to the audio backend.
+        // 7. Transactionally sync audio BEFORE mutating any VM fields: if syncing the restored
+        //    scene fails, restore the old scene's audio and return `Err` with `vm` untouched.
         if let Some(old_scene) = &vm.scene {
             old_scene.clear_all_audio(vm.host.audio_mut());
         }
+        if let Some(new_scene) = &mut restored_scene {
+            if let Err(err) = new_scene.sync_all_audio(vm.host.audio_mut()) {
+                if let Some(old_scene) = &mut vm.scene {
+                    let _ = old_scene.sync_all_audio(vm.host.audio_mut());
+                }
+                return Err(err);
+            }
+        }
+
+        // 8. Commit infallibly: swap VM/scene/backlog/scenario state and reconcile SYSTEM_* hooks.
         vm.sources.next_instance = vm.sources.next_instance.max(max_instance);
         vm.processes = processes;
         vm.locals = locals;
@@ -1106,64 +1192,11 @@ impl Snapshot {
         vm.pointer_position = self.vm.pointer_position;
         vm.scene = restored_scene;
         vm.backlog = backlog;
-        vm.needs_present_process_sync = false;
-        vm.variables.replace_scenario(restored_scenario)?;
+        vm.needs_present_process_sync = self.vm.needs_present_process_sync;
+        vm.variables.replace_scenario_map(restored_scenario);
         vm.variables.set_random_seed(self.variables.random_seed);
         vm.host.set_guest_time_ms(vm.now_ms);
-
-        // Rebuild SystemState and replay hooks on `#SYSTEM_*` and restored `$SYSTEM_*` variables,
-        // preserving host baselines so unchanged window state does not re-emit spurious requests,
-        // while resetting window properties that were active before load if absent in the snapshot.
-        let prev_window_full = vm.system.window_full;
-        let prev_show_cursor = vm.system.show_cursor;
-        let prev_video_aspect = vm.system.video_aspect_fixed;
-        vm.system = SystemState::default();
-        vm.system.window_full = prev_window_full;
-        let system_writes = vm.variables.system_entries();
-        let has_prop = |target: &[u8]| {
-            system_writes
-                .iter()
-                .any(|(name, _)| name.get(1..) == Some(target))
-        };
-        let has_window_full = has_prop(b"SYSTEM_window_full");
-        let has_show_cursor = has_prop(b"SYSTEM_show_cursor");
-        let has_video_aspect = has_prop(b"SYSTEM_video_aspect_fixed");
-        vm.apply_system_hooks(&system_writes);
-        if !has_window_full && vm.system.window_full {
-            vm.system.window_full = false;
-            vm.host
-                .on_request(crate::host::HostRequest::SetFullscreen(false));
-        }
-        if !has_show_cursor && !prev_show_cursor {
-            vm.host
-                .on_request(crate::host::HostRequest::SetCursorVisible(true));
-        }
-        if !has_video_aspect && prev_video_aspect != 0 {
-            vm.host
-                .on_request(crate::host::HostRequest::SetVideoAspectMode(0));
-        }
-        // Ensure all three audio category gains reflect restored defaults even if a previously
-        // set `$SYSTEM_sound_*` variable is absent in the loaded snapshot.
-        let audio = vm.host.audio_mut();
-        audio.set_category_gain(
-            Category::Bgm,
-            vm.system.sound_bgm,
-            vm.system.sound_volume_bgm,
-        );
-        audio.set_category_gain(
-            Category::Se,
-            vm.system.sound_se,
-            vm.system.sound_volume_se,
-        );
-        audio.set_category_gain(
-            Category::Voice,
-            vm.system.sound_voice,
-            vm.system.sound_volume_voice,
-        );
-
-        if let Some(scene) = &vm.scene {
-            scene.sync_all_audio(vm.host.audio_mut())?;
-        }
+        vm.rebuild_system_state_and_reconcile_host();
         Ok(())
     }
 }
@@ -1222,19 +1255,72 @@ fn restore_wake(wake: &SavedWake) -> Wake {
     }
 }
 
-fn validate_selection(sel: &SavedSelection, file_len: usize) -> Result<Selection> {
+fn validate_selection(
+    sel: &SavedSelection,
+    body: usize,
+    end: usize,
+    file_len: usize,
+) -> Result<Selection> {
     ensure!(
-        sel.pc <= sel.body && sel.body <= sel.close && sel.close < file_len,
-        "invalid snapshot selection bounds ({}, {}, {}) for file len {}",
+        sel.pc >= body
+            && sel.pc <= sel.body
+            && sel.body <= sel.close
+            && sel.close <= end
+            && sel.close < file_len,
+        "invalid snapshot selection bounds ({}, {}, {}) for frame {body}..={end}",
         sel.pc,
         sel.body,
-        sel.close,
-        file_len
+        sel.close
     );
     Ok(Selection {
         pc: sel.pc,
         body: sel.body,
         close: sel.close,
+    })
+}
+
+fn validate_ease(ease: SavedEase) -> Result<Ease> {
+    match ease {
+        SavedEase::Accel { power } | SavedEase::Decel { power } => {
+            ensure!(
+                (1..=16).contains(&power),
+                "invalid snapshot ease power {power}"
+            );
+        }
+        _ => {}
+    }
+    Ok(ease.into())
+}
+
+fn validate_tween1(tween: &SavedTween1, now: u64) -> Result<Tween<1>> {
+    ensure!(
+        tween.start <= tween.end && tween.start <= now,
+        "invalid snapshot tween bounds ({}..={}) at time {now}",
+        tween.start,
+        tween.end
+    );
+    Ok(Tween {
+        start: tween.start,
+        end: tween.end,
+        from: tween.from,
+        to: tween.to,
+        ease: validate_ease(tween.ease)?,
+    })
+}
+
+fn validate_tween2(tween: &SavedTween2, now: u64) -> Result<Tween<2>> {
+    ensure!(
+        tween.start <= tween.end && tween.start <= now,
+        "invalid snapshot tween bounds ({}..={}) at time {now}",
+        tween.start,
+        tween.end
+    );
+    Ok(Tween {
+        start: tween.start,
+        end: tween.end,
+        from: tween.from,
+        to: tween.to,
+        ease: validate_ease(tween.ease)?,
     })
 }
 
@@ -1263,8 +1349,8 @@ fn capture_node(node: &Node) -> SavedNode {
     }
 }
 
-fn restore_node(saved: &SavedNode, kind: SceneKind) -> Node {
-    Node {
+fn restore_node(saved: &SavedNode, kind: SceneKind, now: u64) -> Result<Node> {
+    Ok(Node {
         id: ObjectId(saved.id),
         manager: saved.manager,
         parent: saved.parent.map(ObjectId),
@@ -1283,10 +1369,22 @@ fn restore_node(saved: &SavedNode, kind: SceneKind) -> Node {
         zoom: saved.zoom,
         mode: saved.mode.into(),
         erased: saved.erased,
-        fade: saved.fade.clone().map(Into::into),
-        movement: saved.movement.clone().map(Into::into),
-        scaling: saved.scaling.clone().map(Into::into),
-    }
+        fade: saved
+            .fade
+            .as_ref()
+            .map(|t| validate_tween1(t, now))
+            .transpose()?,
+        movement: saved
+            .movement
+            .as_ref()
+            .map(|t| validate_tween2(t, now))
+            .transpose()?,
+        scaling: saved
+            .scaling
+            .as_ref()
+            .map(|t| validate_tween2(t, now))
+            .transpose()?,
+    })
 }
 
 fn capture_image_source(
@@ -1339,8 +1437,18 @@ fn restore_image_source(
             pixels_zlib_b64,
         } => {
             ensure!(
-                *width > 0 && *height > 0,
+                *width > 0
+                    && *height > 0
+                    && *width <= MAX_INLINE_IMAGE_DIM
+                    && *height <= MAX_INLINE_IMAGE_DIM,
                 "invalid inline image dimensions ({width}x{height})"
+            );
+            let byte_len = u64::from(*width as u32)
+                .saturating_mul(u64::from(*height as u32))
+                .saturating_mul(4);
+            ensure!(
+                byte_len <= MAX_INLINE_IMAGE_BYTES,
+                "inline image size ({width}x{height}) exceeds safety limit"
             );
             let mut surface =
                 ImageSurface::allocate(*width, *height, i64::from(*width), *has_alpha)?;
@@ -1516,7 +1624,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
             } => {
                 ensure!(*width > 0 && *height > 0, "invalid saved rectangle size");
                 Object::Rectangle(ColorRect {
-                    node: restore_node(&entry.node, SceneKind::Rectangle),
+                    node: restore_node(&entry.node, SceneKind::Rectangle, saved.now)?,
                     surface: SolidSurface {
                         width: *width,
                         height: *height,
@@ -1527,7 +1635,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
             SavedObjectPayload::Texture { source } => {
                 let image = restore_image_source(source, &vfs)?;
                 Object::Texture(Texture {
-                    node: restore_node(&entry.node, SceneKind::Texture),
+                    node: restore_node(&entry.node, SceneKind::Texture, saved.now)?,
                     source: image.source,
                     source_path: image.source_path,
                     surface: image.surface,
@@ -1540,13 +1648,25 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 clock,
                 last_copy,
             } => {
+                ensure!(
+                    *last_copy <= saved.now,
+                    "snapshot movie last_copy ({last_copy}) exceeds scene time {}",
+                    saved.now
+                );
+                if let SavedMovieClock::Playing { started_at } = clock {
+                    ensure!(
+                        *started_at <= saved.now,
+                        "snapshot movie started_at ({started_at}) exceeds scene time {}",
+                        saved.now
+                    );
+                }
                 let file = vfs
                     .find_loose(&path.0)?
                     .with_context(|| format!("missing movie asset {}", display_bytes(&path.0)))?;
                 let decoder = MovieDecoder::open(&file, *packed_alpha)?
                     .with_context(|| format!("unrecognized movie {}", file.display()))?;
                 let movie = Movie::from_restored(
-                    restore_node(&entry.node, SceneKind::Movie),
+                    restore_node(&entry.node, SceneKind::Movie, saved.now)?,
                     path.0.clone(),
                     *packed_alpha,
                     decoder,
@@ -1579,7 +1699,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     })?)
                 };
                 Object::Sound(crate::scene::Sound {
-                    node: restore_node(&entry.node, SceneKind::Sound),
+                    node: restore_node(&entry.node, SceneKind::Sound, saved.now)?,
                     category: cat,
                     guest_path: path.0.clone(),
                     asset,
@@ -1588,10 +1708,20 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     frequency: (*frequency).max(1),
                     loop_points_ms: *loop_points_ms,
                     playback: (*playback).into(),
+                    backend_playing: false,
                     looping: *looping,
-                    volume_action: volume_action.clone().map(Into::into),
-                    pan_action: pan_action.clone().map(Into::into),
-                    frequency_action: frequency_action.clone().map(Into::into),
+                    volume_action: volume_action
+                        .as_ref()
+                        .map(|t| validate_tween1(t, saved.now))
+                        .transpose()?,
+                    pan_action: pan_action
+                        .as_ref()
+                        .map(|t| validate_tween1(t, saved.now))
+                        .transpose()?,
+                    frequency_action: frequency_action
+                        .as_ref()
+                        .map(|t| validate_tween1(t, saved.now))
+                        .transpose()?,
                 })
             }
             SavedObjectPayload::Font {
@@ -1614,7 +1744,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     })
                     .collect();
                 Object::Font(Font {
-                    node: restore_node(&entry.node, SceneKind::Font),
+                    node: restore_node(&entry.node, SceneKind::Font, saved.now)?,
                     face: face.0.clone(),
                     size: *size,
                     fill_rgb: *fill_rgb,
@@ -1627,7 +1757,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
             SavedObjectPayload::Image { source } => {
                 let image = restore_image_source(source, &vfs)?;
                 Object::Image {
-                    node: restore_node(&entry.node, SceneKind::Image),
+                    node: restore_node(&entry.node, SceneKind::Image, saved.now)?,
                     image,
                 }
             }
@@ -1637,7 +1767,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
             } => {
                 let image = restore_image_source(source, &vfs)?;
                 Object::Mask {
-                    node: restore_node(&entry.node, SceneKind::Mask),
+                    node: restore_node(&entry.node, SceneKind::Mask, saved.now)?,
                     image,
                     inherit_position: *inherit_position,
                 }
@@ -1650,7 +1780,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                         format!("invalid saved choice state {:?}", display_bytes(&state.0))
                     })?;
                 Object::Choice {
-                    node: restore_node(&entry.node, SceneKind::Choice),
+                    node: restore_node(&entry.node, SceneKind::Choice, saved.now)?,
                     state: static_state,
                 }
             }
@@ -1658,17 +1788,20 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 width,
                 height,
                 inherit_transform,
-            } => Object::Window(Window {
-                node: restore_node(&entry.node, SceneKind::Window),
-                width: *width,
-                height: *height,
-                inherit_transform: *inherit_transform,
-            }),
+            } => {
+                ensure!(*width >= 0 && *height >= 0, "invalid saved window size");
+                Object::Window(Window {
+                    node: restore_node(&entry.node, SceneKind::Window, saved.now)?,
+                    width: *width,
+                    height: *height,
+                    inherit_transform: *inherit_transform,
+                })
+            }
             SavedObjectPayload::Group => {
-                Object::Group(restore_node(&entry.node, SceneKind::Group))
+                Object::Group(restore_node(&entry.node, SceneKind::Group, saved.now)?)
             }
             SavedObjectPayload::Process { function, active } => Object::Process {
-                node: restore_node(&entry.node, SceneKind::Process),
+                node: restore_node(&entry.node, SceneKind::Process, saved.now)?,
                 function: function.0.clone(),
                 active: *active,
             },
@@ -1688,16 +1821,31 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
         objects.insert(id, object);
     }
 
-    // Validate parent/child references (including acyclicity), focus, links, and transitions.
+    // Validate bidirectional parent/child links, uniqueness, manager isolation, acyclicity,
+    // focus, links, and transitions.
     let object_count = objects.len();
     for obj in objects.values() {
         let node = obj.node();
         if let Some(pid) = node.parent {
+            let parent = objects.get(&pid).with_context(|| {
+                format!(
+                    "snapshot object {} references missing parent {}",
+                    node.id.0, pid.0
+                )
+            })?;
             ensure!(
-                objects.contains_key(&pid),
-                "snapshot object {} references missing parent {}",
+                parent.node().manager == node.manager,
+                "snapshot object {} manager {} does not match parent {} manager {}",
                 node.id.0,
-                pid.0
+                node.manager,
+                pid.0,
+                parent.node().manager
+            );
+            ensure!(
+                parent.node().children.contains(&node.id),
+                "snapshot parent {} does not list child {}",
+                pid.0,
+                node.id.0
             );
             let mut ancestor = Some(pid);
             let mut depth = 0usize;
@@ -1711,7 +1859,14 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 ancestor = objects.get(&cur).and_then(|o| o.node().parent);
             }
         }
+        let mut seen_children = HashSet::with_capacity(node.children.len());
         for &cid in &node.children {
+            ensure!(
+                seen_children.insert(cid),
+                "snapshot object {} lists duplicate child {}",
+                node.id.0,
+                cid.0
+            );
             let child = objects.get(&cid).with_context(|| {
                 format!(
                     "snapshot object {} references missing child {}",
@@ -1724,14 +1879,22 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 cid.0,
                 node.id.0
             );
+            ensure!(
+                child.node().manager == node.manager,
+                "snapshot child {} manager {} does not match parent {} manager {}",
+                cid.0,
+                child.node().manager,
+                node.id.0,
+                node.manager
+            );
         }
     }
 
     let focus = saved.focus.map(ObjectId);
     if let Some(fid) = focus {
         ensure!(
-            objects.contains_key(&fid),
-            "snapshot focus references missing object {}",
+            matches!(objects.get(&fid), Some(Object::Choice { .. })),
+            "snapshot focus {} does not reference a Choice object",
             fid.0
         );
     }
@@ -1752,11 +1915,24 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
     let mut transitions = HashMap::with_capacity(saved.transitions.len());
     for t in &saved.transitions {
         let id = ObjectId(t.target_id);
+        let target = objects.get(&id).with_context(|| {
+            format!("snapshot transition references missing object {}", id.0)
+        })?;
         ensure!(
-            objects.contains_key(&id),
-            "snapshot transition references missing object {}",
+            target.node().drawable(),
+            "snapshot transition references non-drawable object {}",
             id.0
         );
+        ensure!(
+            (0..=1000).contains(&t.from)
+                && (0..=1000).contains(&t.to)
+                && (0..=1000).contains(&t.edge),
+            "invalid snapshot transition range (from={}, to={}, edge={})",
+            t.from,
+            t.to,
+            t.edge
+        );
+        let time = validate_tween1(&t.time, saved.now)?;
         let image = restore_image_source(&t.source, &vfs)?;
         transitions.insert(
             id,
@@ -1764,7 +1940,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 source: image.source,
                 source_path: image.source_path,
                 image: image.surface,
-                time: t.time.clone().into(),
+                time,
                 edge: t.edge,
                 from: t.from,
                 to: t.to,

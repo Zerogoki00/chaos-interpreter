@@ -41,20 +41,12 @@ impl Movie {
         matches!(self.clock, MovieClock::Playing { .. })
     }
 
-    /// Remaining time until the next sample tick (or known EOF) for a playing non-looping movie.
+    /// Remaining time until the next 32 ms sample tick for a playing non-looping movie.
     pub fn remaining_ms(&self, now: u64) -> Option<u64> {
         match self.clock {
-            MovieClock::Playing { started_at } if !self.looping => {
+            MovieClock::Playing { .. } if !self.looping => {
                 let next_tick = self.last_copy.saturating_add(32);
-                let by_tick = next_tick.saturating_sub(now).max(1);
-                if let Some(end_ms) = self.decoder.known_end_ms() {
-                    let end_at = started_at.saturating_add(end_ms);
-                    if end_at <= now {
-                        return Some(by_tick);
-                    }
-                    return Some(by_tick.min(end_at - now).max(1));
-                }
-                Some(by_tick)
+                Some(next_tick.saturating_sub(now).max(1))
             }
             _ => None,
         }
@@ -72,7 +64,13 @@ impl Movie {
         now: u64,
     ) -> Result<Self> {
         let elapsed = match clock {
-            MovieClock::Playing { started_at } => now.saturating_sub(started_at),
+            MovieClock::Playing { started_at } => {
+                if last_copy >= started_at {
+                    last_copy - started_at
+                } else {
+                    now.saturating_sub(started_at)
+                }
+            }
             MovieClock::Paused { elapsed } => elapsed,
             MovieClock::Stopped => 0,
         };
