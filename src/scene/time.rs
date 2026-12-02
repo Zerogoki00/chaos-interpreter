@@ -28,6 +28,14 @@ impl ActionMask {
             | Self::MEDIA.0,
     );
 
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
@@ -66,7 +74,7 @@ impl BitOrAssign for ActionMask {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ease {
     Linear,
     Accel(i32),
@@ -106,13 +114,13 @@ impl Ease {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tween<const N: usize> {
-    start: u64,
-    end: u64,
-    from: [i32; N],
-    to: [i32; N],
-    ease: Ease,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) from: [i32; N],
+    pub(crate) to: [i32; N],
+    pub(crate) ease: Ease,
 }
 impl<const N: usize> Tween<N> {
     /// Native Fade (0x43F7B3) and SetVolume (0x460B52) complete immediately when `from == to`.

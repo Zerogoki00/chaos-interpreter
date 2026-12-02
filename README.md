@@ -8,7 +8,7 @@ Linux builds require Rust, pkg-config, libclang, and development files for SDL3,
 cargo run --release --locked -- --game-dir .. play
 ~~~
 
-The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Start captures the title, plays the static-noise movie through the mosaic and fades to black. In `nss/boot_開始スクリプト.nss`, the opening scene clears the scenario variables and keeps the common settings. The player then reports the pending `ClearBacklog()` at byte 808 of `SelectStoryMode` and exits. Add `--trace` after `play` to see the guest calls. Audio output is a later milestone. [Script command status](SCRIPT_COMMANDS.md)
+The game script loads the four startup logos and opens the translated main menu. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return or Space. Selecting Exit plays `dx/mvout.ngs`, waits for it to finish, runs `nss/sys_close.nss`, and exits cleanly. Selecting Start captures the title, plays the static-noise movie through the mosaic, fades to black, runs `nss/boot_開始スクリプト.nss` (`ClearScore(LOCAL)` and `ClearBacklog()`), enters `nss/boot_第一章.nss` → `ch00_001_インターミッション０１`, writes the portable slot `9999` snapshot, sets up the ruined-Shibuya backdrop (`SetVertex`, `Smoothing`, `Zoom`), rain movie, windows (`box00`/`box10`) and `FadeDelete`, and parks cleanly on the first dialogue block (`<PRE box10>` `[text001]`). Add `--trace` after `play` to see the guest calls, or `--save-dir <PATH>` to override the default XDG save directory. Audio output and dialogue rendering are the next milestones. [Script command status](SCRIPT_COMMANDS.md)
 
 ## Boot and script indexing
 
@@ -62,7 +62,7 @@ The native capture records 24 observations through the first movie loop. Matchin
 
 The script finishes the fade, writes `$TitleSelect = 1`, clears the title objects, waits three seconds and calls the opening chapter at byte 2599. Both chapter and scene calls keep their source locations in the trace. [Chapter transfers](src/script/vm/chapter.rs)
 
-On a fresh Start, the original game held 90 scenario variables and 37 common variables at `ClearScore(LOCAL)` in `SelectStoryMode`. At the following `ClearBacklog()` call, the scenario table was entirely zero and the common table was byte-for-byte identical. The installed mouse and keyboard tests check four values from each table at those same script locations, including `$ChapterName` and `#SCRIPT_VERSION`. [Opening chapter comparison](tests/title.rs)
+On a fresh Start, the original game held 90 scenario variables and 37 common variables at `ClearScore(LOCAL)` in `SelectStoryMode`. At the following `ClearBacklog()` call, the scenario table was empty and the common table was byte-for-byte identical. Execution now continues through `ClearBacklog()`, `nss/boot_第一章.nss`, `SelectStoryMode01`, and `ch00_001_インターミッション０１` (writing portable checkpoint `Save(9999)`, gallery progress `#bg001_01_1_崩壊渋谷_a`, pivot-zoomed `背景０`, additive rain movie `雨１`, `box00`/`box10` windows, and `Disused` deletion of `色１`) up to `<PRE box10>` `[text001]`. The installed tests also verify live consuming `Load(9999, true)` replay back to `<PRE box10>` and the main menu Exit path through `dx/mvout.ngs` and `nss/sys_close.nss`. [Opening chapter comparison](tests/title.rs)
 
 ## Asset lookup
 

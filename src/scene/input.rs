@@ -1,7 +1,7 @@
 use super::{Kind, Node, Object, ObjectId, Scene, SceneScope};
 use crate::sound::{AudioBackend, NullAudio, Playback};
 
-pub(super) const STATES: [&[u8]; 4] = [b"MouseUsual", b"MouseOver", b"MouseLeave", b"MouseClick"];
+pub(crate) const STATES: [&[u8]; 4] = [b"MouseUsual", b"MouseOver", b"MouseLeave", b"MouseClick"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProcessEvent {

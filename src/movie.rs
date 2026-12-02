@@ -106,6 +106,14 @@ impl MovieDecoder {
         self.finished
     }
 
+    /// Known end-of-stream time in milliseconds once EOF has been observed on a pass.
+    pub fn known_end_ms(&self) -> Option<u64> {
+        let end = self.end?;
+        let Rational(num, den) = self.reader.time_base;
+        let ms = u128::from(end) * num as u128 * 1000 / den as u128;
+        Some(u64::try_from(ms).unwrap_or(u64::MAX))
+    }
+
     pub fn sample(&mut self, elapsed_ms: u64, looping: bool) -> Result<()> {
         let Rational(num, den) = self.reader.time_base;
         let elapsed = u128::from(elapsed_ms) * den as u128 / (num as u128 * 1000);

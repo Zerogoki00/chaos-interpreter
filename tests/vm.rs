@@ -795,7 +795,6 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
         ("bmp", "BMP texture decoding is pending"),
         ("npsi", "NPSI texture decoding is pending"),
         ("truncated", "reading JPEG header"),
-        ("cg/ev123.JPG", "gallery progress is pending"),
     ] {
         let script = format!("\nchapter main {{\n CreateColor(\"logo\", 10, 2, 3, 8, 1, BLACK);\n CreateTexture(\"logo\", 1, 4, 5, \"{source}\");\n $done=1;\n}}\n");
         let ctx = context(script.as_bytes())?;
@@ -2686,4 +2685,629 @@ fn command_table_public_api_covers_all_81_commands_and_modes() {
     let cs = lookup_command(b"ClearScore").unwrap();
     assert_eq!(cs.status, CommandStatus::Implemented);
     assert_eq!(cs.args, &[ArgMode::Ordinary]);
+}
+
+#[test]
+fn backlog_commands_and_intrinsics_round_trip() -> Result<()> {
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    $init_en = EnableBacklog();
+    $init_row = BacklogRow();
+    $init_line = BacklogLine();
+    SetBacklog("hello", "null", "cls");
+    SetBacklog("12345678901234567890123456789012345", "voice/01", "takumi");
+    $rows_after = BacklogRow();
+    ClearBacklog();
+    $rows_cleared = BacklogRow();
+    $en_cleared = EnableBacklog();
+    $line_cleared = BacklogLine();
+}
+"#,
+    )?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    vm.backlog.set_enabled(true);
+    vm.backlog.set_lines(4);
+    run_to_end(&mut vm)?;
+
+    assert_eq!(vm.variables.get(b"$init_en"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$init_row"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$init_line"), Some(&Value::Number(4.0)));
+    // "hello" = 1 row; 35 chars wraps at word_in_row=30 into 2 rows -> total 3 rows.
+    assert_eq!(vm.variables.get(b"$rows_after"), Some(&Value::Number(3.0)));
+    assert_eq!(vm.variables.get(b"$rows_cleared"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$en_cleared"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$line_cleared"), Some(&Value::Number(0.0)));
+    assert!(vm.backlog.is_empty());
+    Ok(())
+}
+
+#[test]
+fn standalone_action_waits_cover_masks_timeouts_movies_and_processes() -> Result<()> {
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("clip.nut"),
+        include_bytes!("../fixtures/movie_timestamps.nut"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    CreateColor("box", 1, 0, 0, 8, 8, WHITE);
+    Fade("box", 100, 0, null, false);
+    // WaitMove ignores active Fade and resumes immediately.
+    WaitMove("box", null);
+    $after_wait_move = MilliTime();
+    // WaitFade with bounded timeout stops at 40ms.
+    WaitFade("box", 40);
+    $after_wait_fade_bounded = MilliTime();
+    // WaitPlay checks aggregate actions: the remaining 60ms Fade keeps it suspended.
+    WaitPlay("box", null);
+    $after_wait_play = MilliTime();
+    // Zero timeout / false never suspends even when an action is running.
+    Move("box", 500, 10, 20, null, false);
+    WaitMove("box", 0);
+    $after_zero = MilliTime();
+    WaitAction("box", false);
+    $after_false = MilliTime();
+    WaitMove("box", true);
+    $after_move_done = MilliTime();
+
+    // WaitAction on a non-looping Movie waits until EOF (200ms movie sampled every 32ms -> 224ms).
+    CreateMovie("m", 10, 0, 0, false, false, "clip.nut");
+    Request("m", Play);
+    WaitAction("m", null);
+    $after_movie = MilliTime();
+
+    // WaitAction on a Process worker waits until the worker finishes without spinning.
+    CreateProcess("w", 0, 0, 0, "Worker");
+    Request("w", Start);
+    WaitAction("w", null);
+    $after_worker = MilliTime();
+}
+function Worker() {
+    Wait(250);
+    $worker_ran = 1;
+}
+"#,
+    )?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    for _ in 0..2000 {
+        if vm.step()?.is_some() {
+            continue;
+        }
+        let Some(deadline) = vm.next_deadline() else {
+            break;
+        };
+        vm.advance_to(deadline)?;
+    }
+    assert!(vm.position().is_none());
+    assert_eq!(vm.variables.get(b"$after_wait_move"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        vm.variables.get(b"$after_wait_fade_bounded"),
+        Some(&Value::Number(40.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_wait_play"),
+        Some(&Value::Number(100.0))
+    );
+    assert_eq!(vm.variables.get(b"$after_zero"), Some(&Value::Number(100.0)));
+    assert_eq!(
+        vm.variables.get(b"$after_false"),
+        Some(&Value::Number(100.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_move_done"),
+        Some(&Value::Number(600.0))
+    );
+    // 200ms movie started at t=600, sampled every 32ms -> finishes at 600 + 224 = 824ms.
+    assert_eq!(
+        vm.variables.get(b"$after_movie"),
+        Some(&Value::Number(824.0))
+    );
+    assert_eq!(vm.variables.get(b"$worker_ran"), Some(&Value::Number(1.0)));
+    // Worker ran 250ms starting at 824 -> finished at 1074ms.
+    assert_eq!(
+        vm.variables.get(b"$after_worker"),
+        Some(&Value::Number(1074.0))
+    );
+    Ok(())
+}
+
+#[test]
+fn reset_and_exit_emit_host_requests_and_halt_vm() -> Result<()> {
+    use nss_emulator::host::{HeadlessHost, Host, HostRequest};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct ReqHost {
+        inner: HeadlessHost,
+        requests: Rc<RefCell<Vec<HostRequest>>>,
+    }
+    impl Host for ReqHost {
+        fn wall_datetime(&self) -> nss_emulator::host::WallDateTime {
+            self.inner.wall_datetime()
+        }
+        fn unix_time_secs(&self) -> i64 {
+            self.inner.unix_time_secs()
+        }
+        fn milli_time_ms(&self) -> u64 {
+            self.inner.milli_time_ms()
+        }
+        fn audio(&self) -> &dyn nss_emulator::sound::AudioBackend {
+            self.inner.audio()
+        }
+        fn audio_mut(&mut self) -> &mut dyn nss_emulator::sound::AudioBackend {
+            self.inner.audio_mut()
+        }
+        fn on_request(&mut self, request: HostRequest) {
+            self.requests.borrow_mut().push(request.clone());
+            self.inner.on_request(request);
+        }
+    }
+
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    for (cmd, expected) in [("Reset()", HostRequest::Reset), ("Exit()", HostRequest::Exit)] {
+        let script = format!("\nchapter main {{ $before = 1; {cmd}; $after = 2; }}\n");
+        let ctx = context(script.as_bytes())?;
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let mut vm = Vm::with_host(
+            &ctx,
+            Arc::clone(&vfs),
+            Box::new(ReqHost {
+                inner: HeadlessHost::new(),
+                requests: Rc::clone(&requests),
+            }),
+        );
+        run_to_end(&mut vm)?;
+        assert_eq!(vm.variables.get(b"$before"), Some(&Value::Number(1.0)));
+        assert!(vm.variables.get(b"$after").is_none());
+        assert!(vm.position().is_none());
+        assert_eq!(*requests.borrow(), vec![expected]);
+    }
+    Ok(())
+}
+
+#[test]
+fn prologue_setup_present_process_gallery_window_vertex_pan_frequency() -> Result<()> {
+    let root = tempdir()?;
+    fs::create_dir_all(root.path().join("cg/bg"))?;
+    fs::create_dir_all(root.path().join("cg/sys"))?;
+    let jpg = include_bytes!("../fixtures/three_by_two.jpg");
+    fs::write(root.path().join("cg/bg/bg001_test.jpg"), jpg)?;
+    fs::write(root.path().join("cg/ev999.JPG"), jpg)?;
+    fs::write(root.path().join("cg/BG_upper.jpg"), jpg)?;
+    fs::write(root.path().join("cg/sys/logo.jpg"), jpg)?;
+    fs::write(root.path().join("rain.ogg"), b"OggS")?;
+    fs::write(
+        root.path().join("child.nss"),
+        br#"
+chapter main {
+    $in_child = $SYSTEM_present_process;
+    Helper();
+    $after_helper = $SYSTEM_present_process;
+}
+function Helper() {
+    $in_helper = $SYSTEM_present_process;
+}
+"#,
+    )?;
+    fs::write(
+        root.path().join("root.nss"),
+        br#"
+chapter main {
+    $in_main = $SYSTEM_present_process;
+    call_scene @->Sub;
+    $back_in_main = $SYSTEM_present_process;
+}
+scene Sub {
+    $in_scene = $SYSTEM_present_process;
+    ClearScore(LOCAL);
+    $cleared_pp = $SYSTEM_present_process;
+    call_chapter child.nss;
+    $after_child = $SYSTEM_present_process;
+
+    CreateTexture("bg", 100, 0, 0, "cg/bg/bg001_test.jpg");
+    LoadImage("ev_img", "cg/ev999.JPG");
+    CreateTexture("up", 100, 0, 0, "cg/BG_upper.jpg");
+    CreateTexture("logo", 100, 0, 0, "cg/sys/logo.jpg");
+    SetVertex("bg", 2, 0);
+    Request("bg", Smoothing);
+    Zoom("bg", 0, 2000, 2000, null, false);
+
+    CreateWindow("box10", 20500, 50, 260, 800, 130, true);
+    CreateSound("rain", SE, "rain");
+    $pan_delta = -250;
+    $freq_delta = 500;
+    SetPan("rain", 0, 100, null);
+    SetPan("rain", 0, @$pan_delta, null);
+    SetPan("rain", 0, @$missing_var, null);
+    SetFrequency("rain", 0, 1000, null);
+    SetFrequency("rain", 0, @$freq_delta, null);
+    SetFrequency("rain", 0, @$missing_var, null);
+}
+"#,
+    )?;
+
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    run_to_end(&mut vm)?;
+
+    // `$SYSTEM_present_process` tracks foreground chapters, scenes, functions, and returns.
+    assert_eq!(vm.variables.get(b"$cleared_pp"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        vm.variables.get(b"$in_child"),
+        Some(&Value::Text(b"main".into()))
+    );
+    assert_eq!(
+        vm.variables.get(b"$in_helper"),
+        Some(&Value::Text(b"Helper".into()))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_helper"),
+        Some(&Value::Text(b"main".into()))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_child"),
+        Some(&Value::Text(b"Sub".into()))
+    );
+    assert_eq!(
+        vm.variables.get(b"$back_in_main"),
+        Some(&Value::Text(b"main".into()))
+    );
+
+    // Gallery progress writes `#<basename> = 1.0` for lowercase `bg*`/`ev*` in CreateTexture & LoadImage.
+    assert_eq!(
+        vm.variables.get(b"#bg001_test"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(vm.variables.get(b"#ev999"), Some(&Value::Number(1.0)));
+    assert!(vm.variables.get(b"#BG_upper").is_none());
+    assert!(vm.variables.get(b"#logo").is_none());
+
+    // Note scene Sub cleans up its group on return; re-run stopping inside Sub to inspect scene objects.
+    let vfs2 = Vfs::mount(root.path())?;
+    let ctx2 = ScriptContext::load(&vfs2, b"root.nss", b"main")?;
+    let mut vm2 = Vm::with_vfs(&ctx2, vfs2);
+    while let Some(step) = vm2.step()? {
+        if matches!(step.action, Action::Command { ref name, .. } if name == b"SetFrequency")
+            && vm2.scene().unwrap().sounds().get(b"Sub/rain").unwrap().frequency == 1500
+        {
+            break;
+        }
+    }
+    let scene = vm2.scene().unwrap();
+    let bg = scene.texture(b"Sub/bg").unwrap();
+    assert_eq!(bg.pivot, Some((2, 0)));
+    assert!(bg.smoothing);
+    // 3x2 texture at (0, 0) with pivot (2, 0) zoomed 2000% -> x = 0 + 2 - 4 = -2, y = 0, w = 6, h = 4.
+    assert_eq!(
+        scene.sprite_rect(b"Sub/bg"),
+        Some(nss_emulator::render::Rect {
+            x: -2,
+            y: 0,
+            width: 6,
+            height: 4,
+        })
+    );
+    let win = scene.window(b"Sub/box10").unwrap();
+    assert_eq!((win.x, win.y, win.width, win.height, win.inherit_transform), (50, 260, 800, 130, true));
+    let sound = scene.sounds().get(b"Sub/rain").unwrap();
+    assert_eq!((sound.pan, sound.frequency), (-150, 1500));
+    Ok(())
+}
+
+#[test]
+fn save_and_load_round_trip_vm_scene_backlog_workers_screen_and_common() -> Result<()> {
+    use nss_emulator::host::{DiskSaveStore, Host, WallDateTime};
+    use nss_emulator::save::{Snapshot, SCHEMA_VERSION};
+    use nss_emulator::sound::{AudioBackend, Playback, SoundId, SoundSource};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum AudioEv {
+        Create(SoundId),
+        Remove(SoundId),
+        Play(SoundId, Playback),
+        Vol(SoundId, i32),
+        Pan(SoundId, i32),
+        Freq(SoundId, i32),
+        Loop(SoundId, bool),
+    }
+    #[derive(Default)]
+    struct TrackingAudio(Rc<RefCell<Vec<AudioEv>>>);
+    impl AudioBackend for TrackingAudio {
+        fn create(&mut self, id: SoundId, _src: &SoundSource) -> Result<()> {
+            self.0.borrow_mut().push(AudioEv::Create(id));
+            Ok(())
+        }
+        fn remove(&mut self, id: SoundId) {
+            self.0.borrow_mut().push(AudioEv::Remove(id));
+        }
+        fn set_playback(&mut self, id: SoundId, p: Playback) {
+            self.0.borrow_mut().push(AudioEv::Play(id, p));
+        }
+        fn set_volume(&mut self, id: SoundId, vol: i32) {
+            self.0.borrow_mut().push(AudioEv::Vol(id, vol));
+        }
+        fn set_pan(&mut self, id: SoundId, pan: i32) {
+            self.0.borrow_mut().push(AudioEv::Pan(id, pan));
+        }
+        fn set_frequency(&mut self, id: SoundId, factor: i32) {
+            self.0.borrow_mut().push(AudioEv::Freq(id, factor));
+        }
+        fn set_loop(&mut self, id: SoundId, looping: bool) {
+            self.0.borrow_mut().push(AudioEv::Loop(id, looping));
+        }
+    }
+
+    struct DiskTestHost {
+        guest_time_ms: u64,
+        audio: TrackingAudio,
+        store: DiskSaveStore,
+    }
+    impl Host for DiskTestHost {
+        fn wall_datetime(&self) -> WallDateTime {
+            WallDateTime::from_unix_secs(0)
+        }
+        fn unix_time_secs(&self) -> i64 {
+            0
+        }
+        fn milli_time_ms(&self) -> u64 {
+            self.guest_time_ms
+        }
+        fn set_guest_time_ms(&mut self, ms: u64) {
+            self.guest_time_ms = ms;
+        }
+        fn audio(&self) -> &dyn AudioBackend {
+            &self.audio
+        }
+        fn audio_mut(&mut self) -> &mut dyn AudioBackend {
+            &mut self.audio
+        }
+        fn save_exists(&self, slot: u32) -> bool {
+            self.store.save_exists(slot)
+        }
+        fn write_save(&mut self, slot: u32, bytes: &[u8]) -> Result<()> {
+            self.store.write_save(slot, bytes)
+        }
+        fn read_save(&self, slot: u32) -> Result<Option<Vec<u8>>> {
+            self.store.read_save(slot)
+        }
+        fn delete_save(&mut self, slot: u32) -> Result<()> {
+            self.store.delete_save(slot)
+        }
+        fn write_common(&mut self, bytes: &[u8]) -> Result<()> {
+            self.store.write_common(bytes)
+        }
+        fn read_common(&self) -> Result<Option<Vec<u8>>> {
+            self.store.read_common()
+        }
+    }
+
+    let root = tempdir()?;
+    let save_dir = tempdir()?;
+    fs::write(
+        root.path().join("card.jpg"),
+        include_bytes!("../fixtures/three_by_two.jpg"),
+    )?;
+    fs::write(root.path().join("bgm.ogg"), b"OggS")?;
+    fs::write(
+        root.path().join("clip.nut"),
+        include_bytes!("../fixtures/movie_timestamps.nut"),
+    )?;
+    fs::write(
+        root.path().join("child.nss"),
+        br#"
+chapter main {
+    CreateColor("backdrop", 1, 0, 0, 800, 600, #112233);
+    CreateTexture("shot", 2, 0, 0, "SCREEN");
+    CreateTexture("card", 3, 10, 20, "card.jpg");
+    SetVertex("card", 1, 0);
+    Request("card", Smoothing);
+    Zoom("card", 100, 2000, 2000, null, false);
+    CreateWindow("win", 4, 5, 6, 300, 120, true);
+    CreateSound("bgm", BGM, "bgm");
+    SetVolume("bgm", 0, 750, null);
+    SetPan("bgm", 0, -300, null);
+    SetFrequency("bgm", 0, 1250, null);
+    SetLoop("bgm", true);
+    Request("bgm", Play);
+    CreateMovie("mv", 5, 0, 0, true, false, "clip.nut");
+    LoadFont("f", "Arial", 20, #FFFFFF, #000000, 500, LEFTDOWN, "AB");
+    SetBacklog("line one", "voice/01", "cls");
+    CreateProcess("bg_proc", 0, 0, 0, "Worker");
+    Request("bg_proc", Start);
+    Wait(50);
+    $before_save = 42;
+    #common_persist = 7;
+    Save(9999);
+    // Everything below replays after Load(9999, true)!
+    $after_save = $before_save + 1;
+    $saved_still_exists = ExistSave(9999);
+    Wait(50);
+    $final_time = MilliTime();
+    if (#did_reload == 0) {
+        #did_reload = 1;
+        $before_save = 999;
+        Delete("card");
+        ClearBacklog();
+        Load(9999, true);
+    }
+    $done = 1;
+}
+function Worker() {
+    while ($worker_ticks < 2) {
+        Wait(40);
+        $worker_ticks += 1;
+    }
+}
+"#,
+    )?;
+    fs::write(
+        root.path().join("root.nss"),
+        br#"
+chapter main {
+    // Out-of-range slots are safe no-ops matching native.
+    Save(-1);
+    Load(0);
+    Load(10000);
+    DeleteSaveFile(0);
+    call_chapter child.nss;
+    $returned = 1;
+}
+"#,
+    )?;
+
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
+    let audio_log = Rc::new(RefCell::new(Vec::new()));
+    let mut vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(DiskTestHost {
+            guest_time_ms: 0,
+            audio: TrackingAudio(Rc::clone(&audio_log)),
+            store: DiskSaveStore::new(save_dir.path().to_path_buf()),
+        }),
+    );
+
+    // Run until right after Save(9999) writes the disk file so we can also copy slot 9999
+    // into slot 5 to test cross-restart loading into a completely fresh Vm!
+    let mut copied_for_restart = false;
+    let store = DiskSaveStore::new(save_dir.path().to_path_buf());
+    for _ in 0..4000 {
+        if let Some(step) = vm.step()? {
+            if !copied_for_restart
+                && matches!(step.action, Action::Command { ref name, .. } if name == b"Save")
+                && store.save_exists(9999)
+            {
+                let bytes = store.read_save(9999)?.unwrap();
+                let parsed = Snapshot::from_json_bytes(&bytes)?;
+                assert_eq!(parsed.schema_version, SCHEMA_VERSION);
+                store.write_save(5, &bytes)?;
+                copied_for_restart = true;
+                audio_log.borrow_mut().clear();
+            }
+            continue;
+        }
+        let Some(deadline) = vm.next_deadline() else {
+            break;
+        };
+        vm.advance_to(deadline)?;
+    }
+
+    assert!(copied_for_restart);
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$returned"), Some(&Value::Number(1.0)));
+    // Scenario var was restored to 42 (not 999) and common `#did_reload = 1` survived Load!
+    assert_eq!(vm.variables.get(b"$before_save"), Some(&Value::Number(42.0)));
+    assert_eq!(vm.variables.get(b"$after_save"), Some(&Value::Number(43.0)));
+    assert_eq!(vm.variables.get(b"#did_reload"), Some(&Value::Number(1.0)));
+    // Consuming Load(9999, true) deleted slot 9999 after successful restore!
+    assert_eq!(
+        vm.variables.get(b"$saved_still_exists"),
+        Some(&Value::Number(0.0))
+    );
+    assert!(!store.save_exists(9999));
+    // Guest time rolled back to 50ms at Save(9999) and replayed +50ms -> 100ms!
+    assert_eq!(vm.variables.get(b"$final_time"), Some(&Value::Number(100.0)));
+    // Backlog was restored from Save(9999) even though ClearBacklog() ran before Load!
+    assert_eq!(vm.backlog.rows(), 1);
+    assert_eq!(vm.backlog.entries.len(), 1);
+    assert_eq!(vm.backlog.entries[0].text, b"line one");
+    // Audio backend received teardown + full re-sync of restored sound state on Load!
+    assert!(audio_log
+        .borrow()
+        .iter()
+        .any(|ev| matches!(ev, AudioEv::Pan(_, -300))));
+    assert!(audio_log
+        .borrow()
+        .iter()
+        .any(|ev| matches!(ev, AudioEv::Freq(_, 1250))));
+
+    // Simulated full process restart: brand-new Vm loads common vars and slot 5 from disk!
+    let mut fresh_vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(DiskTestHost {
+            guest_time_ms: 0,
+            audio: TrackingAudio(Rc::new(RefCell::new(Vec::new()))),
+            store: DiskSaveStore::new(save_dir.path().to_path_buf()),
+        }),
+    );
+    assert!(fresh_vm.load_common()?);
+    assert_eq!(
+        fresh_vm.variables.get(b"#common_persist"),
+        Some(&Value::Number(7.0))
+    );
+    // Load slot 5 non-destructively (`delete_after = false`).
+    fresh_vm.load_save(5, false)?;
+    assert!(store.save_exists(5));
+    assert_eq!(fresh_vm.guest_time_ms(), 50);
+    assert_eq!(
+        fresh_vm.variables.get(b"$before_save"),
+        Some(&Value::Number(42.0))
+    );
+    // Verify restored scene objects (SCREEN pixels, Window, Vertex, Smoothing, Sound, Font, Movie)!
+    let scene = fresh_vm.scene().unwrap();
+    let shot = scene.texture(b"shot").unwrap();
+    assert_eq!(shot.surface.pixels[0..4], [0x33, 0x22, 0x11, 0xff]);
+    let card = scene.texture(b"card").unwrap();
+    assert_eq!(card.pivot, Some((1, 0)));
+    assert!(card.smoothing);
+    let win = scene.window(b"win").unwrap();
+    assert_eq!((win.x, win.y, win.width, win.height), (5, 6, 300, 120));
+    let bgm = scene.sounds().get(b"bgm").unwrap();
+    assert_eq!((bgm.volume, bgm.pan, bgm.frequency, bgm.looping, bgm.playback), (750, -300, 1250, true, Playback::Playing));
+    assert_eq!(scene.font(b"f").unwrap().glyphs.len(), 2);
+    assert!(scene.movie(b"mv").unwrap().is_playing());
+
+    // Failure atomicity: corrupt slot / wrong schema / missing asset MUST NOT mutate live VM
+    // and MUST NOT delete the slot even when `delete_after == true`!
+    let pos_before = fresh_vm.position();
+    store.write_save(77, b"{not valid json")?;
+    assert!(fresh_vm.load_save(77, true).is_err());
+    assert!(store.save_exists(77));
+    assert_eq!(fresh_vm.position(), pos_before);
+
+    // Valid JSON snapshot referencing a deleted asset fails cleanly without mutating VM or slot.
+    let mut broken = Snapshot::from_json_bytes(&store.read_save(5)?.unwrap())?;
+    for obj in &mut broken.scene.as_mut().unwrap().objects {
+        if let nss_emulator::save::SavedObjectPayload::Texture {
+            source: nss_emulator::save::SavedImageSource::Asset { path },
+        } = &mut obj.payload
+        {
+            *path = b"cg/definitely_missing.jpg".as_slice().into();
+        }
+    }
+    store.write_save(78, &broken.to_json_bytes()?)?;
+    assert!(fresh_vm.load_save(78, true).is_err());
+    assert!(store.save_exists(78));
+    assert_eq!(fresh_vm.position(), pos_before);
+    assert_eq!(
+        fresh_vm.variables.get(b"$before_save"),
+        Some(&Value::Number(42.0))
+    );
+
+    // DeleteSaveFile(5) removes slot 5 from disk.
+    let del_ctx = context(b"\nchapter main { DeleteSaveFile(5); $exists = ExistSave(5); }\n")?;
+    let mut del_vm = Vm::with_host(
+        &del_ctx,
+        vfs,
+        Box::new(DiskTestHost {
+            guest_time_ms: 0,
+            audio: TrackingAudio(Rc::new(RefCell::new(Vec::new()))),
+            store: DiskSaveStore::new(save_dir.path().to_path_buf()),
+        }),
+    );
+    run_to_end(&mut del_vm)?;
+    assert_eq!(del_vm.variables.get(b"$exists"), Some(&Value::Number(0.0)));
+    assert!(!store.save_exists(5));
+    Ok(())
 }

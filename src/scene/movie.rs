@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use std::ops::Deref;
 use std::path::Path;
 
-enum MovieClock {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MovieClock {
     Playing { started_at: u64 },
     Paused { elapsed: u64 },
     Stopped,
@@ -14,11 +15,13 @@ enum MovieClock {
 
 /// A scene movie owns its decoder and presents the current sample through the sprite compositor.
 pub struct Movie {
-    pub(super) node: Node,
+    pub(crate) node: Node,
+    pub(crate) guest_path: Vec<u8>,
+    pub(crate) packed_alpha: bool,
     decoder: MovieDecoder,
     pub looping: bool,
-    clock: MovieClock,
-    last_copy: u64,
+    pub(crate) clock: MovieClock,
+    pub(crate) last_copy: u64,
 }
 
 impl Movie {
@@ -34,13 +37,67 @@ impl Movie {
         self.decoder.frame_pts_us()
     }
 
+    pub fn is_playing(&self) -> bool {
+        matches!(self.clock, MovieClock::Playing { .. })
+    }
+
+    /// Remaining time until the next sample tick (or known EOF) for a playing non-looping movie.
+    pub fn remaining_ms(&self, now: u64) -> Option<u64> {
+        match self.clock {
+            MovieClock::Playing { started_at } if !self.looping => {
+                let next_tick = self.last_copy.saturating_add(32);
+                let by_tick = next_tick.saturating_sub(now).max(1);
+                if let Some(end_ms) = self.decoder.known_end_ms() {
+                    let end_at = started_at.saturating_add(end_ms);
+                    if end_at <= now {
+                        return Some(by_tick);
+                    }
+                    return Some(by_tick.min(end_at - now).max(1));
+                }
+                Some(by_tick)
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_restored(
+        node: Node,
+        guest_path: Vec<u8>,
+        packed_alpha: bool,
+        mut decoder: MovieDecoder,
+        looping: bool,
+        mut clock: MovieClock,
+        last_copy: u64,
+        now: u64,
+    ) -> Result<Self> {
+        let elapsed = match clock {
+            MovieClock::Playing { started_at } => now.saturating_sub(started_at),
+            MovieClock::Paused { elapsed } => elapsed,
+            MovieClock::Stopped => 0,
+        };
+        decoder.sample(elapsed, looping)?;
+        if matches!(clock, MovieClock::Playing { .. }) && decoder.finished() {
+            clock = MovieClock::Stopped;
+        }
+        Ok(Self {
+            node,
+            guest_path,
+            packed_alpha,
+            decoder,
+            looping,
+            clock,
+            last_copy,
+        })
+    }
+
     pub(super) fn advance_to(&mut self, now: u64) -> Result<()> {
         let MovieClock::Playing { started_at } = self.clock else {
             return Ok(());
         };
         // The DirectShow update at 0x456FC1 copies a new sample at most every 32 ms.
-        if now - self.last_copy >= 32 {
-            let elapsed = now - started_at;
+        if now.saturating_sub(self.last_copy) >= 32 {
+            let elapsed = now.saturating_sub(started_at);
             self.decoder
                 .sample(elapsed, self.looping)
                 .with_context(|| {
@@ -60,7 +117,7 @@ impl Movie {
             (b"Play" | b"Stop", _) => {
                 self.decoder.sample(0, self.looping)?;
                 self.last_copy = now;
-                self.clock = if word == b"Play" {
+                self.clock = if word == b"Play" && !self.decoder.finished() {
                     MovieClock::Playing { started_at: now }
                 } else {
                     MovieClock::Stopped
@@ -68,12 +125,12 @@ impl Movie {
             }
             (b"Pause", MovieClock::Playing { started_at }) => {
                 self.clock = MovieClock::Paused {
-                    elapsed: now - started_at,
+                    elapsed: now.saturating_sub(*started_at),
                 };
             }
             (b"Resume", MovieClock::Paused { elapsed }) => {
                 self.clock = MovieClock::Playing {
-                    started_at: now - elapsed,
+                    started_at: now.saturating_sub(*elapsed),
                 };
             }
             _ => {}
@@ -120,6 +177,11 @@ impl Scene {
         let surface = decoder.surface();
         if let Some((x, y)) = sprite_position(x, y, surface.width, surface.height)? {
             let now = self.now;
+            let clock = if !looping && decoder.finished() {
+                MovieClock::Stopped
+            } else {
+                MovieClock::Playing { started_at: now }
+            };
             self.insert_object(
                 scope.manager,
                 name,
@@ -131,9 +193,11 @@ impl Scene {
                 |node| {
                     Object::Movie(Box::new(Movie {
                         node,
+                        guest_path: path.to_vec(),
+                        packed_alpha,
                         decoder,
                         looping,
-                        clock: MovieClock::Playing { started_at: now },
+                        clock,
                         last_copy: now,
                     }))
                 },

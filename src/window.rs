@@ -155,6 +155,36 @@ impl GameWindow {
         &self.device_name
     }
 
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
+        unsafe {
+            checked(sdl3::sys::video::SDL_SetWindowFullscreen(
+                self.canvas.window().raw(),
+                fullscreen,
+            ))
+        }
+    }
+
+    pub fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+        unsafe {
+            checked(if visible {
+                sdl3::sys::mouse::SDL_ShowCursor()
+            } else {
+                sdl3::sys::mouse::SDL_HideCursor()
+            })
+        }
+    }
+
+    pub fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
+        let presentation = if mode == 0 {
+            render::SDL_LOGICAL_PRESENTATION_STRETCH
+        } else {
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        };
+        self.canvas
+            .set_logical_size(FRAME_WIDTH, FRAME_HEIGHT, presentation)
+            .map_err(Into::into)
+    }
+
     /// Present one tightly packed, top-down 800 × 600 BGRA frame.
     pub fn present(&mut self, bgra: &[u8]) -> Result<()> {
         ensure!(

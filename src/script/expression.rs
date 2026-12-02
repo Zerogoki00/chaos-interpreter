@@ -132,6 +132,83 @@ impl Variables {
         self.random_seed = seed;
     }
 
+    pub fn random_seed(&self) -> u32 {
+        self.random_seed
+    }
+
+    /// Sorted snapshot of all `#` common variables (deterministic byte order).
+    pub fn common_entries(&self) -> Vec<(Vec<u8>, Value)> {
+        let mut entries: Vec<_> = self
+            .common
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries
+    }
+
+    /// Sorted snapshot of all `$` scenario variables (deterministic byte order).
+    pub fn scenario_entries(&self) -> Vec<(Vec<u8>, Value)> {
+        let mut entries: Vec<_> = self
+            .scenario
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries
+    }
+
+    /// Replace the `$` scenario table transactionally after validating prefixes and capacity.
+    pub(crate) fn replace_scenario(
+        &mut self,
+        entries: impl IntoIterator<Item = (Vec<u8>, Value)>,
+    ) -> Result<()> {
+        let mut next = HashMap::new();
+        for (name, value) in entries {
+            ensure!(
+                name.starts_with(b"$"),
+                "invalid scenario variable {:?}",
+                display_bytes(&name)
+            );
+            next.insert(name, value);
+        }
+        ensure!(next.len() <= 2048, "NSS variable table full");
+        self.scenario = next;
+        Ok(())
+    }
+
+    /// Replace the `#` common table transactionally after validating prefixes and capacity.
+    pub(crate) fn replace_common(
+        &mut self,
+        entries: impl IntoIterator<Item = (Vec<u8>, Value)>,
+    ) -> Result<()> {
+        let mut next = HashMap::new();
+        for (name, value) in entries {
+            ensure!(
+                name.starts_with(b"#"),
+                "invalid common variable {:?}",
+                display_bytes(&name)
+            );
+            next.insert(name, value);
+        }
+        ensure!(next.len() <= 2048, "NSS variable table full");
+        self.common = next;
+        Ok(())
+    }
+
+    /// Return all `#SYSTEM_*` and `$SYSTEM_*` entries in deterministic order for hook replay.
+    pub(crate) fn system_entries(&self) -> Vec<(Vec<u8>, Value)> {
+        let mut writes: Vec<_> = self
+            .common
+            .iter()
+            .chain(self.scenario.iter())
+            .filter(|(k, _)| is_system_variable(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        writes.sort_by(|(a, _), (b, _)| a.cmp(b));
+        writes
+    }
+
     pub(super) fn clear_score(&mut self, scope: &[u8]) {
         let all = scope.eq_ignore_ascii_case(b"ALL");
         if all || scope.eq_ignore_ascii_case(b"GLOBAL") {

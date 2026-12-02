@@ -7,13 +7,17 @@ use std::ops::Deref;
 pub struct Sound {
     pub(crate) node: Node,
     pub category: Category,
+    pub guest_path: Vec<u8>,
     pub asset: Option<Asset>,
     pub volume: i32,
+    pub pan: i32,
+    pub frequency: i32,
     pub loop_points_ms: Option<(i32, i32)>,
     pub playback: Playback,
     pub looping: bool,
-    pub disused: bool,
-    pub(super) volume_action: Option<Tween<1>>,
+    pub(crate) volume_action: Option<Tween<1>>,
+    pub(crate) pan_action: Option<Tween<1>>,
+    pub(crate) frequency_action: Option<Tween<1>>,
 }
 
 impl Sound {
@@ -25,6 +29,35 @@ impl Sound {
         self.volume_action = Tween::changing(now, duration, [self.volume], [volume], ease);
         if self.volume_action.is_none() {
             self.volume = volume;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn set_pan(&mut self, now: u64, duration: i32, pan: i32, ease: Ease) -> bool {
+        let pan = pan.clamp(-1000, 1000);
+        self.pan_action = Tween::changing(now, duration, [self.pan], [pan], ease);
+        if self.pan_action.is_none() {
+            self.pan = pan;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn set_frequency(
+        &mut self,
+        now: u64,
+        duration: i32,
+        frequency: i32,
+        ease: Ease,
+    ) -> bool {
+        let frequency = frequency.max(1);
+        self.frequency_action =
+            Tween::changing(now, duration, [self.frequency], [frequency], ease);
+        if self.frequency_action.is_none() {
+            self.frequency = frequency;
             true
         } else {
             false

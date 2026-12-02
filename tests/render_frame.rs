@@ -26,6 +26,7 @@ fn layer(surface: Surface<'_>, destination: Rect) -> Layer<'_> {
         has_alpha: false,
         opacity: 255,
         mode: BlendMode::Normal,
+        smoothing: false,
     }
 }
 

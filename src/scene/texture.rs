@@ -1,7 +1,7 @@
 use super::{decimal, exact_target, qualify, sprite_position, Kind, Object, Scene, SceneScope};
 use crate::image::{decode_image, ImageSurface};
 use crate::sound::AudioBackend;
-use crate::vfs::{display_bytes, Asset};
+use crate::vfs::Asset;
 use anyhow::{bail, Context, Result};
 use std::rc::Rc;
 
@@ -31,12 +31,14 @@ pub enum TextureSource {
 pub struct Texture {
     pub(crate) node: crate::scene::Node,
     pub source: TextureSource,
+    pub(crate) source_path: Option<Vec<u8>>,
     pub surface: Rc<ImageSurface>,
 }
 
 #[derive(Clone)]
-pub(super) struct LoadedImage {
+pub(crate) struct LoadedImage {
     pub source: TextureSource,
+    pub source_path: Option<Vec<u8>>,
     pub surface: Rc<ImageSurface>,
 }
 
@@ -66,15 +68,19 @@ impl Scene {
         &self,
         source: &[u8],
         record_gallery: bool,
-    ) -> Result<Option<LoadedImage>> {
+    ) -> Result<Option<(LoadedImage, Option<Vec<u8>>)>> {
         match source {
             b"" => return Ok(None),
             b"SCREEN" => {
                 let surface = ImageSurface::capture_screen(&self.layers())?;
-                return Ok(Some(LoadedImage {
-                    source: TextureSource::Screen,
-                    surface: Rc::new(surface),
-                }));
+                return Ok(Some((
+                    LoadedImage {
+                        source: TextureSource::Screen,
+                        source_path: None,
+                        surface: Rc::new(surface),
+                    },
+                    None,
+                )));
             }
             b"VIDEO" => bail!("CreateTexture VIDEO capture is pending"),
             _ => {}
@@ -88,16 +94,17 @@ impl Scene {
         else {
             return Ok(None);
         };
-        if record_gallery && records_gallery_progress(source) {
-            bail!(
-                "CreateTexture gallery progress is pending for {}",
-                display_bytes(source)
-            );
-        }
-        Ok(Some(LoadedImage {
-            source: TextureSource::Asset(asset),
-            surface: Rc::new(surface),
-        }))
+        let gallery = record_gallery
+            .then(|| gallery_progress_flag(source))
+            .flatten();
+        Ok(Some((
+            LoadedImage {
+                source: TextureSource::Asset(asset),
+                source_path: Some(source.to_vec()),
+                surface: Rc::new(surface),
+            },
+            gallery,
+        )))
     }
 
     /// Native CreateTexture (0x4083C0): checks named image first when raw source has `/`,
@@ -106,18 +113,18 @@ impl Scene {
         &self,
         scope: SceneScope<'_>,
         source: &[u8],
-    ) -> Result<Option<LoadedImage>> {
+    ) -> Result<Option<(LoadedImage, Option<Vec<u8>>)>> {
         if matches!(source, b"" | b"SCREEN" | b"VIDEO") {
             return self.file_image(source, true);
         }
         if source.contains(&b'/') {
             if let Some(image) = self.named_image(scope, source) {
-                return Ok(Some(image));
+                return Ok(Some((image, None)));
             }
         }
         match self.file_image(source, true)? {
-            Some(image) => Ok(Some(image)),
-            None => Ok(self.named_image(scope, source)),
+            Some(found) => Ok(Some(found)),
+            None => Ok(self.named_image(scope, source).map(|image| (image, None))),
         }
     }
 
@@ -128,26 +135,27 @@ impl Scene {
         source: &[u8],
     ) -> Result<Option<LoadedImage>> {
         if matches!(source, b"" | b"SCREEN" | b"VIDEO") {
-            return self.file_image(source, false);
+            return Ok(self.file_image(source, false)?.map(|(image, _)| image));
         }
         match self.file_image(source, false)? {
-            Some(image) => Ok(Some(image)),
+            Some((image, _)) => Ok(Some(image)),
             None => Ok(self.named_image(scope, source)),
         }
     }
 
+    /// Create a texture sprite and return any `#<basename>` gallery flag recorded by `0x450690`.
     pub(crate) fn create_texture(
         &mut self,
         scope: SceneScope<'_>,
         args: &TextureArgs,
         audio: &mut dyn AudioBackend,
-    ) -> Result<()> {
-        let Some(image) = self.texture_image_source(scope, &args.source)? else {
-            return Ok(());
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((image, gallery)) = self.texture_image_source(scope, &args.source)? else {
+            return Ok(None);
         };
         exact_target(&args.name)?;
         if !self.can_create(scope.manager, &args.name) {
-            return Ok(());
+            return Ok(gallery);
         }
         let position =
             sprite_position(&args.x, &args.y, image.surface.width, image.surface.height)?;
@@ -164,6 +172,7 @@ impl Scene {
                     Object::Texture(Texture {
                         node,
                         source: image.source,
+                        source_path: image.source_path,
                         surface: image.surface,
                     })
                 },
@@ -171,15 +180,17 @@ impl Scene {
         } else {
             self.remove_at(scope.manager, &args.name, audio);
         }
-        Ok(())
+        Ok(gallery)
     }
 }
 
-fn records_gallery_progress(source: &[u8]) -> bool {
+/// Native gallery progress helper (`0x450690`): for file-backed textures whose basename
+/// (after stripping `.jpg`/`.png`/`.bmp` or final byte) starts with lowercase `ev` or `bg`,
+/// returns `#<basename>`.
+pub(crate) fn gallery_progress_flag(source: &[u8]) -> Option<Vec<u8>> {
     if source.len() < 6 {
-        return false;
+        return None;
     }
-    // The x86 hook strips these extensions. For other names it omits the final byte.
     let extension = &source[source.len() - 4..];
     let end = if [b".jpg", b".png", b".bmp"]
         .iter()
@@ -189,8 +200,15 @@ fn records_gallery_progress(source: &[u8]) -> bool {
     } else {
         source.len() - 1
     };
-    let basename = source[..end].rsplit(|&b| b == b'/').next().unwrap();
-    basename.starts_with(b"ev") || basename.starts_with(b"bg")
+    let basename = source[..end].rsplit(|&b| b == b'/').next()?;
+    if basename.starts_with(b"ev") || basename.starts_with(b"bg") {
+        let mut flag = Vec::with_capacity(basename.len() + 1);
+        flag.push(b'#');
+        flag.extend_from_slice(basename);
+        Some(flag)
+    } else {
+        None
+    }
 }
 
 impl std::ops::Deref for Texture {

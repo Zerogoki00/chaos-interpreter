@@ -9,11 +9,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 /// A new external call gets fresh frame locals even when it reuses indexed source.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Chapter {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Chapter {
     pub instance: u64,
-    first: usize,
-    end: usize,
+    pub(crate) first: usize,
+    pub(crate) end: usize,
 }
 
 impl Chapter {
@@ -22,12 +22,12 @@ impl Chapter {
     }
 }
 
-pub(super) struct Sources {
+pub(crate) struct Sources {
     pub files: Vec<Arc<ScriptFile>>,
     roots: HashMap<AssetKey, Range<usize>>,
     initial_root_path: Vec<u8>,
     initial_slots: Range<usize>,
-    next_instance: u64,
+    pub(crate) next_instance: u64,
 }
 
 impl Sources {
@@ -108,6 +108,34 @@ impl Sources {
             },
             chapter,
         )))
+    }
+
+    pub(crate) fn root_path_of(&self, chapter: Chapter) -> &[u8] {
+        &self.files[chapter.first].path
+    }
+
+    /// Load or reuse the indexed file slots for a chapter root path (used during save restore).
+    pub(crate) fn load_chapter_slots(
+        &mut self,
+        vfs: Option<&Vfs>,
+        path: &[u8],
+    ) -> Result<Range<usize>> {
+        if let Some(vfs) = vfs {
+            let asset = vfs.resolve(path)?;
+            let key = asset.cache_key();
+            if let Some(slots) = self.roots.get(&key) {
+                return Ok(slots.clone());
+            }
+            let files = ScriptContext::read_files(vfs, path, asset)?;
+            let slots = self.files.len()..self.files.len() + files.len();
+            self.files.extend(files);
+            self.roots.insert(key, slots.clone());
+            Ok(slots)
+        } else if normalize_guest_path(path) == self.initial_root_path {
+            Ok(self.initial_slots.clone())
+        } else {
+            bail!("restoring external chapter requires a mounted game");
+        }
     }
 
     pub fn process_frame(&self, chapter: Chapter, name: &[u8]) -> Option<FrameId> {
@@ -199,6 +227,9 @@ impl Vm {
         let process = &mut self.processes[self.running];
         process.stack.last_mut().unwrap().pc = resume;
         process.stack.push(activation);
+        if self.running == 0 {
+            self.needs_present_process_sync = true;
+        }
         Ok(if scene_call {
             Action::CallScene(id)
         } else {
@@ -230,13 +261,22 @@ impl Vm {
             }
         }
         let chapter = process.stack.pop().unwrap().chapter;
+        let finished_object = process.stack.is_empty().then_some(process.object_id).flatten();
         if process.stack.is_empty() {
             process.initializing = false;
-        } else if external {
-            self.locals
-                .retain(|(instance, _), _| *instance != chapter.instance);
-            for worker in &mut self.processes {
-                worker.retire_chapter(chapter);
+            if let (Some(id), Some(scene)) = (finished_object, &mut self.scene) {
+                scene.set_process_active(id, false);
+            }
+        } else {
+            if self.running == 0 {
+                self.needs_present_process_sync = true;
+            }
+            if external {
+                self.locals
+                    .retain(|(instance, _), _| *instance != chapter.instance);
+                for worker in &mut self.processes {
+                    worker.retire_chapter(chapter);
+                }
             }
         }
         Ok(())

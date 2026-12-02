@@ -125,7 +125,8 @@ fn tex(scene: &mut Scene, name: &[u8], file: &[u8]) -> Result<()> {
             source: file.into(),
         },
         &mut NullAudio,
-    )
+    )?;
+    Ok(())
 }
 fn fade(
     scene: &mut Scene,
@@ -1090,5 +1091,293 @@ fn mock_audio_backend_receives_all_lifecycle_playback_volume_loop_and_removal_ca
             AudioCall::Remove(click_id),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn disused_prunes_unlocked_idle_objects_and_respects_locks_and_active_media() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("card.jpg"),
+        include_bytes!("../../fixtures/three_by_two.jpg"),
+    )?;
+    fs::write(dir.path().join("track.wav"), b"RIFF")?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut audio = NullAudio;
+
+    // 1. ColorRect with active Fade + Disused survives until fade finishes, then prunes.
+    rect(&mut s, b"box", 0, b"WHITE")?;
+    fade(&mut s, b"box", b"100", b"0", b"null")?;
+    s.request(SceneScope::ROOT, b"box", Some(b"Disused"), &mut audio)?;
+    assert!(s.rectangle(b"box").unwrap().disused);
+    s.advance_to_with(50, &mut audio)?;
+    assert!(s.rectangle(b"box").is_some());
+    s.advance_to_with(100, &mut audio)?;
+    assert!(s.rectangle(b"box").is_none());
+
+    // 2. Locked object with Disused stays alive until UnLock + tick.
+    rect(&mut s, b"pinned", 0, b"WHITE")?;
+    s.request(SceneScope::ROOT, b"pinned", Some(b"Lock"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"pinned", Some(b"Disused"), &mut audio)?;
+    s.advance_to_with(120, &mut audio)?;
+    assert!(s.rectangle(b"pinned").is_some());
+    s.request(SceneScope::ROOT, b"pinned", Some(b"UnLock"), &mut audio)?;
+    s.advance_to_with(120, &mut audio)?;
+    assert!(s.rectangle(b"pinned").is_none());
+
+    // 3. Playing Sound marked Disused stays alive until Stop, then prunes.
+    s.create_sound(SceneScope::ROOT, b"se", b"SE", b"track", &mut audio)?;
+    s.request(SceneScope::ROOT, b"se", Some(b"Play"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"se", Some(b"Disused"), &mut audio)?;
+    s.advance_to_with(200, &mut audio)?;
+    assert!(s.sounds().get(b"se").is_some());
+    s.request(SceneScope::ROOT, b"se", Some(b"Stop"), &mut audio)?;
+    s.advance_to_with(200, &mut audio)?;
+    assert!(s.sounds().get(b"se").is_none());
+
+    // 4. Texture marked Disused prunes when idle.
+    tex(&mut s, b"pic", b"card.jpg")?;
+    s.request(SceneScope::ROOT, b"pic", Some(b"Disused"), &mut audio)?;
+    s.advance_to_with(210, &mut audio)?;
+    assert!(s.texture(b"pic").is_none());
+    Ok(())
+}
+
+#[test]
+fn set_vertex_pivots_zoom_placement_and_validates_bounds() -> Result<()> {
+    let dir = tempdir()?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut audio = NullAudio;
+    // CreateColor 800 x 1200 at (0, 0).
+    s.create_color(
+        SceneScope::ROOT,
+        &ColorArgs {
+            name: b"bg".into(),
+            priority: b"100".into(),
+            x: b"0".into(),
+            y: b"0".into(),
+            width: b"800".into(),
+            height: b"1200".into(),
+            color: b"BLACK".into(),
+        },
+        &mut audio,
+    )?;
+    // Default center pivot with 1500% zoom -> (-200, -300, 1200, 1800).
+    s.execute_command(b"Zoom", &[b"bg".into(), b"0".into(), b"1500".into(), b"1500".into()])?;
+    assert_eq!(
+        s.sprite_rect(b"bg"),
+        Some(crate::render::Rect {
+            x: -200,
+            y: -300,
+            width: 1200,
+            height: 1800,
+        })
+    );
+    // SetVertex(400, 0) pins top-center -> (-200, 0, 1200, 1800).
+    s.set_vertex(SceneScope::ROOT, b"bg", b"400", b"0");
+    assert_eq!(s.rectangle(b"bg").unwrap().pivot, Some((400, 0)));
+    assert_eq!(
+        s.sprite_rect(b"bg"),
+        Some(crate::render::Rect {
+            x: -200,
+            y: 0,
+            width: 1200,
+            height: 1800,
+        })
+    );
+    // Keywords (left/top, right/bottom, center/middle).
+    s.set_vertex(SceneScope::ROOT, b"bg", b"left", b"top");
+    assert_eq!(s.rectangle(b"bg").unwrap().pivot, Some((0, 0)));
+    assert_eq!(
+        s.sprite_rect(b"bg"),
+        Some(crate::render::Rect {
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 1800,
+        })
+    );
+    s.set_vertex(SceneScope::ROOT, b"bg", b"right", b"bottom");
+    assert_eq!(s.rectangle(b"bg").unwrap().pivot, Some((800, 1200)));
+    assert_eq!(
+        s.sprite_rect(b"bg"),
+        Some(crate::render::Rect {
+            x: -400,
+            y: -600,
+            width: 1200,
+            height: 1800,
+        })
+    );
+    // Out-of-range numeric axes keep their previous pivot; >=16-byte tokens are ignored.
+    s.set_vertex(SceneScope::ROOT, b"bg", b"-1", b"9999");
+    assert_eq!(s.rectangle(b"bg").unwrap().pivot, Some((800, 1200)));
+    s.set_vertex(SceneScope::ROOT, b"bg", b"0123456789abcdef", b"0");
+    assert_eq!(s.rectangle(b"bg").unwrap().pivot, Some((800, 1200)));
+    s.set_vertex(SceneScope::ROOT, b"bg", b"center", b"middle");
+    assert_eq!(s.rectangle(b"bg").unwrap().pivot, Some((400, 600)));
+    Ok(())
+}
+
+#[test]
+fn smoothing_request_rules_match_native_render_modes() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("card.jpg"),
+        include_bytes!("../../fixtures/three_by_two.jpg"),
+    )?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut audio = NullAudio;
+
+    rect(&mut s, b"solid", 0, b"WHITE")?;
+    tex(&mut s, b"tex", b"card.jpg")?;
+    assert!(!s.rectangle(b"solid").unwrap().smoothing);
+    assert!(!s.texture(b"tex").unwrap().smoothing);
+
+    // Solid color rects ignore Smoothing (native 0x444ED2).
+    s.request(SceneScope::ROOT, b"solid", Some(b"Smoothing"), &mut audio)?;
+    assert!(!s.rectangle(b"solid").unwrap().smoothing);
+
+    // Texture Smoothing works in NormalRender and propagates to Layer::smoothing.
+    s.request(SceneScope::ROOT, b"tex", Some(b"Smoothing"), &mut audio)?;
+    assert!(s.texture(b"tex").unwrap().smoothing);
+    assert!(s.layers().iter().any(|l| l.smoothing));
+
+    // NormalRender preserves smoothing (native 0x41313A); AddRender/SubRender clear it.
+    s.request(SceneScope::ROOT, b"tex", Some(b"NormalRender"), &mut audio)?;
+    assert!(s.texture(b"tex").unwrap().smoothing);
+    s.request(SceneScope::ROOT, b"tex", Some(b"AddRender"), &mut audio)?;
+    assert!(!s.texture(b"tex").unwrap().smoothing);
+    // Smoothing while in AddRender has no effect.
+    s.request(SceneScope::ROOT, b"tex", Some(b"Smoothing"), &mut audio)?;
+    assert!(!s.texture(b"tex").unwrap().smoothing);
+
+    s.request(SceneScope::ROOT, b"tex", Some(b"NormalRender"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"tex", Some(b"Smoothing"), &mut audio)?;
+    assert!(s.texture(b"tex").unwrap().smoothing);
+    s.request(SceneScope::ROOT, b"tex", Some(b"SubRender"), &mut audio)?;
+    assert!(!s.texture(b"tex").unwrap().smoothing);
+
+    s.request(SceneScope::ROOT, b"tex", Some(b"NormalRender"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"tex", Some(b"Smoothing"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"tex", Some(b"UnSmoothing"), &mut audio)?;
+    assert!(!s.texture(b"tex").unwrap().smoothing);
+    Ok(())
+}
+
+#[test]
+fn sound_pan_and_frequency_tweens_clamp_and_forward_to_audio_backend() -> Result<()> {
+    #[derive(Default)]
+    struct PanFreqAudio {
+        pans: Vec<(SoundId, i32)>,
+        freqs: Vec<(SoundId, i32)>,
+    }
+    impl AudioBackend for PanFreqAudio {
+        fn set_pan(&mut self, id: SoundId, pan: i32) {
+            self.pans.push((id, pan));
+        }
+        fn set_frequency(&mut self, id: SoundId, factor: i32) {
+            self.freqs.push((id, factor));
+        }
+    }
+
+    let dir = tempdir()?;
+    fs::write(dir.path().join("bgm.ogg"), b"OggS")?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut audio = PanFreqAudio::default();
+    s.create_sound(SceneScope::ROOT, b"bgm", b"BGM", b"bgm", &mut audio)?;
+    let id = s.sound_id(SceneScope::ROOT, b"bgm").unwrap();
+    assert_eq!(s.sounds().get(b"bgm").unwrap().pan, 0);
+    assert_eq!(s.sounds().get(b"bgm").unwrap().frequency, 1000);
+
+    // Immediate pan with clamping (-1000..=1000) and relative adjustment.
+    s.set_pan(
+        SceneScope::ROOT,
+        b"bgm",
+        0,
+        RelativeInt::Absolute(2500),
+        None,
+        &mut audio,
+    );
+    assert_eq!(s.sounds().get(b"bgm").unwrap().pan, 1000);
+    s.set_pan(
+        SceneScope::ROOT,
+        b"bgm",
+        100,
+        RelativeInt::Relative(-2000),
+        None,
+        &mut audio,
+    );
+    assert_eq!(s.remain_time(SceneScope::ROOT, b"bgm"), 100);
+    assert_eq!(s.duration_time(SceneScope::ROOT, b"bgm"), 100);
+    s.advance_to_with(50, &mut audio)?;
+    assert_eq!(s.sounds().get(b"bgm").unwrap().pan, 0);
+    s.advance_to_with(100, &mut audio)?;
+    assert_eq!(s.sounds().get(b"bgm").unwrap().pan, -1000);
+
+    // Frequency clamps to >= 1 and interpolates over time.
+    s.set_frequency(
+        SceneScope::ROOT,
+        b"bgm",
+        0,
+        RelativeInt::Absolute(0),
+        None,
+        &mut audio,
+    );
+    assert_eq!(s.sounds().get(b"bgm").unwrap().frequency, 1);
+    s.set_frequency(
+        SceneScope::ROOT,
+        b"bgm",
+        200,
+        RelativeInt::Relative(999),
+        None,
+        &mut audio,
+    );
+    assert_eq!(s.remain_time(SceneScope::ROOT, b"bgm"), 200);
+    s.advance_to_with(200, &mut audio)?;
+    assert_eq!(s.sounds().get(b"bgm").unwrap().frequency, 500);
+    s.advance_to_with(300, &mut audio)?;
+    assert_eq!(s.sounds().get(b"bgm").unwrap().frequency, 1000);
+    assert_eq!(audio.pans, vec![(id, 1000), (id, 0), (id, -1000)]);
+    assert_eq!(audio.freqs, vec![(id, 1), (id, 500), (id, 1000)]);
+    Ok(())
+}
+
+#[test]
+fn create_window_validates_dimensions_and_stores_bounds() -> Result<()> {
+    let dir = tempdir()?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut audio = NullAudio;
+
+    // Non-numeric width/height silently skips.
+    s.create_window(
+        SceneScope::ROOT,
+        b"bad",
+        b"100",
+        b"0",
+        b"0",
+        b"Auto",
+        b"100",
+        Some(b"true"),
+        &mut audio,
+    )?;
+    assert!(s.window(b"bad").is_none());
+
+    s.create_window(
+        SceneScope::ROOT,
+        b"box10",
+        b"20500",
+        b"center",
+        b"middle",
+        b"600",
+        b"200",
+        Some(b"TRUE"),
+        &mut audio,
+    )?;
+    let w = s.window(b"box10").unwrap();
+    assert_eq!(
+        (w.priority, w.x, w.y, w.width, w.height, w.inherit_transform),
+        (20500, 100, 200, 600, 200, true)
+    );
+    assert_eq!(s.image_dimensions(SceneScope::ROOT, b"box10"), Some((600, 200)));
     Ok(())
 }

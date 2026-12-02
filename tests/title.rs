@@ -1,14 +1,18 @@
 use anyhow::{bail, Context, Result};
+use nss_emulator::host::{HeadlessHost, HostRequest};
 use nss_emulator::movie::MovieDecoder;
 use nss_emulator::render::{
-    compose_cpu, Layer, Rect, Surface, Vulkan, FRAME_BYTES, FRAME_CLEAR, FRAME_WIDTH,
+    compose_cpu, BlendMode, Layer, Rect, Surface, Vulkan, FRAME_BYTES, FRAME_CLEAR, FRAME_WIDTH,
 };
+use nss_emulator::save::{Snapshot, SCHEMA_VERSION};
 use nss_emulator::scene::{Scene, TextureSource};
 use nss_emulator::script::vm::{Action, Step, Value, Vm};
 use nss_emulator::script::{FrameId, ScriptContext};
 use nss_emulator::vfs::{guest_bytes, Vfs};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 struct StartCapture {
     drawn_masks: &'static [Rect],
@@ -409,11 +413,176 @@ fn check_opening_handoff(vm: &mut Vm, boot: FrameId) -> Result<()> {
             "{name:?} after ClearScore"
         );
     }
-    for _ in 0..2 {
-        let message = format!("{:#}", vm.step().unwrap_err());
-        assert!(message.contains("native handler ClearBacklog"), "{message}");
-        assert_eq!(vm.position(), Some((story, 808)));
+    assert_eq!(
+        action_at(vm, story, 808)?,
+        Action::Command {
+            name: b"ClearBacklog".into(),
+            args: vec![],
+        }
+    );
+
+    // Advance past boot_開始スクリプト -> boot_第一章 -> SelectStoryMode01 -> ch00_001_インターミッション０１
+    // all the way through Save(9999) and prologue scene setup up to <PRE box10> [text001].
+    let (pre_frame, pre_pc) = run_until_dialogue(vm)?;
+    assert_prologue_state(vm, pre_frame, pre_pc, true)?;
+
+    // Inspect the persisted slot 9999 portable snapshot, then perform a live consuming
+    // Load(9999, true) and verify the restored VM deterministically replays the prologue
+    // back to the exact same <PRE box10> [text001] byte offset.
+    let saved_bytes = vm
+        .host()
+        .read_save(9999)?
+        .context("Save(9999) did not persist slot 9999")?;
+    let snapshot = Snapshot::from_json_bytes(&saved_bytes)?;
+    assert_eq!(snapshot.schema_version, SCHEMA_VERSION);
+
+    vm.load_save(9999, true)?;
+    assert!(!vm.host().save_exists(9999));
+    // Common `#` gallery progress written after Save(9999) survives live Load.
+    assert_eq!(
+        vm.variables
+            .get(&guest_bytes("#bg001_01_1_崩壊渋谷_a")?),
+        Some(&Value::Number(1.0))
+    );
+    // Scenario `$` variable and scene objects created after Save(9999) were reverted.
+    assert!(vm.variables.get(&guest_bytes("$構文名")?).is_none());
+    assert!(vm
+        .scene()
+        .unwrap()
+        .window(b"SelectStoryMode01/box10")
+        .is_none());
+    assert!(vm
+        .scene()
+        .unwrap()
+        .texture(&guest_bytes("SelectStoryMode01/背景０")?)
+        .is_none());
+
+    let (replayed_frame, replayed_pc) = run_until_dialogue(vm)?;
+    assert_eq!((replayed_frame, replayed_pc), (pre_frame, pre_pc));
+    assert_prologue_state(vm, replayed_frame, replayed_pc, false)?;
+    Ok(())
+}
+
+fn run_until_dialogue(vm: &mut Vm) -> Result<(FrameId, usize)> {
+    for _ in 0..10_000 {
+        match vm.step() {
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                let deadline = vm
+                    .next_deadline()
+                    .context("prologue stopped before <PRE box10> [text001]")?;
+                vm.advance_to(deadline)?;
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                assert!(
+                    message.contains("dialogue selection needs a text handler"),
+                    "unexpected stop before dialogue: {message}"
+                );
+                let pos = vm.position().context("missing prologue frame at <PRE>")?;
+                // Retry at the same byte must stay cleanly parked.
+                let retry = format!("{:#}", vm.step().unwrap_err());
+                assert!(
+                    retry.contains("dialogue selection needs a text handler"),
+                    "{retry}"
+                );
+                assert_eq!(vm.position(), Some(pos));
+                return Ok(pos);
+            }
+        }
     }
+    bail!("prologue did not reach <PRE box10> [text001] within 10000 steps")
+}
+
+fn assert_prologue_state(
+    vm: &Vm,
+    frame: FrameId,
+    pc: usize,
+    expect_save_9999: bool,
+) -> Result<()> {
+    let ch00_name = guest_bytes("ch00_001_インターミッション０１")?;
+    assert_eq!(vm.frame(frame).name, ch00_name.as_ref());
+    assert!(
+        vm.file(frame).bytes[pc..].starts_with(b"<PRE box10>"),
+        "expected <PRE box10> at byte {pc}"
+    );
+    assert_eq!(vm.host().save_exists(9999), expect_save_9999);
+    assert_eq!(
+        vm.variables.get(&guest_bytes("$構文名")?),
+        Some(&Value::Text(ch00_name.into_owned()))
+    );
+    assert_eq!(
+        vm.variables
+            .get(&guest_bytes("#bg001_01_1_崩壊渋谷_a")?),
+        Some(&Value::Number(1.0))
+    );
+
+    let scene = vm.scene().unwrap();
+    let box00 = scene
+        .window(b"SelectStoryMode01/box00")
+        .context("missing SelectStoryMode01/box00 window")?;
+    assert_eq!(
+        (
+            box00.priority,
+            box00.x,
+            box00.y,
+            box00.width,
+            box00.height,
+            box00.inherit_transform,
+            box00.locked
+        ),
+        (20500, 0, 470, 800, 130, true, true)
+    );
+    let box10 = scene
+        .window(b"SelectStoryMode01/box10")
+        .context("missing SelectStoryMode01/box10 window")?;
+    assert_eq!(
+        (
+            box10.priority,
+            box10.x,
+            box10.y,
+            box10.width,
+            box10.height,
+            box10.inherit_transform
+        ),
+        (20500, 50, 260, 800, 130, true)
+    );
+    // FadeDelete("色１", 3000, true) + Wait(2000) auto-deletes "色１" via Disused.
+    assert!(scene
+        .rectangle(&guest_bytes("SelectStoryMode01/色１")?)
+        .is_none());
+
+    let bg_name = guest_bytes("SelectStoryMode01/背景０")?;
+    let bg = scene.texture(&bg_name).context("missing 背景０ texture")?;
+    assert_eq!((bg.surface.width, bg.surface.height), (800, 1200));
+    assert_eq!(bg.pivot, Some((400, 0)));
+    assert!(bg.smoothing);
+    assert_eq!(
+        scene.sprite_rect(&bg_name),
+        Some(Rect {
+            x: -200,
+            y: 0,
+            width: 1200,
+            height: 1800,
+        })
+    );
+
+    let rain_name = guest_bytes("SelectStoryMode01/雨１")?;
+    let rain = scene.movie(&rain_name).context("missing 雨１ movie")?;
+    assert!(rain.looping);
+    assert!(rain.is_playing());
+    assert!(rain.path().ends_with("dx/mv雨01.ngs"));
+    let rain_layer = scene
+        .layers()
+        .into_iter()
+        .find(|layer| {
+            matches!(
+                layer.surface,
+                Surface::Bgra { pixels, .. } if std::ptr::eq(pixels, rain.surface().pixels.as_slice())
+            )
+        })
+        .context("missing 雨１ draw layer")?;
+    assert_eq!(rain_layer.mode, BlendMode::Add);
     Ok(())
 }
 
@@ -534,4 +703,126 @@ fn native_start_capture_during_a_title_flash() -> Result<()> {
     vm.click(Some((110, 88)));
     let mut gpu = Vulkan::new()?;
     check_start_capture(&mut vm, &ctx, &DURING_FLASH, now + 1471, Some(&mut gpu))
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn native_title_exit_flow_plays_movie_and_requests_exit() -> Result<()> {
+    struct RecordingHost {
+        inner: HeadlessHost,
+        requests: Rc<RefCell<Vec<HostRequest>>>,
+    }
+    impl nss_emulator::host::Host for RecordingHost {
+        fn wall_datetime(&self) -> nss_emulator::host::WallDateTime {
+            self.inner.wall_datetime()
+        }
+        fn unix_time_secs(&self) -> i64 {
+            self.inner.unix_time_secs()
+        }
+        fn milli_time_ms(&self) -> u64 {
+            self.inner.milli_time_ms()
+        }
+        fn set_guest_time_ms(&mut self, ms: u64) {
+            self.inner.set_guest_time_ms(ms);
+        }
+        fn audio(&self) -> &dyn nss_emulator::sound::AudioBackend {
+            self.inner.audio()
+        }
+        fn audio_mut(&mut self) -> &mut dyn nss_emulator::sound::AudioBackend {
+            self.inner.audio_mut()
+        }
+        fn save_exists(&self, slot: u32) -> bool {
+            self.inner.save_exists(slot)
+        }
+        fn write_save(&mut self, slot: u32, bytes: &[u8]) -> Result<()> {
+            self.inner.write_save(slot, bytes)
+        }
+        fn read_save(&self, slot: u32) -> Result<Option<Vec<u8>>> {
+            self.inner.read_save(slot)
+        }
+        fn delete_save(&mut self, slot: u32) -> Result<()> {
+            self.inner.delete_save(slot)
+        }
+        fn on_request(&mut self, request: HostRequest) {
+            self.requests.borrow_mut().push(request.clone());
+            self.inner.on_request(request);
+        }
+    }
+
+    let vfs = Vfs::mount(&game_dir())?;
+    let ctx = ScriptContext::boot(&vfs)?;
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let mut vm = Vm::with_host(
+        &ctx,
+        vfs,
+        Box::new(RecordingHost {
+            inner: HeadlessHost::new(),
+            requests: Rc::clone(&requests),
+        }),
+    );
+    let now = reach_menu(&mut vm, &ctx, None)?;
+    advance_menu_to(&mut vm, now + START_INPUT_DELAY_MS)?;
+
+    // Fresh-profile Down order: Load -> Config -> Exit.
+    for (direction, name) in [
+        (b"DOWN".as_slice(), "タイトル読込"),
+        (b"DOWN", "タイトル設定"),
+        (b"DOWN", "タイトル出口"),
+    ] {
+        vm.navigate(direction);
+        run_ready(&mut vm)?;
+        assert_eq!(
+            vm.scene().unwrap().focused_choice(),
+            Some(guest_bytes(name)?.as_ref())
+        );
+    }
+    vm.confirm();
+
+    let mut saw_mvout = false;
+    let mut saw_wait_action = false;
+    let mut saw_sys_close = false;
+    let mut saw_exit = false;
+    for _ in 0..10_000 {
+        if let Some(step) = vm.step()? {
+            match &step.action {
+                Action::Command { name, args } if name == b"CreateMovie" => {
+                    if args.get(6).is_some_and(|p| p == b"dx/mvout.ngs") {
+                        saw_mvout = true;
+                    }
+                }
+                Action::Command { name, .. } if name == b"WaitAction" => {
+                    saw_wait_action = true;
+                }
+                Action::CallChapter(target)
+                    if vm.file(*target).path == b"nss/sys_close.nss" =>
+                {
+                    saw_sys_close = true;
+                }
+                Action::Command { name, .. } if name == b"Exit" => {
+                    saw_exit = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if vm.position().is_none() {
+            break;
+        }
+        let deadline = vm
+            .next_deadline()
+            .context("Exit flow stalled before Exit()")?;
+        vm.advance_to(deadline)?;
+    }
+
+    assert!(saw_mvout, "Exit flow did not play dx/mvout.ngs");
+    assert!(saw_wait_action, "Exit flow did not execute WaitAction");
+    assert!(saw_sys_close, "Exit flow did not call nss/sys_close.nss");
+    assert!(saw_exit, "Exit flow did not execute Exit()");
+    assert!(vm.position().is_none(), "VM did not halt after Exit()");
+    assert!(
+        requests.borrow().contains(&HostRequest::Exit),
+        "HostRequest::Exit was not emitted: {:?}",
+        requests.borrow()
+    );
+    Ok(())
 }

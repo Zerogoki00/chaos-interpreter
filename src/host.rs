@@ -1,8 +1,13 @@
 //! Host platform abstraction for clocks, audio, persistence, display profile, and window requests.
 
 use crate::sound::{AudioBackend, NullAudio};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Broken-down calendar date and time for `DateTime(...)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +84,20 @@ pub trait Host: 'static {
     fn save_exists(&self, _slot: u32) -> bool {
         false
     }
+    fn write_save(&mut self, _slot: u32, _bytes: &[u8]) -> Result<()> {
+        bail!("host save writes are not configured")
+    }
+    fn read_save(&self, _slot: u32) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     fn delete_save(&mut self, _slot: u32) -> Result<()> {
         Ok(())
+    }
+    fn write_common(&mut self, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn read_common(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
     }
     fn read_user_file(&self, _path: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(None)
@@ -102,6 +119,8 @@ pub struct HeadlessHost {
     pub milli_time_override: Option<u64>,
     audio: Box<dyn AudioBackend>,
     pub saves: BTreeSet<u32>,
+    pub save_data: BTreeMap<u32, Vec<u8>>,
+    pub common_data: Option<Vec<u8>>,
     pub files: BTreeMap<Vec<u8>, Vec<u8>>,
     pub display_profile: DisplayProfile,
     pub requests: Vec<HostRequest>,
@@ -125,6 +144,8 @@ impl HeadlessHost {
             milli_time_override: None,
             audio: Box::new(NullAudio),
             saves: BTreeSet::new(),
+            save_data: BTreeMap::new(),
+            common_data: None,
             files: BTreeMap::new(),
             display_profile: DisplayProfile::default(),
             requests: Vec::new(),
@@ -200,12 +221,32 @@ impl Host for HeadlessHost {
     }
 
     fn save_exists(&self, slot: u32) -> bool {
-        self.saves.contains(&slot)
+        self.saves.contains(&slot) || self.save_data.contains_key(&slot)
+    }
+
+    fn write_save(&mut self, slot: u32, bytes: &[u8]) -> Result<()> {
+        self.saves.insert(slot);
+        self.save_data.insert(slot, bytes.to_vec());
+        Ok(())
+    }
+
+    fn read_save(&self, slot: u32) -> Result<Option<Vec<u8>>> {
+        Ok(self.save_data.get(&slot).cloned())
     }
 
     fn delete_save(&mut self, slot: u32) -> Result<()> {
         self.saves.remove(&slot);
+        self.save_data.remove(&slot);
         Ok(())
+    }
+
+    fn write_common(&mut self, bytes: &[u8]) -> Result<()> {
+        self.common_data = Some(bytes.to_vec());
+        Ok(())
+    }
+
+    fn read_common(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.common_data.clone())
     }
 
     fn read_user_file(&self, path: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -223,6 +264,117 @@ impl Host for HeadlessHost {
 
     fn on_request(&mut self, request: HostRequest) {
         self.requests.push(request);
+    }
+}
+
+/// Atomic filesystem-backed save slot and common-variable store used by `PlayerHost`.
+#[derive(Clone, Debug)]
+pub struct DiskSaveStore {
+    root: PathBuf,
+}
+
+impl DiskSaveStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Compute the default user-writable save directory for a mounted game directory:
+    /// `$XDG_DATA_HOME/nss_emulator/<game-dir-hash>/saves` or `$HOME/.local/share/...`.
+    pub fn default_for_game_dir(game_dir: &Path) -> PathBuf {
+        let canonical = fs::canonicalize(game_dir).unwrap_or_else(|_| game_dir.to_path_buf());
+        let hash = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("nss_emulator").join(&hash[..16]).join("saves")
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn slot_path(&self, slot: u32) -> PathBuf {
+        self.root.join(format!("slot_{slot:04}.json"))
+    }
+
+    pub fn common_path(&self) -> PathBuf {
+        self.root.join("common.json")
+    }
+
+    pub fn save_exists(&self, slot: u32) -> bool {
+        self.slot_path(slot).is_file()
+    }
+
+    pub fn write_save(&self, slot: u32, bytes: &[u8]) -> Result<()> {
+        write_atomic(&self.slot_path(slot), bytes)
+    }
+
+    pub fn read_save(&self, slot: u32) -> Result<Option<Vec<u8>>> {
+        read_optional(&self.slot_path(slot))
+    }
+
+    pub fn delete_save(&self, slot: u32) -> Result<()> {
+        remove_optional(&self.slot_path(slot))
+    }
+
+    pub fn write_common(&self, bytes: &[u8]) -> Result<()> {
+        write_atomic(&self.common_path(), bytes)
+    }
+
+    pub fn read_common(&self) -> Result<Option<Vec<u8>>> {
+        read_optional(&self.common_path())
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().context("save path has no parent directory")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating save directory {}", dir.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid save filename")?;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = File::create(&tmp)
+            .with_context(|| format!("creating temp save file {}", tmp.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("writing temp save file {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing temp save file {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("renaming save file to {}", path.display()));
+    }
+    Ok(())
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading save file {}", path.display())),
+    }
+}
+
+fn remove_optional(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("deleting save file {}", path.display())),
     }
 }
 
@@ -300,6 +452,20 @@ mod tests {
         host.delete_save(42)?;
         assert!(!host.save_exists(42));
 
+        host.write_save(9999, b"{\"schema_version\":1}")?;
+        assert!(host.save_exists(9999));
+        assert_eq!(
+            host.read_save(9999)?,
+            Some(b"{\"schema_version\":1}".to_vec())
+        );
+        host.delete_save(9999)?;
+        assert!(!host.save_exists(9999));
+        assert_eq!(host.read_save(9999)?, None);
+
+        assert_eq!(host.read_common()?, None);
+        host.write_common(b"{\"common\":[]}")?;
+        assert_eq!(host.read_common()?, Some(b"{\"common\":[]}".to_vec()));
+
         assert_eq!(host.read_user_file(b"note.txt")?, None);
         host.write_user_file(b"note.txt", b"hello")?;
         assert_eq!(host.read_user_file(b"note.txt")?, Some(b"hello".to_vec()));
@@ -311,6 +477,38 @@ mod tests {
             vec![HostRequest::SetFullscreen(true), HostRequest::Exit]
         );
         assert!(host.requests().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn disk_save_store_writes_atomically_and_leaves_no_temp_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = DiskSaveStore::new(dir.path().join("nested").join("saves"));
+        assert!(!store.save_exists(9999));
+        assert_eq!(store.read_save(9999)?, None);
+
+        store.write_save(9999, b"first-version")?;
+        assert!(store.save_exists(9999));
+        assert_eq!(store.read_save(9999)?, Some(b"first-version".to_vec()));
+
+        store.write_save(9999, b"second-version")?;
+        assert_eq!(store.read_save(9999)?, Some(b"second-version".to_vec()));
+
+        store.write_common(b"common-vars")?;
+        assert_eq!(store.read_common()?, Some(b"common-vars".to_vec()));
+
+        let entries: Vec<_> = fs::read_dir(store.root())?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|name| name.contains(".tmp.")));
+        assert!(entries.contains(&"slot_9999.json".to_string()));
+        assert!(entries.contains(&"common.json".to_string()));
+
+        store.delete_save(9999)?;
+        assert!(!store.save_exists(9999));
+        assert_eq!(store.read_save(9999)?, None);
+        // Deleting an absent slot is a no-op.
+        store.delete_save(9999)?;
         Ok(())
     }
 }

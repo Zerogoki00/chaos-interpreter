@@ -4,8 +4,8 @@ use super::{trivia, Process, Variables};
 use crate::script::Frame;
 use anyhow::{ensure, Context, Result};
 
-#[derive(Clone, Copy)]
-pub(super) struct Selection {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
     pub pc: usize,
     pub body: usize,
     pub close: usize,

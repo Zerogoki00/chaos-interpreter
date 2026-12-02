@@ -17,8 +17,10 @@ use anyhow::{ensure, Context, Result};
 pub use color::{ColorArgs, ColorRect, SolidSurface};
 pub use fade::FadeArgs;
 pub use font::{Font, FontArgs, FontGlyph};
-use hierarchy::Transition;
+pub(crate) use hierarchy::Transition;
+pub(crate) use input::STATES as CHOICE_STATES;
 pub use input::ProcessEvent;
+pub(crate) use movie::MovieClock;
 pub use movie::Movie;
 pub(crate) use node::Kind;
 use node::{join, parent, path_matches, segment_matches};
@@ -28,10 +30,10 @@ pub use sound::{Sound, Sounds};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use texture::LoadedImage;
+pub(crate) use texture::LoadedImage;
 pub use texture::{Texture, TextureArgs, TextureSource};
 pub use time::ActionMask;
-use time::{Ease, Tween};
+pub(crate) use time::{Ease, Tween};
 
 /// Explicit guest resolution scope (chapter manager + optional scene/process prefix).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,12 +74,42 @@ pub(crate) fn matches_target(name: &[u8], alias: Option<&[u8]>, target: &[u8]) -
 }
 
 #[derive(Default)]
-struct ManagerIndex {
-    by_path: HashMap<Vec<u8>, ObjectId>,
-    roots: Vec<ObjectId>,
+pub(crate) struct ManagerIndex {
+    pub(crate) by_path: HashMap<Vec<u8>, ObjectId>,
+    pub(crate) roots: Vec<ObjectId>,
 }
 
-enum Object {
+/// Positioned dialogue/layout window created by `CreateWindow`.
+#[derive(Debug)]
+pub struct Window {
+    pub(crate) node: Node,
+    pub width: i32,
+    pub height: i32,
+    pub inherit_transform: bool,
+}
+
+impl std::ops::Deref for Window {
+    type Target = Node;
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
+}
+
+/// Parsed absolute or `@delta` integer operand for audio/transform setters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelativeInt {
+    Absolute(i32),
+    Relative(i32),
+}
+
+/// Aggregate wait status for `WaitAction` / `WaitPlay` and typed action waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionWaitState {
+    Idle,
+    Active { next_ms: Option<u64> },
+}
+
+pub(crate) enum Object {
     Rectangle(ColorRect),
     Texture(Texture),
     Movie(Box<Movie>),
@@ -96,21 +128,24 @@ enum Object {
         node: Node,
         state: &'static [u8],
     },
+    Window(Window),
     Group(Node),
     Process {
         node: Node,
         function: Vec<u8>,
+        active: bool,
     },
 }
 
 impl Object {
-    fn node(&self) -> &Node {
+    pub(crate) fn node(&self) -> &Node {
         match self {
             Self::Rectangle(r) => &r.node,
             Self::Texture(t) => &t.node,
             Self::Movie(m) => &m.node,
             Self::Sound(s) => &s.node,
             Self::Font(f) => &f.node,
+            Self::Window(w) => &w.node,
             Self::Image { node, .. }
             | Self::Mask { node, .. }
             | Self::Choice { node, .. }
@@ -119,13 +154,14 @@ impl Object {
         }
     }
 
-    fn node_mut(&mut self) -> &mut Node {
+    pub(crate) fn node_mut(&mut self) -> &mut Node {
         match self {
             Self::Rectangle(r) => &mut r.node,
             Self::Texture(t) => &mut t.node,
             Self::Movie(m) => &mut m.node,
             Self::Sound(s) => &mut s.node,
             Self::Font(f) => &mut f.node,
+            Self::Window(w) => &mut w.node,
             Self::Image { node, .. }
             | Self::Mask { node, .. }
             | Self::Choice { node, .. }
@@ -136,16 +172,16 @@ impl Object {
 }
 
 pub struct Scene {
-    vfs: Arc<Vfs>,
-    objects: BTreeMap<ObjectId, Object>,
-    managers: HashMap<u64, ManagerIndex>,
-    last_order: u64,
-    last_glyph_handle: u64,
-    now: u64,
-    focus: Option<ObjectId>,
+    pub(crate) vfs: Arc<Vfs>,
+    pub(crate) objects: BTreeMap<ObjectId, Object>,
+    pub(crate) managers: HashMap<u64, ManagerIndex>,
+    pub(crate) last_order: u64,
+    pub(crate) last_glyph_handle: u64,
+    pub(crate) now: u64,
+    pub(crate) focus: Option<ObjectId>,
     events: Vec<ProcessEvent>,
-    links: HashMap<(ObjectId, Vec<u8>), ObjectId>,
-    transitions: HashMap<ObjectId, Transition>,
+    pub(crate) links: HashMap<(ObjectId, Vec<u8>), ObjectId>,
+    pub(crate) transitions: HashMap<ObjectId, Transition>,
 }
 
 impl Scene {
@@ -226,6 +262,35 @@ impl Scene {
         })
     }
 
+    pub fn windows(&self) -> Vec<&Window> {
+        self.objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Window(window) => Some(window),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn window(&self, target: &[u8]) -> Option<&Window> {
+        self.objects.values().find_map(|obj| match obj {
+            Object::Window(window) if self.matches(&window.node, target, None) => Some(window),
+            _ => None,
+        })
+    }
+
+    /// Logical destination rectangle after placement, `SetVertex`, and `Zoom`.
+    pub fn sprite_rect(&self, target: &[u8]) -> Option<crate::render::Rect> {
+        self.objects.values().find_map(|obj| {
+            let node = obj.node();
+            if !self.matches(node, target, None) {
+                return None;
+            }
+            let (w, h) = Self::object_dimensions(obj)?;
+            Some(layers::placement(node, w, h))
+        })
+    }
+
     pub fn node(&self, id: ObjectId) -> Option<&Node> {
         self.objects.get(&id).map(Object::node)
     }
@@ -235,6 +300,41 @@ impl Scene {
             Some(Object::Process { function, .. }) => Some(function.as_slice()),
             _ => None,
         }
+    }
+
+    pub(crate) fn set_process_active(&mut self, id: ObjectId, is_active: bool) {
+        if let Some(Object::Process { active, .. }) = self.objects.get_mut(&id) {
+            *active = is_active;
+        }
+    }
+
+    pub(crate) fn clear_all_audio(&self, audio: &mut dyn AudioBackend) {
+        for obj in self.objects.values() {
+            if let Object::Sound(sound) = obj {
+                audio.remove(sound.sound_id());
+            }
+        }
+    }
+
+    pub(crate) fn sync_all_audio(&self, audio: &mut dyn AudioBackend) -> Result<()> {
+        for obj in self.objects.values() {
+            if let Object::Sound(sound) = obj {
+                let source = SoundSource {
+                    category: sound.category,
+                    asset: sound.asset.clone(),
+                };
+                audio.create(sound.sound_id(), &source)?;
+                audio.set_volume(sound.sound_id(), sound.volume);
+                audio.set_pan(sound.sound_id(), sound.pan);
+                audio.set_frequency(sound.sound_id(), sound.frequency);
+                audio.set_loop(sound.sound_id(), sound.looping);
+                if let Some((start_ms, end_ms)) = sound.loop_points_ms {
+                    audio.set_loop_point(sound.sound_id(), start_ms, end_ms);
+                }
+                audio.set_playback(sound.sound_id(), sound.playback);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn sound_in(&self, manager: u64, target: &[u8]) -> Option<&Sound> {
@@ -275,6 +375,7 @@ impl Scene {
             Object::Image { image, .. } | Object::Mask { image, .. } => {
                 Some((image.surface.width, image.surface.height))
             }
+            Object::Window(w) => Some((w.width, w.height)),
             _ => None,
         }
     }
@@ -516,17 +617,173 @@ impl Scene {
             Object::Sound(Sound {
                 node,
                 category: source.category,
+                guest_path: path.to_vec(),
                 asset: source.asset,
                 volume: 1000,
+                pan: 0,
+                frequency: 1000,
                 loop_points_ms: None,
                 playback: Playback::Stopped,
                 looping: false,
-                disused: false,
                 volume_action: None,
+                pan_action: None,
+                frequency_action: None,
             })
         });
         debug_assert_eq!(id, next_id);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_window(
+        &mut self,
+        scope: SceneScope<'_>,
+        name: &[u8],
+        priority: &[u8],
+        x_tok: &[u8],
+        y_tok: &[u8],
+        w_tok: &[u8],
+        h_tok: &[u8],
+        flag_tok: Option<&[u8]>,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<()> {
+        // Native CreateWindow (0x409C70 -> 0x4347A0): validates width/height as integer tokens.
+        let (Some(width), Some(height)) = (integer_token(w_tok), integer_token(h_tok)) else {
+            return Ok(());
+        };
+        if name.is_empty() {
+            return Ok(());
+        }
+        exact_target(name)?;
+        if !self.can_create(scope.manager, name) {
+            return Ok(());
+        }
+        let inherit_transform = flag_tok.is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
+        if let Some((x, y)) = sprite_position(x_tok, y_tok, width, height)? {
+            self.insert_object(
+                scope.manager,
+                name,
+                Kind::Window,
+                decimal(priority),
+                x,
+                y,
+                audio,
+                |node| {
+                    Object::Window(Window {
+                        node,
+                        width,
+                        height,
+                        inherit_transform,
+                    })
+                },
+            );
+        } else {
+            self.remove_at(scope.manager, name, audio);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_vertex(
+        &mut self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        x_tok: &[u8],
+        y_tok: &[u8],
+    ) {
+        // Native 0x470B20 rejects missing or >= 16-byte tokens.
+        if x_tok.is_empty() || y_tok.is_empty() || x_tok.len() >= 16 || y_tok.len() >= 16 {
+            return;
+        }
+        let ids = self.selected(scope.manager, target);
+        for id in ids {
+            let Some(obj) = self.objects.get_mut(&id) else {
+                continue;
+            };
+            let Some((w, h)) = Self::object_dimensions(obj) else {
+                continue;
+            };
+            let node = obj.node_mut();
+            let (cur_x, cur_y) = node.pivot.unwrap_or((w >> 1, h >> 1));
+            let px = if x_tok.eq_ignore_ascii_case(b"left") {
+                0
+            } else if x_tok.eq_ignore_ascii_case(b"right") {
+                w
+            } else if x_tok.eq_ignore_ascii_case(b"center") {
+                w >> 1
+            } else {
+                let v = decimal(x_tok);
+                if (0..=w).contains(&v) {
+                    v
+                } else {
+                    cur_x
+                }
+            };
+            let py = if y_tok.eq_ignore_ascii_case(b"top") {
+                0
+            } else if y_tok.eq_ignore_ascii_case(b"bottom") {
+                h
+            } else if y_tok.eq_ignore_ascii_case(b"middle") {
+                h >> 1
+            } else {
+                let v = decimal(y_tok);
+                if (0..=h).contains(&v) {
+                    v
+                } else {
+                    cur_y
+                }
+            };
+            node.pivot = Some((px, py));
+        }
+    }
+
+    pub(crate) fn set_pan(
+        &mut self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        duration: i32,
+        value: RelativeInt,
+        ease: Option<&[u8]>,
+        audio: &mut dyn AudioBackend,
+    ) {
+        let ids = self.selected(scope.manager, target);
+        let ease = Ease::parse(ease.unwrap_or_default());
+        let now = self.now;
+        for id in ids {
+            if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
+                let pan = match value {
+                    RelativeInt::Absolute(v) => v,
+                    RelativeInt::Relative(delta) => sound.pan.saturating_add(delta),
+                };
+                if sound.set_pan(now, duration, pan, ease) {
+                    audio.set_pan(sound.sound_id(), sound.pan);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_frequency(
+        &mut self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        duration: i32,
+        value: RelativeInt,
+        ease: Option<&[u8]>,
+        audio: &mut dyn AudioBackend,
+    ) {
+        let ids = self.selected(scope.manager, target);
+        let ease = Ease::parse(ease.unwrap_or_default());
+        let now = self.now;
+        for id in ids {
+            if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
+                let freq = match value {
+                    RelativeInt::Absolute(v) => v,
+                    RelativeInt::Relative(delta) => sound.frequency.saturating_add(delta),
+                };
+                if sound.set_frequency(now, duration, freq, ease) {
+                    audio.set_frequency(sound.sound_id(), sound.frequency);
+                }
+            }
+        }
     }
 
     pub(crate) fn create_color(
@@ -653,9 +910,34 @@ impl Scene {
             match (word, obj) {
                 (b"Lock", obj) => obj.node_mut().locked = true,
                 (b"UnLock", obj) => obj.node_mut().locked = false,
+                (b"Disused", obj) => obj.node_mut().disused = true,
                 (b"NormalRender", obj) => obj.node_mut().mode = crate::render::BlendMode::Normal,
-                (b"AddRender", obj) => obj.node_mut().mode = crate::render::BlendMode::Add,
-                (b"SubRender", obj) => obj.node_mut().mode = crate::render::BlendMode::Subtract,
+                (b"AddRender", obj) => {
+                    let node = obj.node_mut();
+                    node.mode = crate::render::BlendMode::Add;
+                    node.smoothing = false;
+                }
+                (b"SubRender", obj) => {
+                    let node = obj.node_mut();
+                    node.mode = crate::render::BlendMode::Subtract;
+                    node.smoothing = false;
+                }
+                (b"Smoothing", Object::Texture(texture)) => {
+                    if texture.node.mode == crate::render::BlendMode::Normal {
+                        texture.node.smoothing = true;
+                    }
+                }
+                (b"Smoothing", Object::Movie(movie)) => {
+                    if movie.node.mode == crate::render::BlendMode::Normal {
+                        movie.node.smoothing = true;
+                    }
+                }
+                (b"UnSmoothing", Object::Texture(texture)) => {
+                    texture.node.smoothing = false;
+                }
+                (b"UnSmoothing", Object::Movie(movie)) => {
+                    movie.node.smoothing = false;
+                }
                 (b"Erase", obj) if obj.node().drawable() => obj.node_mut().erased = true,
                 (b"Enter", obj) if obj.node().drawable() => obj.node_mut().erased = false,
                 (b"Start", Object::Process { .. }) => self.events.push(ProcessEvent::Start { id }),
@@ -678,12 +960,6 @@ impl Scene {
                 (b"Pause", Object::Sound(sound)) => {
                     sound.playback = Playback::Paused;
                     audio.set_playback(sound.sound_id(), Playback::Paused);
-                }
-                (b"Disused", Object::Sound(sound)) => {
-                    sound.disused = true;
-                }
-                (b"Smoothing" | b"UnSmoothing", Object::Texture(_)) => {
-                    anyhow::bail!("texture request {} is pending", display_bytes(word))
                 }
                 (b"CompulsorySuspend" | b"EntrustSuspend", Object::Sound(_)) => {
                     anyhow::bail!("sound request {} is pending", display_bytes(word))
@@ -726,6 +1002,20 @@ impl Scene {
                             audio.set_volume(sound.sound_id(), v);
                         }
                     }
+                    if let Some([p]) = Tween::advance(&mut sound.pan_action, now) {
+                        let p = p.clamp(-1000, 1000);
+                        if sound.pan != p {
+                            sound.pan = p;
+                            audio.set_pan(sound.sound_id(), p);
+                        }
+                    }
+                    if let Some([f]) = Tween::advance(&mut sound.frequency_action, now) {
+                        let f = f.max(1);
+                        if sound.frequency != f {
+                            sound.frequency = f;
+                            audio.set_frequency(sound.sound_id(), f);
+                        }
+                    }
                 }
                 Object::Movie(movie) => {
                     if let Err(cause) = movie.advance_to(now) {
@@ -739,7 +1029,51 @@ impl Scene {
         // Other endpoints keep the last mask lookup table until replaced.
         self.transitions
             .retain(|_, t| t.time.left(now) > 0 || t.to < 1000);
+        self.prune_disused(audio);
         error.map_or(Ok(()), Err)
+    }
+
+    fn is_object_idle_for_disused(&self, obj: &Object, audio: &dyn AudioBackend) -> bool {
+        let node = obj.node();
+        if node.fade.is_some() || node.movement.is_some() || node.scaling.is_some() {
+            return false;
+        }
+        if self
+            .transitions
+            .get(&node.id)
+            .is_some_and(|t| t.time.left(self.now) > 0)
+        {
+            return false;
+        }
+        match obj {
+            Object::Sound(sound) => {
+                sound.playback != Playback::Playing
+                    && !audio.is_playing(sound.sound_id())
+                    && sound.volume_action.is_none()
+                    && sound.pan_action.is_none()
+                    && sound.frequency_action.is_none()
+            }
+            Object::Movie(movie) => !movie.is_playing(),
+            Object::Process { active, .. } => !*active,
+            _ => true,
+        }
+    }
+
+    fn prune_disused(&mut self, audio: &mut dyn AudioBackend) {
+        let disused: Vec<ObjectId> = self
+            .objects
+            .values()
+            .filter_map(|obj| {
+                let node = obj.node();
+                (node.disused && !node.locked && self.is_object_idle_for_disused(obj, audio))
+                    .then_some(node.id)
+            })
+            .collect();
+        for id in disused {
+            if self.node(id).is_some_and(|n| n.disused && !n.locked) {
+                self.remove_subtree(id, audio);
+            }
+        }
     }
 
     pub fn action_left(&self, target: &[u8], command: &[u8]) -> u64 {
@@ -766,6 +1100,76 @@ impl Scene {
             .unwrap_or(0)
     }
 
+    /// Evaluate wait readiness and optional finite wake delta for `WaitAction` / `WaitPlay` / typed waits.
+    pub(crate) fn action_wait_state(
+        &self,
+        manager: Option<u64>,
+        target: &[u8],
+        mask: ActionMask,
+        audio: &dyn AudioBackend,
+    ) -> ActionWaitState {
+        if mask == ActionMask::NONE {
+            return ActionWaitState::Idle;
+        }
+        if let Some(mgr) = manager {
+            if !target.starts_with(b"@") && !target.contains(&b'*') {
+                return self
+                    .id_at(mgr, target)
+                    .and_then(|id| self.objects.get(&id))
+                    .map_or(ActionWaitState::Idle, |obj| {
+                        self.object_action_wait_state(obj, mask, audio)
+                    });
+            }
+        }
+        let mut active = false;
+        let mut next_ms: Option<u64> = None;
+        for obj in self
+            .objects
+            .values()
+            .filter(|obj| self.matches(obj.node(), target, manager))
+        {
+            if let ActionWaitState::Active { next_ms: obj_next } =
+                self.object_action_wait_state(obj, mask, audio)
+            {
+                active = true;
+                if let Some(ms) = obj_next {
+                    next_ms = Some(next_ms.map_or(ms, |cur| cur.max(ms)));
+                }
+            }
+        }
+        if active {
+            ActionWaitState::Active { next_ms }
+        } else {
+            ActionWaitState::Idle
+        }
+    }
+
+    fn object_action_wait_state(
+        &self,
+        obj: &Object,
+        mask: ActionMask,
+        audio: &dyn AudioBackend,
+    ) -> ActionWaitState {
+        let left = self.object_action_left(obj, mask);
+        if left > 0 {
+            return ActionWaitState::Active {
+                next_ms: Some(left),
+            };
+        }
+        if mask.intersects(ActionMask::MEDIA) {
+            match obj {
+                Object::Sound(sound) if audio.is_playing(sound.sound_id()) => {
+                    return ActionWaitState::Active { next_ms: None };
+                }
+                Object::Process { active: true, .. } if mask == ActionMask::ALL => {
+                    return ActionWaitState::Active { next_ms: None };
+                }
+                _ => {}
+            }
+        }
+        ActionWaitState::Idle
+    }
+
     fn object_action_left(&self, obj: &Object, mask: ActionMask) -> u64 {
         let node = obj.node();
         let mut left = 0u64;
@@ -790,10 +1194,24 @@ impl Scene {
             }
         }
         if mask.intersects(ActionMask::MEDIA) {
-            if let Object::Sound(sound) = obj {
-                if let Some(t) = sound.volume_action {
-                    left = left.max(t.left(self.now));
+            match obj {
+                Object::Sound(sound) => {
+                    if let Some(t) = sound.volume_action {
+                        left = left.max(t.left(self.now));
+                    }
+                    if let Some(t) = sound.pan_action {
+                        left = left.max(t.left(self.now));
+                    }
+                    if let Some(t) = sound.frequency_action {
+                        left = left.max(t.left(self.now));
+                    }
                 }
+                Object::Movie(movie) => {
+                    if let Some(rem) = movie.remaining_ms(self.now) {
+                        left = left.max(rem);
+                    }
+                }
+                _ => {}
             }
         }
         left
@@ -818,6 +1236,12 @@ impl Scene {
         }
         if let Object::Sound(sound) = obj {
             if let Some(t) = sound.volume_action {
+                duration = duration.max(t.duration());
+            }
+            if let Some(t) = sound.pan_action {
+                duration = duration.max(t.duration());
+            }
+            if let Some(t) = sound.frequency_action {
                 duration = duration.max(t.duration());
             }
         }

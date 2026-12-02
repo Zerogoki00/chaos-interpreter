@@ -140,7 +140,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::ClearBacklog,
         name: b"ClearBacklog",
         args: &[],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::ClearScore,
@@ -260,7 +260,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateWindow,
         name: b"CreateWindow",
         args: &[T, O, O, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CursorPosition,
@@ -284,7 +284,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::DeleteSaveFile,
         name: b"DeleteSaveFile",
         args: &[O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Disable,
@@ -314,7 +314,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Exit,
         name: b"Exit",
         args: &[],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Fade,
@@ -326,7 +326,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Load,
         name: b"Load",
         args: &[O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::LoadClipImage,
@@ -398,7 +398,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Reset,
         name: b"Reset",
         args: &[],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Rotate,
@@ -410,7 +410,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Save,
         name: b"Save",
         args: &[O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetAlias,
@@ -422,7 +422,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetBacklog,
         name: b"SetBacklog",
         args: &[S, S, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetBaseTextInterval,
@@ -464,7 +464,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetFrequency,
         name: b"SetFrequency",
         args: &[T, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetImage,
@@ -494,7 +494,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetPan,
         name: b"SetPan",
         args: &[T, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetScrollbar,
@@ -524,7 +524,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetVertex,
         name: b"SetVertex",
         args: &[T, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetVolume,
@@ -554,13 +554,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::WaitAction,
         name: b"WaitAction",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::WaitFade,
         name: b"WaitFade",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::WaitKey,
@@ -572,25 +572,25 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::WaitMove,
         name: b"WaitMove",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::WaitPlay,
         name: b"WaitPlay",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::WaitRotate,
         name: b"WaitRotate",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::WaitShake,
         name: b"WaitShake",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::WaitText,
@@ -602,7 +602,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::WaitZoom,
         name: b"WaitZoom",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::WriteFile,
@@ -954,7 +954,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.status == CommandStatus::Pending)
             .count();
-        assert_eq!((implemented, pending), (24, 57));
+        assert_eq!((implemented, pending), (42, 39));
     }
 
     #[test]

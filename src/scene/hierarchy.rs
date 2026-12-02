@@ -2,7 +2,7 @@ use super::input::STATES;
 use super::node::join;
 use super::{
     decimal, exact_target, sprite_position, Ease, Kind, Node, Object, ProcessEvent, Scene,
-    SceneScope, Tween,
+    SceneScope, TextureSource, Tween,
 };
 use crate::image::ImageSurface;
 use crate::sound::{AudioBackend, NullAudio};
@@ -10,7 +10,9 @@ use crate::vfs::display_bytes;
 use anyhow::{bail, Context, Result};
 use std::rc::Rc;
 
-pub(super) struct Transition {
+pub(crate) struct Transition {
+    pub source: TextureSource,
+    pub source_path: Option<Vec<u8>>,
     pub image: Rc<ImageSurface>,
     pub time: Tween<1>,
     pub edge: i32,
@@ -19,6 +21,28 @@ pub(super) struct Transition {
 }
 
 impl Scene {
+    pub(crate) fn load_image(
+        &mut self,
+        scope: SceneScope<'_>,
+        name: &[u8],
+        source: &[u8],
+        audio: &mut dyn AudioBackend,
+    ) -> Result<Option<Vec<u8>>> {
+        // Native LoadImage (0x40A8C0) loads via 0x4523C0 only, not named images,
+        // and records gallery progress via 0x450690.
+        let Some((image, gallery)) = self.file_image(source, true)? else {
+            return Ok(None);
+        };
+        exact_target(name)?;
+        if !self.can_create(scope.manager, name) {
+            return Ok(gallery);
+        }
+        self.insert_object(scope.manager, name, Kind::Image, 0, 0, 0, audio, |node| {
+            Object::Image { node, image }
+        });
+        Ok(gallery)
+    }
+
     pub fn execute_command(&mut self, command: &[u8], args: &[Vec<u8>]) -> Result<()> {
         self.execute_command_in(SceneScope::ROOT, command, args, &mut NullAudio)
     }
@@ -53,52 +77,43 @@ impl Scene {
                     audio,
                 )?;
             }
-            b"LoadImage" | b"CreateMask" => {
-                let mask = command == b"CreateMask";
-                let source = arg(if mask { 4 } else { 1 })?;
-                let Some(image) = (if mask {
-                    self.mask_image_source(scope, source)?
-                } else {
-                    // Native LoadImage (0x40A8C0) loads via 0x4523C0 only, not named images.
-                    self.file_image(source, true)?
-                }) else {
+            b"LoadImage" => {
+                self.load_image(scope, name, arg(1)?, audio)?;
+            }
+            b"CreateMask" => {
+                let source = arg(4)?;
+                let Some(image) = self.mask_image_source(scope, source)? else {
                     return Ok(());
                 };
                 exact_target(name)?;
                 if !self.can_create(scope.manager, name) {
                     return Ok(());
                 }
-                if mask {
-                    let pos = sprite_position(
-                        arg(2)?,
-                        arg(3)?,
-                        image.surface.width,
-                        image.surface.height,
-                    )?;
-                    let inherit_position =
-                        args.get(5).is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
-                    if let Some((x, y)) = pos {
-                        self.insert_object(
-                            scope.manager,
-                            name,
-                            Kind::Mask,
-                            decimal(arg(1)?),
-                            x,
-                            y,
-                            audio,
-                            |node| Object::Mask {
-                                node,
-                                image,
-                                inherit_position,
-                            },
-                        );
-                    } else {
-                        self.remove_at(scope.manager, name, audio);
-                    }
+                let pos = sprite_position(
+                    arg(2)?,
+                    arg(3)?,
+                    image.surface.width,
+                    image.surface.height,
+                )?;
+                let inherit_position =
+                    args.get(5).is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
+                if let Some((x, y)) = pos {
+                    self.insert_object(
+                        scope.manager,
+                        name,
+                        Kind::Mask,
+                        decimal(arg(1)?),
+                        x,
+                        y,
+                        audio,
+                        |node| Object::Mask {
+                            node,
+                            image,
+                            inherit_position,
+                        },
+                    );
                 } else {
-                    self.insert_object(scope.manager, name, Kind::Image, 0, 0, 0, audio, |node| {
-                        Object::Image { node, image }
-                    });
+                    self.remove_at(scope.manager, name, audio);
                 }
             }
             b"CreateName" => {
@@ -154,6 +169,7 @@ impl Scene {
                         |node| Object::Process {
                             node,
                             function: function.to_vec(),
+                            active: false,
                         },
                     );
                     self.events.push(ProcessEvent::Create {
@@ -231,7 +247,7 @@ impl Scene {
                     bail!("DrawTransition SCREEN capture per target is pending");
                 }
                 // Native DrawTransition callback (0x440440) loads via 0x46F980 only (no named images).
-                let Some(image) = self.file_image(source, false)? else {
+                let Some((image, _)) = self.file_image(source, false)? else {
                     return Ok(());
                 };
                 for id in ids {
@@ -245,6 +261,8 @@ impl Scene {
                         self.transitions.insert(
                             id,
                             Transition {
+                                source: image.source.clone(),
+                                source_path: image.source_path.clone(),
                                 image: Rc::clone(&image.surface),
                                 time,
                                 edge,

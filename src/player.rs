@@ -1,26 +1,29 @@
 use anyhow::Result;
-use nss_emulator::host::{Host, HostRequest, WallDateTime};
+use nss_emulator::host::{DiskSaveStore, Host, HostRequest, WallDateTime};
 use nss_emulator::script::vm::{Action, Step, Vm};
 use nss_emulator::script::ScriptContext;
 use nss_emulator::sound::{AudioBackend, NullAudio};
 use nss_emulator::vfs::{display_bytes, Vfs};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Interactive host supplying real wall/monotonic clocks and request forwarding for `play()`.
+/// Interactive host supplying real wall/monotonic clocks, atomic disk saves, and request forwarding for `play()`.
 struct PlayerHost {
     started: Instant,
     audio: NullAudio,
+    saves: DiskSaveStore,
     requests: Rc<RefCell<Vec<HostRequest>>>,
 }
 
 impl PlayerHost {
-    fn new(requests: Rc<RefCell<Vec<HostRequest>>>) -> Self {
+    fn new(save_dir: PathBuf, requests: Rc<RefCell<Vec<HostRequest>>>) -> Self {
         Self {
             started: Instant::now(),
             audio: NullAudio,
+            saves: DiskSaveStore::new(save_dir),
             requests,
         }
     }
@@ -49,8 +52,53 @@ impl Host for PlayerHost {
         &mut self.audio
     }
 
+    fn save_exists(&self, slot: u32) -> bool {
+        self.saves.save_exists(slot)
+    }
+
+    fn write_save(&mut self, slot: u32, bytes: &[u8]) -> Result<()> {
+        self.saves.write_save(slot, bytes)
+    }
+
+    fn read_save(&self, slot: u32) -> Result<Option<Vec<u8>>> {
+        self.saves.read_save(slot)
+    }
+
+    fn delete_save(&mut self, slot: u32) -> Result<()> {
+        self.saves.delete_save(slot)
+    }
+
+    fn write_common(&mut self, bytes: &[u8]) -> Result<()> {
+        self.saves.write_common(bytes)
+    }
+
+    fn read_common(&self) -> Result<Option<Vec<u8>>> {
+        self.saves.read_common()
+    }
+
     fn on_request(&mut self, request: HostRequest) {
         self.requests.borrow_mut().push(request);
+    }
+}
+
+trait WindowControl {
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()>;
+    fn set_cursor_visible(&mut self, visible: bool) -> Result<()>;
+    fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()>;
+}
+
+#[cfg(target_os = "linux")]
+impl WindowControl for nss_emulator::window::GameWindow {
+    fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
+        Self::set_fullscreen(self, fullscreen)
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+        Self::set_cursor_visible(self, visible)
+    }
+
+    fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
+        Self::set_video_aspect_mode(self, mode)
     }
 }
 
@@ -61,19 +109,38 @@ enum HostAction {
     Exit,
 }
 
-fn handle_host_requests(requests: &Rc<RefCell<Vec<HostRequest>>>, trace: bool) -> HostAction {
+fn handle_host_requests(
+    requests: &Rc<RefCell<Vec<HostRequest>>>,
+    mut window: Option<&mut dyn WindowControl>,
+    trace: bool,
+) -> Result<HostAction> {
     let mut action = HostAction::Continue;
     for request in requests.borrow_mut().drain(..) {
         if trace {
             println!("host request: {request:?}");
         }
         match request {
+            HostRequest::SetFullscreen(full) => {
+                if let Some(win) = window.as_deref_mut() {
+                    win.set_fullscreen(full)?;
+                }
+            }
+            HostRequest::SetCursorVisible(visible) => {
+                if let Some(win) = window.as_deref_mut() {
+                    win.set_cursor_visible(visible)?;
+                }
+            }
+            HostRequest::SetVideoAspectMode(mode) => {
+                if let Some(win) = window.as_deref_mut() {
+                    win.set_video_aspect_mode(mode)?;
+                }
+            }
             HostRequest::Exit => action = HostAction::Exit,
             HostRequest::Reset if action != HostAction::Exit => action = HostAction::Reset,
-            _ => {}
+            HostRequest::Reset | HostRequest::OpenExternal(_) => {}
         }
     }
-    action
+    Ok(action)
 }
 
 /// Execute complete guest statements until the scheduler suspends or the caller's budget expires.
@@ -168,7 +235,12 @@ fn deliver_frame_input(
 }
 
 #[cfg(target_os = "linux")]
-pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, trace: bool) -> Result<()> {
+pub fn play(
+    context: &ScriptContext,
+    vfs: Arc<Vfs>,
+    save_dir: PathBuf,
+    trace: bool,
+) -> Result<()> {
     use nss_emulator::render::{Vulkan, FRAME_CLEAR};
     use nss_emulator::window::GameWindow;
     use std::time::Duration;
@@ -184,15 +256,23 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, trace: bool) -> Result<()> {
     let mut vm = Vm::with_host(
         context,
         Arc::clone(&vfs),
-        Box::new(PlayerHost::new(Rc::clone(&requests))),
+        Box::new(PlayerHost::new(save_dir.clone(), Rc::clone(&requests))),
     );
+    if let Err(err) = vm.load_common() {
+        eprintln!("warning: failed to load common variables: {err:#}");
+    }
+    let mut last_elapsed_ms = 0u64;
     loop {
         let frame_start = Instant::now();
         let input = window.poll_input()?;
+        let elapsed_ms = input.elapsed.as_millis() as u64;
+        let delta_ms = elapsed_ms.saturating_sub(last_elapsed_ms);
+        last_elapsed_ms = elapsed_ms;
+        let next_guest_ms = vm.guest_time_ms().saturating_add(delta_ms);
         // Keep pumping the window even when the guest enters a loop with no waits.
         if !deliver_frame_input(
             &mut vm,
-            input.elapsed.as_millis() as u64,
+            next_guest_ms,
             &input.events,
             512,
             trace,
@@ -200,15 +280,18 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, trace: bool) -> Result<()> {
         )? {
             return Ok(());
         }
-        match handle_host_requests(&requests, trace) {
+        match handle_host_requests(&requests, Some(&mut window), trace)? {
             HostAction::Continue => {}
             HostAction::Exit => return Ok(()),
             HostAction::Reset => {
                 vm = Vm::with_host(
                     context,
                     Arc::clone(&vfs),
-                    Box::new(PlayerHost::new(Rc::clone(&requests))),
+                    Box::new(PlayerHost::new(save_dir.clone(), Rc::clone(&requests))),
                 );
+                if let Err(err) = vm.load_common() {
+        eprintln!("warning: failed to load common variables: {err:#}");
+    }
                 continue;
             }
         }
@@ -395,7 +478,7 @@ chapter main {
         // pending statements, or firing earlier same-frame events (e.g. moving toward close).
         fs::write(
             dir.path().join("pending.nss"),
-            b"\nchapter main { ClearBacklog(); }\n",
+            b"\nchapter main { Draw(); }\n",
         )?;
         let pending_ctx = ScriptContext::load(&vfs, b"pending.nss", b"main")?;
         let mut pending_vm = Vm::with_vfs(&pending_ctx, Arc::clone(&vfs));
@@ -430,7 +513,7 @@ chapter main {
     CreateColor("box", 1, 0, 0, 8, 8, WHITE);
     Fade("box", 100, 0, null, false);
     Wait(50);
-    ClearBacklog();
+    Draw();
 }
 "#,
         )?;
@@ -557,24 +640,68 @@ chapter main {
     }
 
     #[test]
-    fn player_host_provides_wall_clocks_and_handles_requests() {
+    fn player_host_provides_wall_clocks_and_handles_requests() -> Result<()> {
+        #[derive(Default)]
+        struct MockWindow {
+            fullscreen: Option<bool>,
+            cursor_visible: Option<bool>,
+            aspect_mode: Option<i32>,
+        }
+        impl WindowControl for MockWindow {
+            fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
+                self.fullscreen = Some(fullscreen);
+                Ok(())
+            }
+            fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+                self.cursor_visible = Some(visible);
+                Ok(())
+            }
+            fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
+                self.aspect_mode = Some(mode);
+                Ok(())
+            }
+        }
+
+        let dir = tempdir()?;
         let queue = Rc::new(RefCell::new(Vec::new()));
-        let mut host = PlayerHost::new(Rc::clone(&queue));
+        let mut host = PlayerHost::new(dir.path().join("saves"), Rc::clone(&queue));
         assert!(host.unix_time_secs() > 1_577_836_800);
         assert!(host.wall_datetime().year >= 2020);
         assert!(host.milli_time_ms() < 60_000);
         assert!(host.display_profile().direct3d_hal);
 
+        assert!(!host.save_exists(9999));
+        host.write_save(9999, b"payload")?;
+        assert!(host.save_exists(9999));
+        assert_eq!(host.read_save(9999)?, Some(b"payload".to_vec()));
+        host.delete_save(9999)?;
+        assert!(!host.save_exists(9999));
+
+        let mut win = MockWindow::default();
         host.on_request(HostRequest::SetFullscreen(true));
         host.on_request(HostRequest::SetCursorVisible(false));
-        assert_eq!(handle_host_requests(&queue, false), HostAction::Continue);
+        host.on_request(HostRequest::SetVideoAspectMode(2));
+        assert_eq!(
+            handle_host_requests(&queue, Some(&mut win), false)?,
+            HostAction::Continue
+        );
         assert!(queue.borrow().is_empty());
+        assert_eq!(win.fullscreen, Some(true));
+        assert_eq!(win.cursor_visible, Some(false));
+        assert_eq!(win.aspect_mode, Some(2));
 
         host.on_request(HostRequest::Reset);
-        assert_eq!(handle_host_requests(&queue, false), HostAction::Reset);
+        assert_eq!(
+            handle_host_requests(&queue, Some(&mut win), false)?,
+            HostAction::Reset
+        );
 
         host.on_request(HostRequest::Reset);
         host.on_request(HostRequest::Exit);
-        assert_eq!(handle_host_requests(&queue, false), HostAction::Exit);
+        assert_eq!(
+            handle_host_requests(&queue, Some(&mut win), false)?,
+            HostAction::Exit
+        );
+        Ok(())
     }
 }

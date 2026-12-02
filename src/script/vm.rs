@@ -10,17 +10,21 @@ use super::expression::{assign, test_condition, variable, EvalContext};
 pub use super::expression::{Value, Variables};
 use super::source::{closing_brace, comment, space, spaces, width};
 use super::{Frame, FrameId, Kind, ScriptContext, ScriptFile};
+use crate::backlog::Backlog;
 use crate::host::{HeadlessHost, Host, HostRequest};
+use crate::save::{CommonSnapshot, Snapshot};
 use crate::scene::{
-    integer_token, ActionMask, ColorArgs, FadeArgs, FontArgs, Scene, SceneScope, Sound, Sounds,
-    TextureArgs,
+    decimal, integer_token, ActionMask, ColorArgs, FadeArgs, FontArgs, RelativeInt, Scene,
+    SceneScope, Sound, Sounds, TextureArgs,
 };
 use crate::sound::Category;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
-use chapter::{Chapter, Sources};
-use scheduler::{inline_action_wait, parse_duration, Process, Wait};
+pub(crate) use chapter::{Chapter, Sources};
+use scheduler::{inline_action_wait, parse_duration, standalone_action_wait};
+pub(crate) use scheduler::{Process, Wait, Wake};
 pub use scheduler::{CommandOutcome, WaitKind};
+pub(crate) use select::Selection;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -184,6 +188,7 @@ impl Default for SystemState {
 struct VmEvalContext<'a> {
     scene: Option<&'a Scene>,
     host: &'a dyn Host,
+    backlog: &'a Backlog,
     scope: SceneScope<'a>,
     file_path: &'a [u8],
 }
@@ -258,6 +263,18 @@ impl EvalContext for VmEvalContext<'_> {
         Ok(self.file_path[start..].to_vec())
     }
 
+    fn enable_backlog(&self) -> Result<bool> {
+        Ok(self.backlog.enabled())
+    }
+
+    fn backlog_row(&self) -> Result<i32> {
+        Ok(self.backlog.rows())
+    }
+
+    fn backlog_line(&self) -> Result<i32> {
+        Ok(self.backlog.lines())
+    }
+
     fn exist_save(&self, slot: u32) -> Result<bool> {
         Ok(self.host.save_exists(slot))
     }
@@ -269,18 +286,23 @@ impl EvalContext for VmEvalContext<'_> {
     }
 }
 
-struct Activation {
-    id: FrameId,
-    pc: usize,
-    chapter: Chapter,
-    prefix: Option<Rc<[u8]>>,
+pub(crate) struct Activation {
+    pub(crate) id: FrameId,
+    pub(crate) pc: usize,
+    pub(crate) chapter: Chapter,
+    pub(crate) prefix: Option<Rc<[u8]>>,
     // The native frame has one saved while condition/end and one active select start/end.
-    active_loop: Option<(usize, usize)>,
-    selecting: Option<(select::Selection, Vec<u8>)>,
+    pub(crate) active_loop: Option<(usize, usize)>,
+    pub(crate) selecting: Option<(select::Selection, Vec<u8>)>,
 }
 
 impl Activation {
-    fn new(id: FrameId, pc: usize, chapter: Chapter, prefix: Option<Rc<[u8]>>) -> Self {
+    pub(crate) fn new(
+        id: FrameId,
+        pc: usize,
+        chapter: Chapter,
+        prefix: Option<Rc<[u8]>>,
+    ) -> Self {
         Self {
             id,
             pc,
@@ -293,17 +315,20 @@ impl Activation {
 }
 
 pub struct Vm {
-    sources: Sources,
-    vfs: Option<Arc<Vfs>>,
-    processes: Vec<Process>,
-    locals: HashMap<(u64, FrameId), Vec<Vec<u8>>>,
-    running: usize,
-    next_process: usize,
-    now_ms: u64,
-    pointer_position: Option<(i32, i32)>,
-    scene: Option<Scene>,
-    host: Box<dyn Host>,
-    system: SystemState,
+    pub(crate) sources: Sources,
+    pub(crate) vfs: Option<Arc<Vfs>>,
+    pub(crate) processes: Vec<Process>,
+    pub(crate) locals: HashMap<(u64, FrameId), Vec<Vec<u8>>>,
+    pub(crate) running: usize,
+    pub(crate) next_process: usize,
+    pub(crate) now_ms: u64,
+    pub(crate) pointer_position: Option<(i32, i32)>,
+    pub(crate) scene: Option<Scene>,
+    pub(crate) host: Box<dyn Host>,
+    pub(crate) system: SystemState,
+    pub(crate) needs_present_process_sync: bool,
+    pub(crate) restored_during_step: bool,
+    pub backlog: Backlog,
     pub variables: Variables,
 }
 
@@ -329,6 +354,9 @@ impl Vm {
             scene,
             host,
             system: SystemState::default(),
+            needs_present_process_sync: true,
+            restored_during_step: false,
+            backlog: Backlog::new(),
             variables: Variables::default(),
         }
     }
@@ -378,6 +406,61 @@ impl Vm {
         &self.system
     }
 
+    pub fn guest_time_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// Capture a portable versioned snapshot of the live VM, backlog, variables, and scene.
+    pub fn save_snapshot(&self) -> Result<Snapshot> {
+        Snapshot::capture(self, None)
+    }
+
+    /// Restore the live VM, backlog, scenario variables, and scene from a portable snapshot,
+    /// preserving live `#` common variables and leaving live state intact on error.
+    pub fn restore_snapshot(&mut self, snapshot: &Snapshot) -> Result<()> {
+        snapshot.restore(self)
+    }
+
+    /// Load a numbered save slot (`1..=9999`) from the host, consuming it only after a
+    /// successful restoration when `delete_after` is true.
+    pub fn load_save(&mut self, slot: u32, delete_after: bool) -> Result<()> {
+        ensure!(
+            (1..=9999).contains(&slot),
+            "invalid save slot {slot} for Load"
+        );
+        let bytes = self
+            .host
+            .read_save(slot)?
+            .with_context(|| format!("save slot {slot} does not exist"))?;
+        let snapshot = Snapshot::from_json_bytes(&bytes)
+            .with_context(|| format!("parsing save slot {slot}"))?;
+        snapshot
+            .restore(self)
+            .with_context(|| format!("restoring save slot {slot}"))?;
+        if delete_after {
+            self.host.delete_save(slot)?;
+        }
+        Ok(())
+    }
+
+    /// Persist `#` common variables to the host's common store (`Save(0)` and alongside slot saves).
+    pub fn save_common(&mut self) -> Result<()> {
+        let bytes = CommonSnapshot::capture(&self.variables).to_json_bytes()?;
+        self.host.write_common(&bytes)
+    }
+
+    /// Load `#` common variables from the host's common store if present and replay `SYSTEM_*` hooks.
+    pub fn load_common(&mut self) -> Result<bool> {
+        let Some(bytes) = self.host.read_common()? else {
+            return Ok(false);
+        };
+        let common = CommonSnapshot::from_json_bytes(&bytes)?;
+        common.restore(&mut self.variables)?;
+        let writes = self.variables.system_entries();
+        self.apply_system_hooks(&writes);
+        Ok(true)
+    }
+
     pub fn scene(&self) -> Option<&Scene> {
         self.scene.as_ref()
     }
@@ -419,13 +502,29 @@ impl Vm {
             return Ok(None);
         };
         self.running = running;
+        self.restored_during_step = false;
         let result = self.step_current()?;
         self.apply_process_events()?;
-        self.next_process = (running + 1) % self.processes.len();
+        if !self.restored_during_step && !self.processes.is_empty() {
+            self.next_process = (running + 1) % self.processes.len();
+        }
         Ok(Some(result))
     }
 
     fn step_current(&mut self) -> Result<Step> {
+        if self.scene.is_some() && self.running == 0 && self.needs_present_process_sync {
+            self.needs_present_process_sync = false;
+            if let Some(top) = self.processes[0].stack.last() {
+                let frame = &self.sources.files[top.id.slot].frames[top.id.frame];
+                if frame.kind != Kind::Inline {
+                    // Native 0x45ED40 writes `$SYSTEM_present_process` without triggering hooks
+                    // and ignores allocation failure if the 2048-slot table is already full.
+                    let _ = self
+                        .variables
+                        .set(b"$SYSTEM_present_process", Value::Text(frame.name.clone()));
+                }
+            }
+        }
         let process = &mut self.processes[self.running];
         let top = process.stack.last_mut().unwrap();
         let id = top.id;
@@ -501,6 +600,7 @@ impl Vm {
                 let ctx = VmEvalContext {
                     scene: self.scene.as_ref(),
                     host: self.host.as_ref(),
+                    backlog: &self.backlog,
                     scope: SceneScope::new(top.chapter.instance, top.prefix.as_deref()),
                     file_path: &self.sources.files[id.slot].path,
                 };
@@ -525,6 +625,7 @@ impl Vm {
                     let ctx = VmEvalContext {
                         scene: self.scene.as_ref(),
                         host: self.host.as_ref(),
+                        backlog: &self.backlog,
                         scope: SceneScope::new(top.chapter.instance, top.prefix.as_deref()),
                         file_path: &self.sources.files[id.slot].path,
                     };
@@ -556,6 +657,9 @@ impl Vm {
                 if process.initializing && process.stack.len() == 1 && frame.begin == end {
                     process.initializing = false;
                     process.wait = Some(Wait::Start);
+                    if let (Some(oid), Some(scene)) = (process.object_id, &mut self.scene) {
+                        scene.set_process_active(oid, false);
+                    }
                 }
                 Ok(Action::Skip)
             }
@@ -669,7 +773,7 @@ impl Vm {
             if self.scene.is_some() {
                 let prefix = active.prefix.clone();
                 let scope = SceneScope::new(chapter.instance, prefix.as_deref());
-                let outcome = self.execute_command(spec, &action, &bound, chapter, scope)?;
+                let outcome = self.execute_command(spec, &action, &bound, chapter, scope, resume)?;
                 self.apply_outcome(outcome, resume)?;
             }
             return Ok(action);
@@ -723,6 +827,9 @@ impl Vm {
         caller.pc = resume;
         let activation = Activation::new(target, callee.body, chapter, caller.prefix.clone());
         process.stack.push(activation);
+        if self.running == 0 {
+            self.needs_present_process_sync = true;
+        }
         Ok(Action::Call(target))
     }
 
@@ -733,29 +840,47 @@ impl Vm {
         bound: &BoundArgs,
         chapter: Chapter,
         scope: SceneScope<'_>,
+        resume: usize,
     ) -> Result<CommandOutcome> {
-        let scene = self.scene.as_mut().unwrap();
-        let audio = self.host.audio_mut();
         match spec.id {
             CommandId::CreateTexture => {
                 let Action::CreateTexture(args) = action else {
                     unreachable!()
                 };
-                scene.create_texture(scope, args, audio)?;
+                let gallery = {
+                    let scene = self.scene.as_mut().unwrap();
+                    let audio = self.host.audio_mut();
+                    scene.create_texture(scope, args, audio)?
+                };
+                if let Some(flag) = gallery {
+                    self.variables.set(&flag, Value::Number(1.0))?;
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::LoadImage => {
+                let gallery = {
+                    let scene = self.scene.as_mut().unwrap();
+                    let audio = self.host.audio_mut();
+                    scene.load_image(scope, bound.get_or_empty(0), bound.get_or_empty(1), audio)?
+                };
+                if let Some(flag) = gallery {
+                    self.variables.set(&flag, Value::Number(1.0))?;
+                }
                 Ok(CommandOutcome::Continue)
             }
             CommandId::LoadFont => {
                 let Action::LoadFont(args) = action else {
                     unreachable!()
                 };
-                scene.load_font(scope, args, audio)?;
+                let scene = self.scene.as_mut().unwrap();
+                scene.load_font(scope, args, self.host.audio_mut())?;
                 Ok(CommandOutcome::Continue)
             }
             CommandId::Fade => {
                 let Action::Fade(args) = action else {
                     unreachable!()
                 };
-                scene.fade(scope, args)?;
+                self.scene.as_mut().unwrap().fade(scope, args)?;
                 Ok(inline_action_wait(
                     chapter.instance,
                     &args.target,
@@ -767,7 +892,23 @@ impl Vm {
                 let Action::CreateColor(args) = action else {
                     unreachable!()
                 };
-                scene.create_color(scope, args, audio)?;
+                let scene = self.scene.as_mut().unwrap();
+                scene.create_color(scope, args, self.host.audio_mut())?;
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::CreateWindow => {
+                let scene = self.scene.as_mut().unwrap();
+                scene.create_window(
+                    scope,
+                    bound.get_or_empty(0),
+                    bound.get_or_empty(1),
+                    bound.get_or_empty(2),
+                    bound.get_or_empty(3),
+                    bound.get_or_empty(4),
+                    bound.get_or_empty(5),
+                    bound.get(6),
+                    self.host.audio_mut(),
+                )?;
                 Ok(CommandOutcome::Continue)
             }
             CommandId::CreateSound => {
@@ -779,14 +920,16 @@ impl Vm {
                 else {
                     unreachable!()
                 };
-                scene.create_sound(scope, name, category, path, audio)?;
+                let scene = self.scene.as_mut().unwrap();
+                scene.create_sound(scope, name, category, path, self.host.audio_mut())?;
                 Ok(CommandOutcome::Continue)
             }
             CommandId::Request => {
                 let Action::Request { target, .. } = action else {
                     unreachable!()
                 };
-                scene.request(scope, target, bound.get(1), audio)?;
+                let scene = self.scene.as_mut().unwrap();
+                scene.request(scope, target, bound.get(1), self.host.audio_mut())?;
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetVolume => {
@@ -799,14 +942,62 @@ impl Vm {
                 else {
                     unreachable!()
                 };
-                scene.set_volume(scope, target, *duration_ms, *volume, ease.as_deref(), audio);
+                let scene = self.scene.as_mut().unwrap();
+                scene.set_volume(
+                    scope,
+                    target,
+                    *duration_ms,
+                    *volume,
+                    ease.as_deref(),
+                    self.host.audio_mut(),
+                );
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::SetPan => {
+                if let Some(value) = parse_relative_int(bound.get_or_empty(2), &self.variables) {
+                    let scene = self.scene.as_mut().unwrap();
+                    scene.set_pan(
+                        scope,
+                        bound.get_or_empty(0),
+                        decimal(bound.get_or_empty(1)),
+                        value,
+                        bound.get(3),
+                        self.host.audio_mut(),
+                    );
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::SetFrequency => {
+                if let Some(value) = parse_relative_int(bound.get_or_empty(2), &self.variables) {
+                    let scene = self.scene.as_mut().unwrap();
+                    scene.set_frequency(
+                        scope,
+                        bound.get_or_empty(0),
+                        decimal(bound.get_or_empty(1)),
+                        value,
+                        bound.get(3),
+                        self.host.audio_mut(),
+                    );
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::SetVertex => {
+                self.scene.as_mut().unwrap().set_vertex(
+                    scope,
+                    bound.get_or_empty(0),
+                    bound.get_or_empty(1),
+                    bound.get_or_empty(2),
+                );
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetAlias => {
                 let Action::SetAlias { target, .. } = action else {
                     unreachable!()
                 };
-                scene.set_alias(scope, target, bound.get(1))?;
+                self.scene
+                    .as_mut()
+                    .unwrap()
+                    .set_alias(scope, target, bound.get(1))?;
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetLoopPoint => {
@@ -818,13 +1009,58 @@ impl Vm {
                 else {
                     unreachable!()
                 };
-                scene.set_loop_point(scope, target, *start_ms, *end_ms, audio)?;
+                let scene = self.scene.as_mut().unwrap();
+                scene.set_loop_point(scope, target, *start_ms, *end_ms, self.host.audio_mut())?;
                 Ok(CommandOutcome::Continue)
             }
             CommandId::ClearScore => {
                 self.variables.clear_score(bound.get_or_empty(0));
                 Ok(CommandOutcome::Continue)
             }
+            CommandId::ClearBacklog => {
+                self.backlog.clear();
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::SetBacklog => {
+                self.backlog
+                    .push(bound.get_or_empty(0), bound.get(1), bound.get(2));
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::Save => {
+                let slot = decimal(bound.get_or_empty(0));
+                if slot == 0 {
+                    self.save_common()?;
+                } else if (1..=9999).contains(&slot) {
+                    let snapshot = Snapshot::capture(self, Some(resume))?;
+                    let bytes = snapshot.to_json_bytes()?;
+                    self.host.write_save(slot as u32, &bytes)?;
+                    self.save_common()?;
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::Load => {
+                let slot = decimal(bound.get_or_empty(0));
+                let delete_after = bound
+                    .get(1)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
+                if (1..=9999).contains(&slot) {
+                    Ok(CommandOutcome::LoadSave {
+                        slot: slot as u32,
+                        delete_after,
+                    })
+                } else {
+                    Ok(CommandOutcome::Continue)
+                }
+            }
+            CommandId::DeleteSaveFile => {
+                let slot = decimal(bound.get_or_empty(0));
+                if (1..=9999).contains(&slot) {
+                    self.host.delete_save(slot as u32)?;
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::Reset => Ok(CommandOutcome::Reset),
+            CommandId::Exit => Ok(CommandOutcome::Exit),
             CommandId::Wait => Ok(CommandOutcome::Wait(WaitKind::Time {
                 ms: parse_duration(bound.get_or_empty(0)),
             })),
@@ -835,6 +1071,29 @@ impl Vm {
                     .filter(|&n| n != -1)
                     .map(|n| u64::from(n as u32));
                 Ok(CommandOutcome::Wait(WaitKind::Key { timeout_ms }))
+            }
+            CommandId::WaitAction
+            | CommandId::WaitPlay
+            | CommandId::WaitFade
+            | CommandId::WaitMove
+            | CommandId::WaitZoom
+            | CommandId::WaitRotate
+            | CommandId::WaitShake => {
+                let mask = match spec.id {
+                    CommandId::WaitAction | CommandId::WaitPlay => ActionMask::ALL,
+                    CommandId::WaitFade => ActionMask::FADE,
+                    CommandId::WaitMove => ActionMask::MOVE,
+                    CommandId::WaitZoom => ActionMask::ZOOM,
+                    CommandId::WaitRotate => ActionMask::ROTATE,
+                    CommandId::WaitShake => ActionMask::SHAKE,
+                    _ => unreachable!(),
+                };
+                Ok(standalone_action_wait(
+                    chapter.instance,
+                    bound.get_or_empty(0),
+                    mask,
+                    bound.get(1),
+                ))
             }
             CommandId::CreateProcess => {
                 // The native handler advances without registering an object
@@ -847,7 +1106,8 @@ impl Vm {
                     let Action::Command { name, args } = action else {
                         unreachable!()
                     };
-                    scene.execute_command_in(scope, name, args, audio)?;
+                    let scene = self.scene.as_mut().unwrap();
+                    scene.execute_command_in(scope, name, args, self.host.audio_mut())?;
                 }
                 Ok(CommandOutcome::Continue)
             }
@@ -855,7 +1115,8 @@ impl Vm {
                 let Action::Command { name, args } = action else {
                     unreachable!()
                 };
-                scene.execute_command_in(scope, name, args, audio)?;
+                let scene = self.scene.as_mut().unwrap();
+                scene.execute_command_in(scope, name, args, self.host.audio_mut())?;
                 let (mask, wait_index) = match spec.id {
                     CommandId::Move => (ActionMask::MOVE, 5),
                     CommandId::Zoom => (ActionMask::ZOOM, 5),
@@ -874,20 +1135,20 @@ impl Vm {
             | CommandId::CreateMovie
             | CommandId::CreateName
             | CommandId::Delete
-            | CommandId::LoadImage
             | CommandId::SetLoop
             | CommandId::SetNextFocus => {
                 let Action::Command { name, args } = action else {
                     unreachable!()
                 };
-                scene.execute_command_in(scope, name, args, audio)?;
+                let scene = self.scene.as_mut().unwrap();
+                scene.execute_command_in(scope, name, args, self.host.audio_mut())?;
                 Ok(CommandOutcome::Continue)
             }
             _ => bail!("native handler {} is pending", display_bytes(spec.name)),
         }
     }
 
-    fn apply_system_hooks(&mut self, writes: &[(Vec<u8>, Value)]) {
+    pub(crate) fn apply_system_hooks(&mut self, writes: &[(Vec<u8>, Value)]) {
         for (name, value) in writes {
             let Some(prop) = name.get(1..) else {
                 continue;
@@ -1125,6 +1386,22 @@ fn value_as_bytes(value: &Value) -> Vec<u8> {
     match value {
         Value::Text(bytes) => bytes.clone(),
         Value::Number(_) => Vec::new(),
+    }
+}
+
+/// Resolve absolute `<n>`, relative `@<n>`, or relative `@$var` / `@#var` operands
+/// for `SetPan` (`0x460C30`) and `SetFrequency` (`0x460D70`). Returns `None` if a
+/// referenced variable does not exist (matching native silent no-op).
+fn parse_relative_int(token: &[u8], vars: &Variables) -> Option<RelativeInt> {
+    if let Some(rest) = token.strip_prefix(b"@") {
+        if variable(rest) {
+            let value = vars.get(rest)?;
+            Some(RelativeInt::Relative(value_as_i32(value)))
+        } else {
+            Some(RelativeInt::Relative(decimal(rest)))
+        }
+    } else {
+        Some(RelativeInt::Absolute(decimal(token)))
     }
 }
 

@@ -1,0 +1,262 @@
+//! Guest dialogue backlog store (`ClearBacklog`, `SetBacklog`, and backlog intrinsics).
+//!
+//! Mirrors the native backlog manager (`0x402010`, `0x4023C0`, `0x403680`, `0x40EA50`):
+//! - Stores 16-bit code units (CP932 characters via `guest_char_width`, voice records framed
+//!   with `0x0010, 0x0011, class..., 0x0011, path..., 0x0010`, and line breaks `0x000A` / `0x000D` / `0x0009`).
+//! - Wraps lines at `word_in_row` (default 30, matching `system/system.ini`).
+//! - Tracks `rows` (`BacklogRow`, native `+0x14`), `lines` (`BacklogLine`, native `+0x10`),
+//!   and `enabled` (`EnableBacklog`, native `+0x08`).
+
+use crate::vfs::guest_char_width;
+
+/// Default characters per row from `system/system.ini` (`[バックログ] word_in_row=30`).
+pub const DEFAULT_WORD_IN_ROW: usize = 30;
+/// Maximum row width enforced by the native backlog initializer (`0x4022A3`).
+pub const MAX_WORD_IN_ROW: usize = 32;
+
+/// Structured record appended by `SetBacklog` / dialogue commit for clean inspection and snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BacklogEntry {
+    pub text: Vec<u8>,
+    pub voice_path: Option<Vec<u8>>,
+    pub voice_class: Option<Vec<u8>>,
+}
+
+/// Guest backlog buffer and display counters owned by [`crate::script::vm::Vm`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backlog {
+    pub word_in_row: usize,
+    pub code_units: Vec<u16>,
+    pub current_col: usize,
+    pub rows: i32,
+    pub lines: i32,
+    pub enabled: bool,
+    pub dirty: bool,
+    pub entries: Vec<BacklogEntry>,
+}
+
+impl Default for Backlog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Backlog {
+    pub fn new() -> Self {
+        Self::with_word_in_row(DEFAULT_WORD_IN_ROW)
+    }
+
+    pub fn with_word_in_row(word_in_row: usize) -> Self {
+        Self {
+            word_in_row: clamp_word_in_row(word_in_row),
+            code_units: Vec::new(),
+            current_col: 0,
+            rows: 0,
+            lines: 0,
+            enabled: false,
+            dirty: false,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Reset buffer, counters, and active display availability (`ClearBacklog`, native `0x4023C0`).
+    pub fn clear(&mut self) {
+        self.code_units.clear();
+        self.entries.clear();
+        self.current_col = 0;
+        self.rows = 0;
+        self.lines = 0;
+        self.enabled = false;
+        self.dirty = false;
+    }
+
+    /// Append one `SetBacklog(text, voicePath, voiceClass)` entry (`0x40EA50` -> `0x403680`).
+    pub fn push(&mut self, text: &[u8], voice_path: Option<&[u8]>, voice_class: Option<&[u8]>) {
+        let voice = voice_path.filter(|path| !path.is_empty() && !is_null_prefix(path));
+        if let Some(path) = voice {
+            let class = voice_class.unwrap_or_default();
+            self.code_units.push(0x0010);
+            self.code_units.push(0x0011);
+            self.code_units
+                .extend(class.iter().map(|&byte| u16::from(byte)));
+            self.code_units.push(0x0011);
+            self.code_units
+                .extend(path.iter().map(|&byte| u16::from(byte)));
+            self.code_units.push(0x0010);
+            self.dirty = true;
+        }
+        if !text.is_empty() {
+            let mut offset = 0;
+            while offset < text.len() {
+                let len = guest_char_width(text, offset);
+                let unit = match text[offset..offset + len] {
+                    [hi, lo] => u16::from_be_bytes([hi, lo]),
+                    [single] => u16::from(single),
+                    _ => unreachable!(),
+                };
+                self.push_code_unit(unit);
+                offset += len;
+            }
+            self.push_code_unit(0x000A);
+        }
+        if voice.is_some() || !text.is_empty() {
+            self.entries.push(BacklogEntry {
+                text: text.to_vec(),
+                voice_path: voice.map(Vec::from),
+                voice_class: voice.map(|_| voice_class.unwrap_or_default().to_vec()),
+            });
+        }
+    }
+
+    /// Append one 16-bit code unit following `0x403680` wrapping and newline coalescing.
+    fn push_code_unit(&mut self, unit: u16) {
+        if unit == 0 {
+            self.dirty = true;
+            return;
+        }
+        if unit == 0x000A && matches!(self.code_units.last(), Some(0x000D | 0x0009)) {
+            self.code_units.pop();
+            self.rows = self.rows.saturating_sub(1);
+        }
+        self.code_units.push(unit);
+        if matches!(unit, 0x000A | 0x000D | 0x0009) {
+            self.rows += 1;
+            self.current_col = 0;
+        } else {
+            self.current_col += 1;
+            if self.current_col >= clamp_word_in_row(self.word_in_row) {
+                self.code_units.push(0x000D);
+                self.rows += 1;
+                self.current_col = 0;
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn rows(&self) -> i32 {
+        self.rows
+    }
+
+    pub fn lines(&self) -> i32 {
+        self.lines
+    }
+
+    pub fn set_lines(&mut self, lines: i32) {
+        self.lines = lines;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.code_units.is_empty()
+    }
+}
+
+fn clamp_word_in_row(word_in_row: usize) -> usize {
+    if word_in_row == 0 || word_in_row > MAX_WORD_IN_ROW {
+        MAX_WORD_IN_ROW
+    } else {
+        word_in_row
+    }
+}
+
+fn is_null_prefix(token: &[u8]) -> bool {
+    token
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"NULL"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_wraps_at_word_in_row_and_coalesces_trailing_newline() {
+        let mut log = Backlog::with_word_in_row(4);
+        assert!(log.is_empty());
+        assert!(!log.enabled());
+        assert_eq!((log.rows(), log.lines()), (0, 0));
+
+        // Exactly 4 characters wraps at col 4 (`0x000D`) and then coalesces trailing `0x000A`.
+        log.push(b"abcd", None, None);
+        assert_eq!(log.rows(), 1);
+        assert_eq!(log.current_col, 0);
+        assert_eq!(
+            log.code_units,
+            vec![b'a' as u16, b'b' as u16, b'c' as u16, b'd' as u16, 0x000A]
+        );
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].voice_path, None);
+
+        // 5 characters wraps into 2 rows (4 + 1).
+        log.push(b"12345", None, None);
+        assert_eq!(log.rows(), 3);
+        assert_eq!(
+            &log.code_units[5..],
+            &[
+                b'1' as u16,
+                b'2' as u16,
+                b'3' as u16,
+                b'4' as u16,
+                0x000D,
+                b'5' as u16,
+                0x000A
+            ]
+        );
+    }
+
+    #[test]
+    fn push_handles_cp932_characters_voice_framing_and_null_voice() {
+        let mut log = Backlog::new();
+        // NULL voice (any ASCII case, even with suffix per 0x40EAEC) skips voice framing.
+        log.push(b"hi", Some(b"null"), Some(b"cls"));
+        assert_eq!(log.code_units, vec![b'h' as u16, b'i' as u16, 0x000A]);
+        assert_eq!(log.entries[0].voice_path, None);
+
+        log.push(b"ok", Some(b"NULL_extra"), Some(b"cls"));
+        assert_eq!(log.entries[1].voice_path, None);
+
+        // Real voice path emits 0x10 0x11 class 0x11 path 0x10 followed by CP932 characters.
+        // CP932 "あ" = 0x82 0xA0.
+        log.push(&[0x82, 0xA0, b'!'], Some(b"v/01"), Some(b"tk"));
+        assert_eq!(
+            &log.code_units[6..],
+            &[
+                0x0010,
+                0x0011,
+                b't' as u16,
+                b'k' as u16,
+                0x0011,
+                b'v' as u16,
+                b'/' as u16,
+                b'0' as u16,
+                b'1' as u16,
+                0x0010,
+                0x82A0,
+                b'!' as u16,
+                0x000A,
+            ]
+        );
+        assert_eq!(log.entries[2].voice_path.as_deref(), Some(b"v/01".as_slice()));
+        assert_eq!(log.entries[2].voice_class.as_deref(), Some(b"tk".as_slice()));
+        assert_eq!(log.rows(), 3);
+
+        log.set_enabled(true);
+        log.set_lines(2);
+        assert!(log.enabled());
+        assert_eq!(log.lines(), 2);
+
+        log.clear();
+        assert!(log.is_empty());
+        assert!(!log.enabled());
+        assert!(!log.dirty);
+        assert_eq!((log.rows(), log.lines(), log.current_col), (0, 0, 0));
+        assert!(log.entries.is_empty());
+    }
+}

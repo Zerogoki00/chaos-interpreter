@@ -126,6 +126,7 @@ pub struct Layer<'a> {
     pub has_alpha: bool,
     pub opacity: u8,
     pub mode: BlendMode,
+    pub smoothing: bool,
     pub mask: Option<Mask<'a>>,
     pub transition: Option<Transition<'a>>,
 }

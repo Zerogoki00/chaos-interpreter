@@ -3,6 +3,7 @@ mod player;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use nss_emulator::host::DiskSaveStore;
 use nss_emulator::render::Vulkan;
 use nss_emulator::script::{verify, ScriptContext};
 use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
@@ -29,6 +30,9 @@ enum Command {
         /// Print guest instructions and selected cases at their source byte offsets.
         #[arg(long)]
         trace: bool,
+        /// Override the user-writable directory for portable save slots and common progress.
+        #[arg(long)]
+        save_dir: Option<PathBuf>,
     },
     /// Execute NSS with a virtual clock until input, the step limit, or script end.
     Run {
@@ -60,10 +64,12 @@ fn main() -> Result<()> {
             player::run(&context, vfs, steps, trace)?;
         }
         #[cfg(target_os = "linux")]
-        Command::Play { trace } => {
+        Command::Play { trace, save_dir } => {
             let vfs = Vfs::mount(&cli.game_dir)?;
             let context = ScriptContext::boot(&vfs)?;
-            player::play(&context, vfs, trace)?;
+            let save_dir =
+                save_dir.unwrap_or_else(|| DiskSaveStore::default_for_game_dir(&cli.game_dir));
+            player::play(&context, vfs, save_dir, trace)?;
         }
         Command::VerifyPixels { cpu_only } => {
             let capture = pixels::NativePixels::load()?;

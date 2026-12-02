@@ -1,8 +1,11 @@
 use super::select::Selection;
 use super::{Activation, Chapter, FrameId, Vm};
 use crate::host::HostRequest;
-use crate::scene::{integer_token, ActionMask, ObjectId, ProcessEvent, Scene};
-use anyhow::{bail, ensure, Context, Result};
+use crate::scene::{
+    decimal, integer_token, ActionMask, ActionWaitState, ObjectId, ProcessEvent, Scene,
+};
+use crate::sound::AudioBackend;
+use anyhow::{ensure, Context, Result};
 use std::rc::Rc;
 
 /// Typed suspension condition returned by native commands that pause the calling process.
@@ -32,15 +35,15 @@ pub enum CommandOutcome {
     Exit,
 }
 
-pub(super) struct Process {
-    object_id: Option<ObjectId>,
-    prefix: Option<Rc<[u8]>>,
-    entry: FrameId,
-    pub chapter: Chapter,
-    pub stack: Vec<Activation>,
-    paused: bool,
-    pub wait: Option<Wait>,
-    pub initializing: bool,
+pub(crate) struct Process {
+    pub(crate) object_id: Option<ObjectId>,
+    pub(crate) prefix: Option<Rc<[u8]>>,
+    pub(crate) entry: FrameId,
+    pub(crate) chapter: Chapter,
+    pub(crate) stack: Vec<Activation>,
+    pub(crate) paused: bool,
+    pub(crate) wait: Option<Wait>,
+    pub(crate) initializing: bool,
 }
 
 impl Process {
@@ -104,14 +107,14 @@ impl Process {
     }
 }
 
-pub(super) enum Wait {
+pub(crate) enum Wait {
     Call { resume: usize, on: Wake },
     Initializer(usize),
     Start,
     Choice(Selection),
 }
 
-pub(super) enum Wake {
+pub(crate) enum Wake {
     Time(u64),
     Key(Option<u64>),
     Action {
@@ -141,7 +144,26 @@ impl Wake {
         }
     }
 
-    fn deadline(&self, now: u64, scene: &Scene) -> Option<u64> {
+    fn ready(&self, now: u64, scene: &Scene, audio: &dyn AudioBackend) -> bool {
+        match self {
+            Self::Time(end) => now >= *end,
+            Self::Key(end) => end.is_some_and(|limit| now >= limit),
+            Self::Action {
+                manager,
+                target,
+                mask,
+                timeout,
+            } => {
+                timeout.is_some_and(|limit| now >= limit)
+                    || matches!(
+                        scene.action_wait_state(Some(*manager), target, *mask, audio),
+                        ActionWaitState::Idle
+                    )
+            }
+        }
+    }
+
+    fn deadline(&self, now: u64, scene: &Scene, audio: &dyn AudioBackend) -> Option<u64> {
         match self {
             Self::Time(end) => Some(*end),
             Self::Key(end) => *end,
@@ -150,10 +172,15 @@ impl Wake {
                 target,
                 mask,
                 timeout,
-            } => {
-                let end = now.saturating_add(scene.action_left_mask(Some(*manager), target, *mask));
-                Some(timeout.map_or(end, |limit| limit.min(end)))
-            }
+            } => match scene.action_wait_state(Some(*manager), target, *mask, audio) {
+                ActionWaitState::Idle => Some(now),
+                ActionWaitState::Active { next_ms } => match (next_ms, *timeout) {
+                    (Some(ms), Some(limit)) => Some(now.saturating_add(ms).min(limit)),
+                    (Some(ms), None) => Some(now.saturating_add(ms)),
+                    (None, Some(limit)) => Some(limit),
+                    (None, None) => None,
+                },
+            },
         }
     }
 }
@@ -187,6 +214,44 @@ pub(super) fn inline_action_wait(
     })
 }
 
+/// Standalone `WaitAction` / `WaitPlay` / `WaitFade` / `WaitMove` / `WaitZoom` / `WaitRotate` / `WaitShake`
+/// timeout parser matching native `0x40CBD0`–`0x40D410` -> `0x439A50`:
+/// omitted, 4-char ASCII case-insensitive `"NULL"` prefix, exact `"TRUE"`, or negative integer -> unbounded (`None`);
+/// `0` (or unrecognized non-numeric string) -> immediate return; positive integer -> bounded `Some(ms)`.
+pub(super) fn standalone_action_wait(
+    manager: u64,
+    target: &[u8],
+    mask: ActionMask,
+    timeout: Option<&[u8]>,
+) -> CommandOutcome {
+    let unbounded = match timeout {
+        None => true,
+        Some(tok) => {
+            tok.get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"NULL"))
+                || tok.eq_ignore_ascii_case(b"TRUE")
+        }
+    };
+    let timeout_ms = if unbounded {
+        None
+    } else {
+        let raw = decimal(timeout.unwrap_or_default());
+        if raw < 0 {
+            None
+        } else if raw == 0 {
+            return CommandOutcome::Continue;
+        } else {
+            Some(raw as u64)
+        }
+    };
+    CommandOutcome::Wait(WaitKind::Action {
+        manager,
+        target: target.to_vec(),
+        mask,
+        timeout_ms,
+    })
+}
+
 impl Vm {
     /// Set the monotonic host clock in milliseconds and sample active scene actions.
     pub fn advance_to(&mut self, ms: u64) -> Result<()> {
@@ -202,11 +267,12 @@ impl Vm {
 
     pub fn next_deadline(&self) -> Option<u64> {
         let scene = self.scene.as_ref()?;
+        let audio = self.host.audio();
         self.processes
             .iter()
             .filter(|p| !p.paused)
             .filter_map(|p| match &p.wait {
-                Some(Wait::Call { on, .. }) => on.deadline(self.now_ms, scene),
+                Some(Wait::Call { on, .. }) => on.deadline(self.now_ms, scene, audio),
                 _ => None,
             })
             .min()
@@ -312,14 +378,13 @@ impl Vm {
 
     pub(super) fn wake_ready(&mut self) {
         let Some(scene) = &self.scene else { return };
+        let audio = self.host.audio();
         for i in 0..self.processes.len() {
             if self.processes[i].paused {
                 continue;
             }
             let ready = match &self.processes[i].wait {
-                Some(Wait::Call { on, .. }) => on
-                    .deadline(self.now_ms, scene)
-                    .is_some_and(|end| end <= self.now_ms),
+                Some(Wait::Call { on, .. }) => on.ready(self.now_ms, scene, audio),
                 Some(Wait::Initializer(worker)) => !self.processes[*worker].initializing,
                 _ => false,
             };
@@ -336,9 +401,11 @@ impl Vm {
             }
             CommandOutcome::Wait(kind) => {
                 let on = Wake::from_wait_kind(self.now_ms, kind);
-                let keep_waiting = on
-                    .deadline(self.now_ms, self.scene.as_ref().unwrap())
-                    .is_none_or(|t| t > self.now_ms);
+                let keep_waiting = !on.ready(
+                    self.now_ms,
+                    self.scene.as_ref().unwrap(),
+                    self.host.audio(),
+                );
                 let process = &mut self.processes[self.running];
                 if keep_waiting {
                     process.wait = Some(Wait::Call { resume, on });
@@ -347,7 +414,8 @@ impl Vm {
                 }
             }
             CommandOutcome::LoadSave { slot, delete_after } => {
-                bail!("LoadSave(slot={slot}, delete_after={delete_after}) is pending");
+                self.load_save(slot, delete_after)?;
+                self.restored_during_step = true;
             }
             CommandOutcome::Reset => {
                 self.host.on_request(HostRequest::Reset);
@@ -363,7 +431,11 @@ impl Vm {
 
     fn halt(&mut self) {
         for process in &mut self.processes {
+            let oid = process.object_id;
             process.stop();
+            if let (Some(id), Some(scene)) = (oid, &mut self.scene) {
+                scene.set_process_active(id, false);
+            }
         }
         if let Some(scene) = &mut self.scene {
             scene.clear_inactive_focus(&[]);
@@ -411,6 +483,7 @@ impl Vm {
                             cleared_wait = true;
                         }
                     }
+                    let initializing = worker.initializing;
                     let i = if let Some(i) = self
                         .processes
                         .iter()
@@ -424,6 +497,9 @@ impl Vm {
                         self.processes.push(worker);
                         self.processes.len() - 1
                     };
+                    if let Some(scene) = &mut self.scene {
+                        scene.set_process_active(id, initializing);
+                    }
                     if self.processes[i].initializing
                         && self.running != i
                         && !self.processes[self.running].stack.is_empty()
@@ -446,11 +522,17 @@ impl Vm {
                     p.initializing = false;
                     p.paused = false;
                     p.wait = None;
+                    if let Some(scene) = &mut self.scene {
+                        scene.set_process_active(id, true);
+                    }
                     cleared_wait = true;
                 }
                 ProcessEvent::Stop { id } => {
                     if let Some(i) = self.worker(id) {
                         self.processes[i].stop();
+                        if let Some(scene) = &mut self.scene {
+                            scene.set_process_active(id, false);
+                        }
                         cleared_wait = true;
                     }
                 }
@@ -483,9 +565,13 @@ impl Vm {
     }
 
     fn retire_worker(&mut self, i: usize) {
+        let oid = self.processes[i].object_id;
         self.processes[i].stop();
         self.processes[i].object_id = None;
         self.processes[i].prefix = None;
+        if let (Some(id), Some(scene)) = (oid, &mut self.scene) {
+            scene.set_process_active(id, false);
+        }
         for parent in &mut self.processes {
             if matches!(parent.wait, Some(Wait::Initializer(child)) if child == i) {
                 parent.wait = None;

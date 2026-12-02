@@ -135,6 +135,7 @@ impl Scene {
                     has_alpha,
                     opacity: node.opacity,
                     mode: node.mode,
+                    smoothing: node.smoothing,
                 })
             })
             .collect()
@@ -145,19 +146,31 @@ fn image_surface(image: &ImageSurface) -> Surface<'_> {
     Surface::from_image(image)
 }
 
-fn placement(n: &Node, w: i32, h: i32) -> Rect {
+pub(crate) fn placement(n: &Node, w: i32, h: i32) -> Rect {
     let scaled = |size: i32, zoom: i32| {
         (i64::from(size) * i64::from(zoom) / 1000).clamp(0, u32::MAX as i64) as u32
     };
     let width = scaled(w, n.zoom[0]);
     let height = scaled(h, n.zoom[1]);
-    let origin = |pos: i32, src: i32, dst: u32| {
-        (i64::from(pos) + (i64::from(src) - i64::from(dst)) / 2)
-            .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    let (x, y) = match n.pivot {
+        Some((px, py)) => {
+            let origin = |pos: i32, pivot: i32, zoom: i32| {
+                (i64::from(pos) + i64::from(pivot) - i64::from(pivot) * i64::from(zoom) / 1000)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            };
+            (origin(n.x, px, n.zoom[0]), origin(n.y, py, n.zoom[1]))
+        }
+        None => {
+            let origin = |pos: i32, src: i32, dst: u32| {
+                (i64::from(pos) + (i64::from(src) - i64::from(dst)) / 2)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+            };
+            (origin(n.x, w, width), origin(n.y, h, height))
+        }
     };
     Rect {
-        x: origin(n.x, w, width),
-        y: origin(n.y, h, height),
+        x,
+        y,
         width,
         height,
     }
