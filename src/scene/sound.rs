@@ -38,6 +38,7 @@ impl Sound {
     }
 
     pub(super) fn set_volume(&mut self, now: u64, duration: i32, volume: i32, ease: Ease) -> bool {
+        let volume = volume.clamp(0, 1000);
         self.volume_action = Tween::changing(now, duration, [self.volume], [volume], ease);
         if self.volume_action.is_none() {
             self.volume = volume;

@@ -1,7 +1,7 @@
 mod call;
 mod expression;
 mod index;
-mod source;
+pub(crate) mod source;
 pub mod verify;
 pub mod vm;
 

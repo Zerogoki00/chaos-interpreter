@@ -382,8 +382,29 @@ impl<'s, 'v, 'c> Parser<'s, 'v, 'c> {
             ensure!(self.eat(b")"), "unclosed Integer argument");
             return Ok(Some(Value::Number(value.trunc())));
         }
-        if self.rest.starts_with(b"String(") {
-            bail!("expression intrinsic String is pending");
+        if self.eat(b"String(") {
+            let arg_start = self.rest;
+            let first = self.logical()?;
+            let result = if self.eat(b",") {
+                let second = self.logical()?;
+                ensure!(self.eat(b")"), "unclosed String argument");
+                format_string_intrinsic(&first.token(), &second)
+            } else {
+                let arg_end = arg_start.len() - self.rest.len();
+                ensure!(self.eat(b")"), "unclosed String argument");
+                let formatted = first.token();
+                // Native `0x42F6D7`: if a numeric variable was passed directly by name,
+                // retag it as Text in place (transactionally via `self.writes`).
+                let arg_slice = &arg_start[..arg_end];
+                if matches!(first, Value::Number(_)) && variable(arg_slice) {
+                    let (tok, tail) = split_token(arg_slice);
+                    if tail.is_empty() && tok.len() > 1 {
+                        self.writes.push((tok, Value::Text(formatted.clone())));
+                    }
+                }
+                formatted
+            };
+            return Ok(Some(Value::Text(result)));
         }
         if self.eat(b"Time(") {
             ensure!(self.eat(b")"), "unclosed Time argument");
@@ -666,6 +687,70 @@ fn boolean(b: bool) -> Value {
     Value::Number(if b { 1.0 } else { 0.0 })
 }
 
+/// Format a 2-argument `String(fmt, val)` call supporting `%d`, `%0Nd`, `%Nd`, `%s`, and `%%`.
+fn format_string_intrinsic(fmt: &[u8], value: &Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(fmt.len() + 16);
+    let mut p = 0;
+    let mut substituted = false;
+    while p < fmt.len() {
+        if fmt[p] == b'%' && !substituted {
+            if fmt.get(p + 1) == Some(&b'%') {
+                out.push(b'%');
+                p += 2;
+                continue;
+            }
+            let mut q = p + 1;
+            let zero_pad = if fmt.get(q) == Some(&b'0') {
+                q += 1;
+                true
+            } else {
+                false
+            };
+            let w_start = q;
+            while fmt.get(q).is_some_and(u8::is_ascii_digit) {
+                q += 1;
+            }
+            let pad_width: usize = std::str::from_utf8(&fmt[w_start..q])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            match fmt.get(q) {
+                Some(b'd' | b'i') => {
+                    let n = match value {
+                        Value::Number(v) => *v as i32,
+                        Value::Text(bytes) => std::str::from_utf8(bytes)
+                            .ok()
+                            .and_then(|s| s.trim().parse::<i32>().ok())
+                            .unwrap_or(0),
+                    };
+                    let formatted = if zero_pad && pad_width > 0 {
+                        format!("{n:0pad_width$}")
+                    } else if pad_width > 0 {
+                        format!("{n:pad_width$}")
+                    } else {
+                        format!("{n}")
+                    };
+                    out.extend_from_slice(formatted.as_bytes());
+                    substituted = true;
+                    p = q + 1;
+                    continue;
+                }
+                Some(b's') => {
+                    out.extend_from_slice(&value.token());
+                    substituted = true;
+                    p = q + 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let len = width(fmt, p);
+        out.extend_from_slice(&fmt[p..p + len]);
+        p += len;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,11 +781,28 @@ mod tests {
             (b"$x=BacklogLine()", "BacklogLine"),
             (b"$x=ExistSave(1)", "ExistSave"),
             (b"$x=ReadFile(\"f\")", "ReadFile"),
-            (b"$x=String(\"%d\",1)", "String"),
         ] {
             let err = assign(expr, &mut vars, &ctx).unwrap_err().to_string();
             assert_eq!(err, format!("expression intrinsic {name} is pending"));
         }
+    }
+
+    #[test]
+    fn string_intrinsic_formats_numbers_retags_variable_and_supports_format_spec() -> Result<()> {
+        let mut vars = Variables::default();
+        let ctx = PendingEvalContext;
+        vars.set(b"$no", Value::Number(7.9))?;
+        let (_, padded, _) = assign(b"$out=\"0\"+String($no)", &mut vars, &ctx)?;
+        assert_eq!(padded, Value::Text(b"07".to_vec()));
+        // Native 0x42F6D7 retags the numeric variable argument to Text in place.
+        assert_eq!(vars.get(b"$no"), Some(&Value::Text(b"7".to_vec())));
+
+        let (_, expr_val, _) = assign(b"$neg=String(-42.8)", &mut vars, &ctx)?;
+        assert_eq!(expr_val, Value::Text(b"-42".to_vec()));
+
+        let (_, fmt_val, _) = assign(b"$fmt=String(\"@icon%02d\",5)", &mut vars, &ctx)?;
+        assert_eq!(fmt_val, Value::Text(b"@icon05".to_vec()));
+        Ok(())
     }
 
     #[test]

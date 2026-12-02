@@ -10,16 +10,18 @@
 //! running VM, preserving live `#` common variables and leaving the VM untouched on any error.
 
 use crate::backlog::{Backlog, BacklogEntry, MAX_WORD_IN_ROW};
+use crate::font::{allocate_text_surface, FontStyle};
 use crate::image::{decode_image, ImageSurface};
 use crate::movie::MovieDecoder;
 use crate::render::BlendMode;
 use crate::scene::{
-    ActionMask, ColorRect, Ease, Font, FontGlyph, Kind as SceneKind, LoadedImage, ManagerIndex,
-    Movie, MovieClock, Node, Object, ObjectId, Scene, SolidSurface, Texture, TextureSource,
-    Transition, Tween, Window, CHOICE_STATES,
+    text::layout_text, ActionMask, ActiveTextIcon, ColorRect, Ease, Font, FontGlyph,
+    Kind as SceneKind, LoadedImage, ManagerIndex, Movie, MovieClock, Node, Object, ObjectId, Scene,
+    SolidSurface, Text, TextSource, TextVoice, Texture, TextureSource, Transition, Tween, Window,
+    CHOICE_STATES,
 };
 use crate::script::vm::{
-    Activation, Chapter, Process, Selection, Value, Variables, Vm, Wait, Wake,
+    Activation, Chapter, Process, ReadTextMap, Selection, Value, Variables, Vm, Wait, Wake,
 };
 use crate::script::FrameId;
 use crate::sound::{find_asset, AudioBackend, Category, Playback};
@@ -157,6 +159,13 @@ impl CommonSnapshot {
 }
 
 /// Complete portable snapshot of a running NSS VM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedReadTextEntry {
+    pub file: GuestBytes,
+    pub file_len: usize,
+    pub spans: Vec<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub schema_version: u32,
@@ -165,6 +174,8 @@ pub struct Snapshot {
     pub backlog: SavedBacklog,
     pub vm: SavedVm,
     pub scene: Option<SavedScene>,
+    #[serde(default)]
+    pub read_text: Vec<SavedReadTextEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -283,6 +294,7 @@ pub enum SavedWake {
         mask_bits: u16,
         timeout_ms: Option<u64>,
     },
+    Movie,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +309,8 @@ pub enum SavedWait {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedProcess {
     pub object_id: Option<u64>,
+    #[serde(default)]
+    pub inline_owner: Option<u64>,
     pub prefix: Option<GuestBytes>,
     pub chapter_instance: u64,
     pub entry_slot: usize,
@@ -478,7 +492,7 @@ impl From<Category> for SavedCategory {
             Category::Bgm => Self::Bgm,
             Category::Se => Self::Se,
             Category::Voice => Self::Voice,
-            Category::Silent => Self::Silent,
+            Category::Silent | Category::Movie => Self::Silent,
         }
     }
 }
@@ -532,6 +546,8 @@ pub struct SavedNode {
     pub alias: Option<GuestBytes>,
     pub locked: bool,
     pub disused: bool,
+    #[serde(default)]
+    pub hideable: bool,
     pub priority: i32,
     pub x: i32,
     pub y: i32,
@@ -589,6 +605,96 @@ impl From<SavedMovieClock> for MovieClock {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedFontStyle {
+    pub face: GuestBytes,
+    pub size: i32,
+    pub weight: i32,
+    pub fill_rgb: u32,
+    pub outline_rgb: u32,
+    pub direction: u32,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strikeout: bool,
+}
+
+impl From<&FontStyle> for SavedFontStyle {
+    fn from(s: &FontStyle) -> Self {
+        Self {
+            face: GuestBytes(s.face.clone()),
+            size: s.size,
+            weight: s.weight,
+            fill_rgb: s.fill_rgb,
+            outline_rgb: s.outline_rgb,
+            direction: s.direction,
+            italic: s.italic,
+            underline: s.underline,
+            strikeout: s.strikeout,
+        }
+    }
+}
+
+impl From<&SavedFontStyle> for FontStyle {
+    fn from(s: &SavedFontStyle) -> Self {
+        Self {
+            face: s.face.0.clone(),
+            size: s.size.max(1),
+            weight: s.weight,
+            fill_rgb: s.fill_rgb & 0x00FF_FFFF,
+            outline_rgb: s.outline_rgb & 0x00FF_FFFF,
+            direction: s.direction,
+            italic: s.italic,
+            underline: s.underline,
+            strikeout: s.strikeout,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTextVoice {
+    pub name: GuestBytes,
+    pub class: GuestBytes,
+    pub src: GuestBytes,
+    pub should_play: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum SavedTextSource {
+    LoadText {
+        frame_name: GuestBytes,
+        box_name: GuestBytes,
+        text_id: GuestBytes,
+        raw_bytes: GuestBytes,
+        file_base_offset: usize,
+        box_w: i32,
+        box_h: i32,
+        x_spacing: i32,
+        y_spacing: i32,
+        initial_style: SavedFontStyle,
+    },
+    CreateText {
+        raw_bytes: GuestBytes,
+        box_w: i32,
+        box_h: i32,
+        auto_w: bool,
+        auto_h: bool,
+        initial_style: SavedFontStyle,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTextIcon {
+    pub owner: u64,
+    pub kind: u8,
+    pub x: i32,
+    pub y: i32,
+    pub started_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedFontGlyph {
     pub code: u16,
     pub handle: u64,
@@ -641,6 +747,29 @@ pub enum SavedObjectPayload {
         weight: i32,
         direction: u32,
         glyphs: Vec<SavedFontGlyph>,
+    },
+    Text {
+        source: SavedTextSource,
+        slot_index: usize,
+        waiting_state: u8,
+        active_inline: Option<usize>,
+        pending_wait_ms: u64,
+        interval_override_ms: i32,
+        last_tick_ms: u64,
+        revealed_chars: u32,
+        log_enabled: bool,
+        icon_enabled: bool,
+        push_text: bool,
+        finished: bool,
+        active_voice: Option<SavedTextVoice>,
+        #[serde(default)]
+        voice_playing: bool,
+        #[serde(default)]
+        voice_position_ms: u64,
+        #[serde(default)]
+        slot_read_checked: bool,
+        #[serde(default)]
+        slot_header_applied: bool,
     },
     Image {
         source: SavedImageSource,
@@ -696,6 +825,10 @@ pub struct SavedScene {
     pub links: Vec<SavedLink>,
     pub transitions: Vec<SavedTransition>,
     pub objects: Vec<SavedObject>,
+    #[serde(default)]
+    pub active_font: Option<SavedFontStyle>,
+    #[serde(default)]
+    pub text_icon: Option<SavedTextIcon>,
 }
 
 impl Snapshot {
@@ -767,6 +900,7 @@ impl Snapshot {
             let wait = process.wait.as_ref().map(capture_wait);
             processes.push(SavedProcess {
                 object_id: process.object_id.map(|id| id.0),
+                inline_owner: process.inline_owner.map(|id| id.0),
                 prefix: process.prefix.as_deref().map(GuestBytes::from),
                 chapter_instance: process.chapter.instance,
                 entry_slot,
@@ -849,6 +983,17 @@ impl Snapshot {
             .map(|scene| capture_scene(scene, vm.host.audio()))
             .transpose()?;
 
+        let read_text = vm
+            .read_text
+            .to_spans()
+            .into_iter()
+            .map(|(file, file_len, spans)| SavedReadTextEntry {
+                file: GuestBytes(file),
+                file_len,
+                spans,
+            })
+            .collect();
+
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             guest_time_ms: vm.now_ms,
@@ -865,6 +1010,7 @@ impl Snapshot {
                 needs_present_process_sync: vm.needs_present_process_sync,
             },
             scene,
+            read_text,
         })
     }
 
@@ -999,6 +1145,18 @@ impl Snapshot {
                 ensure!(
                     matches!(scene.objects.get(&oid), Some(Object::Process { .. })),
                     "snapshot worker {proc_idx} object_id {raw_oid} does not reference a Process object"
+                );
+            }
+            if let Some(raw_owner) = saved.inline_owner {
+                let owner = ObjectId(raw_owner);
+                let scene = restored_scene.as_ref().with_context(|| {
+                    format!(
+                        "snapshot inline worker {proc_idx} references Text {raw_owner} without a scene"
+                    )
+                })?;
+                ensure!(
+                    matches!(scene.objects.get(&owner), Some(Object::Text(_))),
+                    "snapshot inline worker {proc_idx} owner {raw_owner} does not reference a Text object"
                 );
             }
         }
@@ -1151,6 +1309,7 @@ impl Snapshot {
             };
             processes.push(Process {
                 object_id: saved.object_id.map(ObjectId),
+                inline_owner: saved.inline_owner.map(ObjectId),
                 prefix: saved.prefix.as_ref().map(|p| Rc::from(p.0.as_slice())),
                 entry,
                 chapter,
@@ -1172,16 +1331,15 @@ impl Snapshot {
         }
 
         // 6. Reconstruct Backlog.
-        let backlog = Backlog {
-            word_in_row: self.backlog.word_in_row,
-            code_units: self.backlog.code_units.clone(),
-            current_col: self.backlog.current_col,
-            rows: self.backlog.rows,
-            lines: self.backlog.lines,
-            enabled: self.backlog.enabled,
-            dirty: self.backlog.dirty,
-            entries: self
-                .backlog
+        let backlog = Backlog::from_restored(
+            self.backlog.word_in_row,
+            self.backlog.code_units.clone(),
+            self.backlog.current_col,
+            self.backlog.rows,
+            self.backlog.lines,
+            self.backlog.enabled,
+            self.backlog.dirty,
+            self.backlog
                 .entries
                 .iter()
                 .map(|e| BacklogEntry {
@@ -1190,7 +1348,7 @@ impl Snapshot {
                     voice_class: e.voice_class.as_ref().map(|v| v.0.clone()),
                 })
                 .collect(),
-        };
+        );
 
         // 7. Transactionally sync audio BEFORE mutating any VM fields: if syncing the restored
         //    scene fails, restore the old scene's audio (including live positions and clock)
@@ -1218,6 +1376,13 @@ impl Snapshot {
         vm.pointer_position = self.vm.pointer_position;
         vm.scene = restored_scene;
         vm.backlog = backlog;
+        vm.read_text = ReadTextMap::from_spans(
+            &self
+                .read_text
+                .iter()
+                .map(|e| (e.file.0.clone(), e.file_len, e.spans.clone()))
+                .collect::<Vec<_>>(),
+        );
         vm.needs_present_process_sync = self.vm.needs_present_process_sync;
         vm.variables.replace_scenario_map(restored_scenario);
         vm.variables.set_random_seed(self.variables.random_seed);
@@ -1249,6 +1414,7 @@ fn capture_wait(wait: &Wait) -> SavedWait {
                     mask_bits: mask.bits(),
                     timeout_ms: *timeout,
                 },
+                Wake::Movie => SavedWake::Movie,
             },
         },
         Wait::Initializer(worker) => SavedWait::Initializer { worker: *worker },
@@ -1278,6 +1444,7 @@ fn restore_wake(wake: &SavedWake) -> Wake {
             mask: ActionMask::from_bits(*mask_bits),
             timeout: *timeout_ms,
         },
+        SavedWake::Movie => Wake::Movie,
     }
 }
 
@@ -1360,6 +1527,7 @@ fn capture_node(node: &Node) -> SavedNode {
         alias: node.alias.clone().map(GuestBytes),
         locked: node.locked,
         disused: node.disused,
+        hideable: node.hideable,
         priority: node.priority,
         x: node.x,
         y: node.y,
@@ -1385,6 +1553,7 @@ fn restore_node(saved: &SavedNode, kind: SceneKind, now: u64) -> Result<Node> {
         alias: saved.alias.as_ref().map(|a| a.0.clone()),
         locked: saved.locked,
         disused: saved.disused,
+        hideable: saved.hideable,
         priority: saved.priority,
         x: saved.x,
         y: saved.y,
@@ -1561,6 +1730,77 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                     })
                     .collect(),
             },
+            Object::Text(t) => {
+                let (voice_playing, voice_position_ms) = if t.voice_audio_active {
+                    audio.playback_state(t.sound_id())
+                } else {
+                    (false, 0)
+                };
+                let source = match &t.source {
+                    TextSource::LoadText {
+                        frame_name,
+                        box_name,
+                        text_id,
+                        raw_bytes,
+                        file_base_offset,
+                        box_w,
+                        box_h,
+                        x_spacing,
+                        y_spacing,
+                        initial_style,
+                    } => SavedTextSource::LoadText {
+                        frame_name: GuestBytes(frame_name.clone()),
+                        box_name: GuestBytes(box_name.clone()),
+                        text_id: GuestBytes(text_id.clone()),
+                        raw_bytes: GuestBytes(raw_bytes.clone()),
+                        file_base_offset: *file_base_offset,
+                        box_w: *box_w,
+                        box_h: *box_h,
+                        x_spacing: *x_spacing,
+                        y_spacing: *y_spacing,
+                        initial_style: SavedFontStyle::from(initial_style),
+                    },
+                    TextSource::CreateText {
+                        raw_bytes,
+                        box_w,
+                        box_h,
+                        auto_w,
+                        auto_h,
+                        initial_style,
+                    } => SavedTextSource::CreateText {
+                        raw_bytes: GuestBytes(raw_bytes.clone()),
+                        box_w: *box_w,
+                        box_h: *box_h,
+                        auto_w: *auto_w,
+                        auto_h: *auto_h,
+                        initial_style: SavedFontStyle::from(initial_style),
+                    },
+                };
+                SavedObjectPayload::Text {
+                    source,
+                    slot_index: t.slot_index,
+                    waiting_state: t.waiting_state,
+                    active_inline: t.active_inline,
+                    pending_wait_ms: t.pending_wait_ms,
+                    interval_override_ms: t.interval_override_ms,
+                    last_tick_ms: t.last_tick_ms,
+                    revealed_chars: t.revealed_chars,
+                    log_enabled: t.log_enabled,
+                    icon_enabled: t.icon_enabled,
+                    push_text: t.push_text,
+                    finished: t.finished,
+                    active_voice: t.active_voice.as_ref().map(|v| SavedTextVoice {
+                        name: GuestBytes(v.name.clone()),
+                        class: GuestBytes(v.class.clone()),
+                        src: GuestBytes(v.src.clone()),
+                        should_play: v.should_play,
+                    }),
+                    voice_playing,
+                    voice_position_ms,
+                    slot_read_checked: t.slot_read_checked,
+                    slot_header_applied: t.slot_header_applied,
+                }
+            }
             Object::Image { image, .. } => SavedObjectPayload::Image {
                 source: capture_image_source(
                     &image.source,
@@ -1631,10 +1871,19 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
         links,
         transitions,
         objects,
+        active_font: Some(SavedFontStyle::from(&scene.active_font)),
+        text_icon: scene.text_icon.map(|ic| SavedTextIcon {
+            owner: ic.owner.0,
+            kind: ic.kind,
+            x: ic.x,
+            y: ic.y,
+            started_at: ic.started_at,
+        }),
     })
 }
 
 fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene> {
+    let mut scene = Scene::new(Arc::clone(&vfs));
     let mut objects = BTreeMap::new();
     let mut managers: HashMap<u64, ManagerIndex> = HashMap::new();
     let mut max_order = saved.last_order;
@@ -1795,6 +2044,145 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     direction: *direction,
                     glyphs: restored_glyphs,
                 })
+            }
+            SavedObjectPayload::Text {
+                source,
+                slot_index,
+                waiting_state,
+                active_inline,
+                pending_wait_ms,
+                interval_override_ms,
+                last_tick_ms,
+                revealed_chars,
+                log_enabled,
+                icon_enabled,
+                push_text,
+                finished,
+                active_voice,
+                voice_playing,
+                voice_position_ms,
+                slot_read_checked,
+                slot_header_applied,
+            } => {
+                let (restored_source, layout, surf_w, surf_h) = match source {
+                    SavedTextSource::LoadText {
+                        frame_name,
+                        box_name,
+                        text_id,
+                        raw_bytes,
+                        file_base_offset,
+                        box_w,
+                        box_h,
+                        x_spacing,
+                        y_spacing,
+                        initial_style,
+                    } => {
+                        let style = FontStyle::from(initial_style);
+                        let layout = layout_text(
+                            &raw_bytes.0,
+                            *file_base_offset,
+                            *box_w,
+                            *box_h,
+                            *x_spacing,
+                            *y_spacing,
+                            &style,
+                            true,
+                            &scene.config,
+                            &mut scene.font_engine,
+                        );
+                        let sw = (*box_w).max(layout.measured_width).max(1);
+                        let sh = (*box_h).max(layout.measured_height).max(1);
+                        (
+                            TextSource::LoadText {
+                                frame_name: frame_name.0.clone(),
+                                box_name: box_name.0.clone(),
+                                text_id: text_id.0.clone(),
+                                raw_bytes: raw_bytes.0.clone(),
+                                file_base_offset: *file_base_offset,
+                                box_w: *box_w,
+                                box_h: *box_h,
+                                x_spacing: *x_spacing,
+                                y_spacing: *y_spacing,
+                                initial_style: style,
+                            },
+                            layout,
+                            sw,
+                            sh,
+                        )
+                    }
+                    SavedTextSource::CreateText {
+                        raw_bytes,
+                        box_w,
+                        box_h,
+                        auto_w,
+                        auto_h,
+                        initial_style,
+                    } => {
+                        let style = FontStyle::from(initial_style);
+                        let layout = layout_text(
+                            &raw_bytes.0,
+                            0,
+                            if *auto_w { 0 } else { *box_w },
+                            if *auto_h { 0 } else { *box_h },
+                            scene.config.margin_line,
+                            scene.config.margin_row,
+                            &style,
+                            false,
+                            &scene.config,
+                            &mut scene.font_engine,
+                        );
+                        (
+                            TextSource::CreateText {
+                                raw_bytes: raw_bytes.0.clone(),
+                                box_w: *box_w,
+                                box_h: *box_h,
+                                auto_w: *auto_w,
+                                auto_h: *auto_h,
+                                initial_style: style,
+                            },
+                            layout,
+                            (*box_w).max(1),
+                            (*box_h).max(1),
+                        )
+                    }
+                };
+                let surface = allocate_text_surface(surf_w, surf_h)?;
+                let mut text = Text {
+                    node: restore_node(&entry.node, SceneKind::Text, saved.now)?,
+                    source: restored_source,
+                    surface,
+                    slots: layout.slots,
+                    slot_index: (*slot_index).min(crate::scene::text::MAX_TEXT_SLOTS),
+                    glyph_count: layout.glyph_count,
+                    waiting_state: *waiting_state,
+                    active_inline: *active_inline,
+                    pending_wait_ms: *pending_wait_ms,
+                    interval_override_ms: *interval_override_ms,
+                    reveal_accum_ms: 0.0,
+                    last_tick_ms: (*last_tick_ms).min(saved.now),
+                    revealed_chars: *revealed_chars,
+                    last_glyph_pos: (0, 0),
+                    log_enabled: *log_enabled,
+                    icon_enabled: *icon_enabled,
+                    push_text: *push_text,
+                    flush_requested: false,
+                    advance_requested: false,
+                    finished: *finished,
+                    active_voice: active_voice.as_ref().map(|v| TextVoice {
+                        name: v.name.0.clone(),
+                        class: v.class.0.clone(),
+                        src: v.src.0.clone(),
+                        should_play: v.should_play,
+                    }),
+                    voice_audio_active: false,
+                    restored_voice_pos_ms: *voice_position_ms,
+                    restored_voice_playing: *voice_playing,
+                    slot_read_checked: *slot_read_checked,
+                    slot_header_applied: *slot_header_applied,
+                };
+                text.slot_index = text.slot_index.min(text.slots.len());
+                text.rebuild_surface_up_to_slot();
+                Object::Text(Box::new(text))
             }
             SavedObjectPayload::Image { source } => {
                 let image = restore_image_source(source, &vfs)?;
@@ -1990,7 +2378,6 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
         );
     }
 
-    let mut scene = Scene::new(vfs);
     scene.objects = objects;
     scene.managers = managers;
     scene.last_order = max_order;
@@ -1999,6 +2386,21 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
     scene.focus = focus;
     scene.links = links;
     scene.transitions = transitions;
+    if let Some(font) = &saved.active_font {
+        scene.active_font = FontStyle::from(font);
+    }
+    if let Some(ic) = saved.text_icon {
+        let owner = ObjectId(ic.owner);
+        if matches!(scene.objects.get(&owner), Some(Object::Text(_))) {
+            scene.text_icon = Some(ActiveTextIcon {
+                owner,
+                kind: ic.kind,
+                x: ic.x,
+                y: ic.y,
+                started_at: ic.started_at,
+            });
+        }
+    }
     Ok(scene)
 }
 

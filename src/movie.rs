@@ -1,12 +1,40 @@
 use crate::image::ImageSurface;
 use anyhow::{ensure, Context, Result};
-use ffmpeg::format::{context::StreamIo, Pixel};
+use ffmpeg::format::{context::StreamIo, Pixel, Sample};
 use ffmpeg::software::scaling::{context::Context as Scaler, flag::Flags};
-use ffmpeg::{decoder, format, frame::Video, media, Packet, Rational, Rescale};
+use ffmpeg::{decoder, format, frame::Audio, frame::Video, media, Packet, Rational, Rescale};
 use ffmpeg_next as ffmpeg;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+pub(crate) fn init_ffmpeg() -> Result<()> {
+    static INIT: OnceLock<Result<(), ffmpeg::Error>> = OnceLock::new();
+    (*INIT.get_or_init(ffmpeg::init))?;
+    Ok(())
+}
+
+fn open_container(path: &Path) -> Result<format::context::Input> {
+    let io = StreamIo::from_read_seek(File::open(path)?)?;
+    // The game supplies a single loose file. Probe the two installed container
+    // families and the lossless NUT replay format. All bytes come from our AVIO
+    // handle, so a demuxer has no URL protocol for opening additional inputs.
+    let mut options = ffmpeg::Dictionary::new();
+    options.set("format_whitelist", "mpeg,avi,nut");
+    options.set("protocol_whitelist", "");
+    format::input_from_stream(io, None, Some(options)).map_err(|error| {
+        if error
+            == (ffmpeg::Error::Other {
+                errno: ffmpeg::error::EINVAL,
+            })
+        {
+            // avformat_open_input uses EINVAL for a format outside its whitelist.
+            ffmpeg::Error::InvalidData.into()
+        } else {
+            error.into()
+        }
+    })
+}
 
 /// The displayed movie surface and one decoded picture of lookahead. Times passed by
 /// the scene are measured from playback start, independent of host time or presentation.
@@ -25,8 +53,7 @@ pub struct MovieDecoder {
 impl MovieDecoder {
     /// An unrecognized or empty movie cannot create a native scene object.
     pub fn open(path: &Path, packed_alpha: bool) -> Result<Option<Self>> {
-        static INIT: OnceLock<Result<(), ffmpeg::Error>> = OnceLock::new();
-        (*INIT.get_or_init(ffmpeg::init))?;
+        init_ffmpeg()?;
         match Self::open_video(path, packed_alpha) {
             Err(error)
                 if matches!(
@@ -154,6 +181,20 @@ impl MovieDecoder {
         Ok(())
     }
 
+    /// Advance a non-looping foreground `MoviePlay` stream. When a deterministic headless jump
+    /// steps directly to or past the container's declared duration, finishes immediately without
+    /// decoding discarded intermediate frames.
+    pub fn sample_foreground(&mut self, elapsed_ms: u64) -> Result<()> {
+        if self
+            .duration_ms()
+            .is_some_and(|dur| dur > 0 && elapsed_ms >= dur)
+        {
+            self.finished = true;
+            return Ok(());
+        }
+        self.sample(elapsed_ms, false)
+    }
+
     pub fn sample(&mut self, elapsed_ms: u64, looping: bool) -> Result<()> {
         let Rational(num, den) = self.reader.time_base;
         let elapsed = u128::from(elapsed_ms) * den as u128 / (num as u128 * 1000);
@@ -210,25 +251,7 @@ struct VideoReader {
 
 impl VideoReader {
     fn open(path: &Path) -> Result<Self> {
-        let io = StreamIo::from_read_seek(File::open(path)?)?;
-        // The game supplies a single loose file. Probe the two installed container
-        // families and the lossless NUT replay format. All bytes come from our AVIO
-        // handle, so a demuxer has no URL protocol for opening additional inputs.
-        let mut options = ffmpeg::Dictionary::new();
-        options.set("format_whitelist", "mpeg,avi,nut");
-        options.set("protocol_whitelist", "");
-        let input = format::input_from_stream(io, None, Some(options)).map_err(|error| {
-            if error
-                == (ffmpeg::Error::Other {
-                    errno: ffmpeg::error::EINVAL,
-                })
-            {
-                // avformat_open_input uses EINVAL for a format outside its whitelist.
-                ffmpeg::Error::InvalidData
-            } else {
-                error
-            }
-        })?;
+        let input = open_container(path)?;
         let stream = input
             .streams()
             .best(media::Type::Video)
@@ -255,6 +278,10 @@ impl VideoReader {
             let dur = stream.duration();
             if dur > 0 {
                 let ms = u128::from(dur as u64) * time_base.0 as u128 * 1000 / time_base.1 as u128;
+                Some(u64::try_from(ms).unwrap_or(u64::MAX))
+            } else if input.duration() > 0 {
+                let ms = u128::from(input.duration() as u64) * 1000
+                    / u128::from(ffmpeg::ffi::AV_TIME_BASE as u64);
                 Some(u64::try_from(ms).unwrap_or(u64::MAX))
             } else {
                 None
@@ -389,6 +416,354 @@ fn copy_packed_row(colors: &[u8], mask: &[u8], dst: &mut [u8]) {
         .zip(mask[pairs * 6..].as_chunks::<3>().0)
     {
         *pixel = [color[0], color[1], color[2], alpha[1]];
+    }
+}
+
+/// Streaming audio decoder for the audio track embedded inside a movie container (MPEG-PS MP2
+/// or AVI PCM), converting decoded FFmpeg audio frames directly to stereo `i16` for [`crate::sound::SoftwareAudio`].
+pub struct MovieAudioDecoder {
+    input: format::context::Input,
+    audio: decoder::Audio,
+    stream: usize,
+    sample_rate: u32,
+    channels: u16,
+    total_frames: u64,
+    pending: Vec<[i16; 2]>,
+    pending_pos: usize,
+    draining: bool,
+    eof: bool,
+}
+
+impl MovieAudioDecoder {
+    /// Open the primary audio stream of a movie file, returning `Ok(None)` if the file is
+    /// unrecognized or contains no audio stream.
+    pub fn open(path: &Path) -> Result<Option<Self>> {
+        init_ffmpeg()?;
+        match Self::open_audio(path) {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ffmpeg::Error>(),
+                    Some(
+                        ffmpeg::Error::InvalidData
+                            | ffmpeg::Error::Eof
+                            | ffmpeg::Error::StreamNotFound
+                            | ffmpeg::Error::DecoderNotFound
+                            | ffmpeg::Error::DemuxerNotFound
+                    )
+                ) =>
+            {
+                Ok(None)
+            }
+            result => result
+                .map(Some)
+                .with_context(|| format!("opening movie audio {}", path.display())),
+        }
+    }
+
+    fn open_audio(path: &Path) -> Result<Self> {
+        let input = open_container(path)?;
+        let stream = input
+            .streams()
+            .best(media::Type::Audio)
+            .ok_or(ffmpeg::Error::StreamNotFound)?;
+        let stream_index = stream.index();
+        let time_base = stream.time_base();
+        let stream_dur = stream.duration();
+        let container_dur = input.duration();
+        let mut codec =
+            ffmpeg::codec::context::Context::from_parameters(stream.parameters())?.decoder();
+        if time_base.0 > 0 && time_base.1 > 0 {
+            codec.set_packet_time_base(time_base);
+        }
+        let audio = codec.audio()?;
+        let sample_rate = audio.rate();
+        ensure!(sample_rate > 0, "invalid movie audio sample rate");
+        let channels = audio.channels().clamp(1, 2);
+
+        let total_frames = if stream_dur > 0 && time_base.0 > 0 && time_base.1 > 0 {
+            let frames = u128::from(stream_dur as u64)
+                * u128::from(time_base.0 as u64)
+                * u128::from(sample_rate)
+                / u128::from(time_base.1 as u64);
+            u64::try_from(frames).unwrap_or(u64::MAX / 2).max(1)
+        } else if container_dur > 0 {
+            let frames = u128::from(container_dur as u64) * u128::from(sample_rate)
+                / u128::from(ffmpeg::ffi::AV_TIME_BASE as u64);
+            u64::try_from(frames).unwrap_or(u64::MAX / 2).max(1)
+        } else {
+            u64::MAX / 2
+        };
+
+        Ok(Self {
+            input,
+            audio,
+            stream: stream_index,
+            sample_rate,
+            channels,
+            total_frames,
+            pending: Vec::new(),
+            pending_pos: 0,
+            draining: false,
+            eof: false,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    pub fn seek_frame(&mut self, frame: u64) -> Result<()> {
+        let target_us = if self.sample_rate > 0 {
+            ((u128::from(frame) * u128::from(ffmpeg::ffi::AV_TIME_BASE as u64))
+                / u128::from(self.sample_rate)) as i64
+        } else {
+            0
+        };
+        let _ = self.input.seek(target_us, ..);
+        self.audio.flush();
+        self.pending.clear();
+        self.pending_pos = 0;
+        self.draining = false;
+        self.eof = false;
+        Ok(())
+    }
+
+    pub fn read_frames(&mut self, out: &mut [[i16; 2]]) -> Result<usize> {
+        let mut written = 0;
+        while written < out.len() {
+            if self.pending_pos < self.pending.len() {
+                let avail = self.pending.len() - self.pending_pos;
+                let copy = avail.min(out.len() - written);
+                out[written..written + copy]
+                    .copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + copy]);
+                self.pending_pos += copy;
+                written += copy;
+                continue;
+            }
+            if self.eof {
+                break;
+            }
+            if !self.decode_next_frame()? {
+                self.eof = true;
+                break;
+            }
+        }
+        Ok(written)
+    }
+
+    fn decode_next_frame(&mut self) -> Result<bool> {
+        let mut frame = Audio::empty();
+        loop {
+            match self.audio.receive_frame(&mut frame) {
+                Ok(()) => {
+                    self.pending.clear();
+                    self.pending_pos = 0;
+                    convert_audio_frame_to_i16(&frame, &mut self.pending);
+                    if !self.pending.is_empty() {
+                        return Ok(true);
+                    }
+                }
+                Err(ffmpeg::Error::Eof) => return Ok(false),
+                Err(ffmpeg::Error::Other {
+                    errno: ffmpeg::error::EAGAIN,
+                }) => {
+                    if self.draining {
+                        return Ok(false);
+                    }
+                    let mut packet = Packet::empty();
+                    match packet.read(&mut self.input) {
+                        Ok(()) if packet.stream() == self.stream => {
+                            let _ = self.audio.send_packet(&packet);
+                        }
+                        Ok(()) => {}
+                        Err(ffmpeg::Error::Eof) => {
+                            let _ = self.audio.send_eof();
+                            self.draining = true;
+                        }
+                        Err(e) => return Err(e).context("reading movie audio packet"),
+                    }
+                }
+                Err(e) => return Err(e).context("decoding movie audio frame"),
+            }
+        }
+    }
+}
+
+fn convert_audio_frame_to_i16(frame: &Audio, out: &mut Vec<[i16; 2]>) {
+    let samples = frame.samples();
+    let channels = usize::from(frame.channels().max(1));
+    if samples == 0 {
+        return;
+    }
+    out.reserve(samples);
+
+    let float_to_i16 = |v: f32| -> i16 { (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 };
+    let double_to_i16 = |v: f64| -> i16 { (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 };
+    let u8_to_i16 = |v: u8| -> i16 { (i16::from(v) - 128) << 8 };
+    let i32_to_i16 = |v: i32| -> i16 { (v >> 16) as i16 };
+
+    match frame.format() {
+        Sample::I16(format::sample::Type::Packed) => {
+            let bytes = frame.data(0);
+            let stride = channels * 2;
+            for i in 0..samples {
+                let off = i * stride;
+                if off + 2 > bytes.len() {
+                    break;
+                }
+                let l = i16::from_ne_bytes([bytes[off], bytes[off + 1]]);
+                let r = if channels >= 2 && off + 4 <= bytes.len() {
+                    i16::from_ne_bytes([bytes[off + 2], bytes[off + 3]])
+                } else {
+                    l
+                };
+                out.push([l, r]);
+            }
+        }
+        Sample::I16(format::sample::Type::Planar) => {
+            let p0 = frame.data(0);
+            let p1 = if channels >= 2 { frame.data(1) } else { p0 };
+            for i in 0..samples {
+                let off = i * 2;
+                if off + 2 > p0.len() || off + 2 > p1.len() {
+                    break;
+                }
+                let l = i16::from_ne_bytes([p0[off], p0[off + 1]]);
+                let r = i16::from_ne_bytes([p1[off], p1[off + 1]]);
+                out.push([l, r]);
+            }
+        }
+        Sample::F32(format::sample::Type::Packed) => {
+            let bytes = frame.data(0);
+            let stride = channels * 4;
+            for i in 0..samples {
+                let off = i * stride;
+                if off + 4 > bytes.len() {
+                    break;
+                }
+                let l = float_to_i16(f32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()));
+                let r = if channels >= 2 && off + 8 <= bytes.len() {
+                    float_to_i16(f32::from_ne_bytes(
+                        bytes[off + 4..off + 8].try_into().unwrap(),
+                    ))
+                } else {
+                    l
+                };
+                out.push([l, r]);
+            }
+        }
+        Sample::F32(format::sample::Type::Planar) => {
+            let p0 = frame.data(0);
+            let p1 = if channels >= 2 { frame.data(1) } else { p0 };
+            for i in 0..samples {
+                let off = i * 4;
+                if off + 4 > p0.len() || off + 4 > p1.len() {
+                    break;
+                }
+                let l = float_to_i16(f32::from_ne_bytes(p0[off..off + 4].try_into().unwrap()));
+                let r = float_to_i16(f32::from_ne_bytes(p1[off..off + 4].try_into().unwrap()));
+                out.push([l, r]);
+            }
+        }
+        Sample::I32(format::sample::Type::Packed) => {
+            let bytes = frame.data(0);
+            let stride = channels * 4;
+            for i in 0..samples {
+                let off = i * stride;
+                if off + 4 > bytes.len() {
+                    break;
+                }
+                let l = i32_to_i16(i32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()));
+                let r = if channels >= 2 && off + 8 <= bytes.len() {
+                    i32_to_i16(i32::from_ne_bytes(
+                        bytes[off + 4..off + 8].try_into().unwrap(),
+                    ))
+                } else {
+                    l
+                };
+                out.push([l, r]);
+            }
+        }
+        Sample::I32(format::sample::Type::Planar) => {
+            let p0 = frame.data(0);
+            let p1 = if channels >= 2 { frame.data(1) } else { p0 };
+            for i in 0..samples {
+                let off = i * 4;
+                if off + 4 > p0.len() || off + 4 > p1.len() {
+                    break;
+                }
+                let l = i32_to_i16(i32::from_ne_bytes(p0[off..off + 4].try_into().unwrap()));
+                let r = i32_to_i16(i32::from_ne_bytes(p1[off..off + 4].try_into().unwrap()));
+                out.push([l, r]);
+            }
+        }
+        Sample::U8(format::sample::Type::Packed) => {
+            let bytes = frame.data(0);
+            for i in 0..samples {
+                let off = i * channels;
+                if off >= bytes.len() {
+                    break;
+                }
+                let l = u8_to_i16(bytes[off]);
+                let r = if channels >= 2 && off + 1 < bytes.len() {
+                    u8_to_i16(bytes[off + 1])
+                } else {
+                    l
+                };
+                out.push([l, r]);
+            }
+        }
+        Sample::U8(format::sample::Type::Planar) => {
+            let p0 = frame.data(0);
+            let p1 = if channels >= 2 { frame.data(1) } else { p0 };
+            for i in 0..samples {
+                if i >= p0.len() || i >= p1.len() {
+                    break;
+                }
+                out.push([u8_to_i16(p0[i]), u8_to_i16(p1[i])]);
+            }
+        }
+        Sample::F64(format::sample::Type::Packed) => {
+            let bytes = frame.data(0);
+            let stride = channels * 8;
+            for i in 0..samples {
+                let off = i * stride;
+                if off + 8 > bytes.len() {
+                    break;
+                }
+                let l = double_to_i16(f64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap()));
+                let r = if channels >= 2 && off + 16 <= bytes.len() {
+                    double_to_i16(f64::from_ne_bytes(
+                        bytes[off + 8..off + 16].try_into().unwrap(),
+                    ))
+                } else {
+                    l
+                };
+                out.push([l, r]);
+            }
+        }
+        Sample::F64(format::sample::Type::Planar) => {
+            let p0 = frame.data(0);
+            let p1 = if channels >= 2 { frame.data(1) } else { p0 };
+            for i in 0..samples {
+                let off = i * 8;
+                if off + 8 > p0.len() || off + 8 > p1.len() {
+                    break;
+                }
+                let l = double_to_i16(f64::from_ne_bytes(p0[off..off + 8].try_into().unwrap()));
+                let r = double_to_i16(f64::from_ne_bytes(p1[off..off + 8].try_into().unwrap()));
+                out.push([l, r]);
+            }
+        }
+        _ => {}
     }
 }
 

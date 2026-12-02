@@ -33,6 +33,8 @@ pub enum WindowKey {
     Left,
     Right,
     Confirm,
+    Auto,
+    TextErase,
     Other,
 }
 
@@ -43,6 +45,8 @@ pub enum InputEvent {
     /// Primary button press. A press in a letterbox bar has no native position.
     PointerPressed(Option<(i32, i32)>),
     KeyPressed(WindowKey),
+    /// Hold/release fast-skip (Ctrl).
+    SkipHold(bool),
     Quit,
 }
 
@@ -236,6 +240,22 @@ impl GameWindow {
                     y,
                     ..
                 } if window_id == id => InputEvent::PointerPressed(self.native_point(x, y)?),
+                Event::MouseButtonDown {
+                    window_id,
+                    mouse_btn: MouseButton::Right,
+                    ..
+                } if window_id == id => InputEvent::KeyPressed(WindowKey::TextErase),
+                Event::KeyDown {
+                    window_id,
+                    keycode: Some(Keycode::LCtrl | Keycode::RCtrl),
+                    repeat: false,
+                    ..
+                } if window_id == id => InputEvent::SkipHold(true),
+                Event::KeyUp {
+                    window_id,
+                    keycode: Some(Keycode::LCtrl | Keycode::RCtrl),
+                    ..
+                } if window_id == id => InputEvent::SkipHold(false),
                 Event::KeyDown {
                     window_id,
                     keycode,
@@ -247,6 +267,8 @@ impl GameWindow {
                     Some(Keycode::Left) => WindowKey::Left,
                     Some(Keycode::Right) => WindowKey::Right,
                     Some(Keycode::Return | Keycode::KpEnter | Keycode::Space) => WindowKey::Confirm,
+                    Some(Keycode::A) => WindowKey::Auto,
+                    Some(Keycode::H) => WindowKey::TextErase,
                     _ => WindowKey::Other,
                 }),
                 _ => continue,

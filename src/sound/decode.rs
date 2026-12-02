@@ -352,6 +352,7 @@ impl StreamInfo {
 pub(crate) enum AudioDecoder {
     Vorbis(Box<VorbisStream>),
     Wav(WavStream),
+    MovieAudio(Box<crate::movie::MovieAudioDecoder>),
     Silent,
 }
 
@@ -386,10 +387,22 @@ impl AudioDecoder {
         }
     }
 
+    /// Open the embedded audio stream of a loose movie file (MPEG-PS MP2 / AVI PCM).
+    pub(crate) fn open_movie_audio(path: &std::path::Path) -> Result<Option<Self>> {
+        Ok(crate::movie::MovieAudioDecoder::open(path)?
+            .map(|decoder| Self::MovieAudio(Box::new(decoder))))
+    }
+
     pub(crate) fn info(&self) -> StreamInfo {
         match self {
             Self::Vorbis(v) => v.info,
             Self::Wav(w) => w.info,
+            Self::MovieAudio(m) => StreamInfo {
+                sample_rate: m.sample_rate(),
+                channels: m.channels(),
+                depth: SampleDepth::Pcm16,
+                total_frames: m.total_frames(),
+            },
             Self::Silent => StreamInfo {
                 sample_rate: SILENT_SAMPLE_RATE,
                 channels: 2,
@@ -407,6 +420,7 @@ impl AudioDecoder {
         match self {
             Self::Vorbis(v) => v.seek_frame(frame),
             Self::Wav(w) => w.seek_frame(frame),
+            Self::MovieAudio(m) => m.seek_frame(frame),
             Self::Silent => Ok(()),
         }
     }
@@ -420,6 +434,7 @@ impl AudioDecoder {
         match self {
             Self::Vorbis(v) => v.read_frames(out),
             Self::Wav(w) => w.read_frames(out),
+            Self::MovieAudio(m) => m.read_frames(out),
             Self::Silent => {
                 out.fill([0, 0]);
                 Ok(out.len())

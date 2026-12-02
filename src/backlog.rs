@@ -33,6 +33,7 @@ pub struct Backlog {
     pub enabled: bool,
     pub dirty: bool,
     pub entries: Vec<BacklogEntry>,
+    streaming_entry_open: bool,
 }
 
 impl Default for Backlog {
@@ -56,6 +57,7 @@ impl Backlog {
             enabled: false,
             dirty: false,
             entries: Vec::new(),
+            streaming_entry_open: false,
         }
     }
 
@@ -68,10 +70,12 @@ impl Backlog {
         self.lines = 0;
         self.enabled = false;
         self.dirty = false;
+        self.streaming_entry_open = false;
     }
 
     /// Append one `SetBacklog(text, voicePath, voiceClass)` entry (`0x40EA50` -> `0x403680`).
     pub fn push(&mut self, text: &[u8], voice_path: Option<&[u8]>, voice_class: Option<&[u8]>) {
+        self.streaming_entry_open = false;
         let voice = voice_path.filter(|path| !path.is_empty() && !is_null_prefix(path));
         if let Some(path) = voice {
             let class = voice_class.unwrap_or_default();
@@ -105,6 +109,85 @@ impl Backlog {
                 voice_path: voice.map(Vec::from),
                 voice_class: voice.map(|_| voice_class.unwrap_or_default().to_vec()),
             });
+        }
+    }
+
+    /// Append a voice header emitted by `<voice>` during dialogue reveal (`0x46BEB0` -> `0x403680`).
+    pub fn push_voice(&mut self, voice_path: &[u8], voice_class: &[u8]) {
+        if voice_path.is_empty() || is_null_prefix(voice_path) {
+            return;
+        }
+        self.code_units.push(0x0010);
+        self.code_units.push(0x0011);
+        self.code_units
+            .extend(voice_class.iter().map(|&byte| u16::from(byte)));
+        self.code_units.push(0x0011);
+        self.code_units
+            .extend(voice_path.iter().map(|&byte| u16::from(byte)));
+        self.code_units.push(0x0010);
+        self.dirty = true;
+        self.entries.push(BacklogEntry {
+            text: Vec::new(),
+            voice_path: Some(voice_path.to_vec()),
+            voice_class: Some(voice_class.to_vec()),
+        });
+        self.streaming_entry_open = true;
+    }
+
+    /// Append one revealed CP932 glyph code unit (`0x46F440` -> `0x403680`).
+    pub fn push_char(&mut self, unit: u16) {
+        self.push_code_unit(unit);
+        if unit == 0 || matches!(unit, 0x000A | 0x000D | 0x0009) {
+            self.streaming_entry_open = false;
+            return;
+        }
+        if !self.streaming_entry_open {
+            self.entries.push(BacklogEntry {
+                text: Vec::new(),
+                voice_path: None,
+                voice_class: None,
+            });
+            self.streaming_entry_open = true;
+        }
+        if let Some(entry) = self.entries.last_mut() {
+            if unit > 0xFF {
+                let [hi, lo] = unit.to_be_bytes();
+                entry.text.push(hi);
+                entry.text.push(lo);
+            } else {
+                entry.text.push(unit as u8);
+            }
+        }
+    }
+
+    /// Append a dialogue line break (`0x000A`) and close the active streaming entry.
+    pub fn push_newline(&mut self) {
+        self.push_code_unit(0x000A);
+        self.streaming_entry_open = false;
+    }
+
+    /// Reconstruct a backlog from saved fields (snapshot restore).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_restored(
+        word_in_row: usize,
+        code_units: Vec<u16>,
+        current_col: usize,
+        rows: i32,
+        lines: i32,
+        enabled: bool,
+        dirty: bool,
+        entries: Vec<BacklogEntry>,
+    ) -> Self {
+        Self {
+            word_in_row: clamp_word_in_row(word_in_row),
+            code_units,
+            current_col,
+            rows,
+            lines,
+            enabled,
+            dirty,
+            entries,
+            streaming_entry_open: false,
         }
     }
 

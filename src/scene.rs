@@ -8,10 +8,14 @@ mod movie;
 mod node;
 mod position;
 mod sound;
+pub(crate) mod text;
 mod texture;
 pub(crate) mod time;
 
-use crate::sound::{AudioBackend, Category, NullAudio, Playback, SoundId, SoundSource};
+use crate::config::SystemConfig;
+use crate::font::{FontEngine, FontStyle};
+use crate::image::ImageSurface;
+use crate::sound::{find_asset, AudioBackend, Category, NullAudio, Playback, SoundId, SoundSource};
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{ensure, Context, Result};
 pub use color::{ColorArgs, ColorRect, SolidSurface};
@@ -20,8 +24,8 @@ pub use font::{Font, FontArgs, FontGlyph};
 pub(crate) use hierarchy::Transition;
 pub use input::ProcessEvent;
 pub(crate) use input::STATES as CHOICE_STATES;
-pub use movie::Movie;
 pub(crate) use movie::MovieClock;
+pub use movie::{ForegroundMovie, Movie, FOREGROUND_MOVIE_SOUND_ID};
 pub(crate) use node::Kind;
 use node::{join, parent, path_matches, segment_matches};
 pub use node::{Node, ObjectId};
@@ -30,6 +34,9 @@ pub use sound::{Sound, Sounds};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+pub use text::{
+    ActiveTextIcon, Text, TextEvent, TextSource, TextTickParams, TextVoice, ICON_FOLLOW_GLYPH,
+};
 pub(crate) use texture::LoadedImage;
 pub use texture::{Texture, TextureArgs, TextureSource};
 pub use time::ActionMask;
@@ -115,6 +122,7 @@ pub(crate) enum Object {
     Movie(Box<Movie>),
     Sound(Sound),
     Font(Font),
+    Text(Box<Text>),
     Image {
         node: Node,
         image: LoadedImage,
@@ -145,6 +153,7 @@ impl Object {
             Self::Movie(m) => &m.node,
             Self::Sound(s) => &s.node,
             Self::Font(f) => &f.node,
+            Self::Text(t) => &t.node,
             Self::Window(w) => &w.node,
             Self::Image { node, .. }
             | Self::Mask { node, .. }
@@ -161,6 +170,7 @@ impl Object {
             Self::Movie(m) => &mut m.node,
             Self::Sound(s) => &mut s.node,
             Self::Font(f) => &mut f.node,
+            Self::Text(t) => &mut t.node,
             Self::Window(w) => &mut w.node,
             Self::Image { node, .. }
             | Self::Mask { node, .. }
@@ -173,6 +183,14 @@ impl Object {
 
 pub struct Scene {
     pub(crate) vfs: Arc<Vfs>,
+    pub(crate) config: SystemConfig,
+    pub(crate) font_engine: FontEngine,
+    pub(crate) active_font: FontStyle,
+    pub(crate) line_icon_frames: Vec<ImageSurface>,
+    pub(crate) page_icon_frames: Vec<ImageSurface>,
+    pub(crate) text_icon: Option<ActiveTextIcon>,
+    pub(crate) text_erase: bool,
+    pub(crate) foreground_movie: Option<ForegroundMovie>,
     pub(crate) objects: BTreeMap<ObjectId, Object>,
     pub(crate) managers: HashMap<u64, ManagerIndex>,
     pub(crate) last_order: u64,
@@ -186,8 +204,25 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(vfs: Arc<Vfs>) -> Self {
+        let config = SystemConfig::load(&vfs).unwrap_or_default();
+        Self::with_config(vfs, config)
+    }
+
+    pub fn with_config(vfs: Arc<Vfs>, config: SystemConfig) -> Self {
+        let active_font = FontStyle::from_config(&config);
+        let line_icon_frames = text::load_icon_frames(&vfs, config.icon_line.as_ref());
+        let page_icon_frames = text::load_icon_frames(&vfs, config.icon_page.as_ref());
+        let font_engine = FontEngine::new(Arc::clone(&vfs));
         Self {
             vfs,
+            config,
+            font_engine,
+            active_font,
+            line_icon_frames,
+            page_icon_frames,
+            text_icon: None,
+            text_erase: false,
+            foreground_movie: None,
             objects: BTreeMap::new(),
             managers: HashMap::new(),
             last_order: 0,
@@ -198,6 +233,14 @@ impl Scene {
             links: HashMap::new(),
             transitions: HashMap::new(),
         }
+    }
+
+    pub fn foreground_movie(&self) -> Option<&ForegroundMovie> {
+        self.foreground_movie.as_ref()
+    }
+
+    pub fn text_icon(&self) -> Option<ActiveTextIcon> {
+        self.text_icon
     }
 
     pub fn sounds(&self) -> Sounds<'_> {
@@ -310,28 +353,42 @@ impl Scene {
 
     pub(crate) fn snapshot_audio_positions(&mut self, audio: &dyn AudioBackend) {
         for obj in self.objects.values_mut() {
-            if let Object::Sound(sound) = obj {
-                let id = sound.sound_id();
-                let (playing, pos) = audio.playback_state(id);
-                if sound.playback == Playback::Playing
-                    && (sound.backend_playing || audio.tracks_playback())
-                    && !playing
-                {
-                    sound.playback = Playback::Stopped;
-                    sound.backend_playing = false;
-                    sound.restored_position_ms = 0;
-                } else {
-                    sound.restored_position_ms = pos;
+            match obj {
+                Object::Sound(sound) => {
+                    let id = sound.sound_id();
+                    let (playing, pos) = audio.playback_state(id);
+                    if sound.playback == Playback::Playing
+                        && (sound.backend_playing || audio.tracks_playback())
+                        && !playing
+                    {
+                        sound.playback = Playback::Stopped;
+                        sound.backend_playing = false;
+                        sound.restored_position_ms = 0;
+                    } else {
+                        sound.restored_position_ms = pos;
+                    }
                 }
+                Object::Text(text) if text.voice_audio_active => {
+                    let (playing, pos) = audio.playback_state(text.sound_id());
+                    text.restored_voice_playing = playing;
+                    text.restored_voice_pos_ms = pos;
+                }
+                _ => {}
             }
         }
     }
 
     pub(crate) fn clear_all_audio(&self, audio: &mut dyn AudioBackend) {
         for obj in self.objects.values() {
-            if let Object::Sound(sound) = obj {
-                audio.remove(sound.sound_id());
+            match obj {
+                Object::Sound(sound) => audio.remove(sound.sound_id()),
+                Object::Text(text) if text.voice_audio_active => audio.remove(text.sound_id()),
+                Object::Movie(movie) if movie.has_audio => audio.remove(movie.sound_id()),
+                _ => {}
             }
+        }
+        if self.foreground_movie.is_some() {
+            audio.remove(FOREGROUND_MOVIE_SOUND_ID);
         }
     }
 
@@ -340,75 +397,155 @@ impl Scene {
         // a failure rolls back cleanly without emitting a brief audio blip on real-time backends.
         let mut created = Vec::new();
         for obj in self.objects.values() {
-            if let Object::Sound(sound) = obj {
-                let id = sound.sound_id();
-                let source = SoundSource {
-                    category: sound.category,
-                    asset: sound.asset.clone(),
-                };
-                if let Err(err) = audio.create(id, &source) {
-                    for prev in created {
-                        audio.remove(prev);
+            match obj {
+                Object::Sound(sound) => {
+                    let id = sound.sound_id();
+                    let source = SoundSource {
+                        category: sound.category,
+                        asset: sound.asset.clone(),
+                    };
+                    if let Err(err) = audio.create(id, &source) {
+                        for prev in created {
+                            audio.remove(prev);
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                    created.push(id);
                 }
-                created.push(id);
+                Object::Text(text) if text.restored_voice_playing => {
+                    if let Some(voice) = &text.active_voice {
+                        if let Some(asset) = find_asset(&self.vfs, &voice.src)? {
+                            let id = text.sound_id();
+                            let source = SoundSource {
+                                category: Category::Voice,
+                                asset: Some(asset),
+                            };
+                            if let Err(err) = audio.create(id, &source) {
+                                for prev in created {
+                                    audio.remove(prev);
+                                }
+                                return Err(err);
+                            }
+                            created.push(id);
+                        }
+                    }
+                }
+                Object::Movie(movie) => {
+                    let id = movie.sound_id();
+                    match audio.create_movie_audio(id, movie.path()) {
+                        Ok(true) => created.push(id),
+                        Ok(false) => {}
+                        Err(err) => {
+                            for prev in created {
+                                audio.remove(prev);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
         // Phase 2 (infallible): sync headless clock and configure parameters/positions/playback.
         audio.sync_clock_ms(self.now);
+        let now = self.now;
         for obj in self.objects.values_mut() {
-            if let Object::Sound(sound) = obj {
-                let id = sound.sound_id();
-                audio.set_volume(id, sound.volume);
-                audio.set_pan(id, sound.pan);
-                audio.set_frequency(id, sound.frequency);
-                audio.set_loop(id, sound.looping);
-                if let Some((start_ms, end_ms)) = sound.loop_points_ms {
-                    audio.set_loop_point(id, start_ms, end_ms);
-                }
-                let pos = sound.restored_position_ms;
-                let duration = audio.duration_ms(id);
-                match sound.playback {
-                    Playback::Playing => {
-                        if !sound.looping && duration > 0 && pos >= duration {
-                            sound.playback = Playback::Stopped;
+            match obj {
+                Object::Sound(sound) => {
+                    let id = sound.sound_id();
+                    audio.set_volume(id, sound.volume);
+                    audio.set_pan(id, sound.pan);
+                    audio.set_frequency(id, sound.frequency);
+                    audio.set_loop(id, sound.looping);
+                    if let Some((start_ms, end_ms)) = sound.loop_points_ms {
+                        audio.set_loop_point(id, start_ms, end_ms);
+                    }
+                    let pos = sound.restored_position_ms;
+                    let duration = audio.duration_ms(id);
+                    match sound.playback {
+                        Playback::Playing => {
+                            if !sound.looping && duration > 0 && pos >= duration {
+                                sound.playback = Playback::Stopped;
+                                audio.set_playback(id, Playback::Stopped);
+                            } else {
+                                if pos > 0 {
+                                    audio.seek_ms(id, pos);
+                                }
+                                audio.set_playback(id, Playback::Playing);
+                            }
+                        }
+                        Playback::Paused => {
+                            if !sound.looping && duration > 0 && pos >= duration {
+                                sound.playback = Playback::Stopped;
+                                audio.set_playback(id, Playback::Stopped);
+                            } else {
+                                if pos > 0 {
+                                    audio.seek_ms(id, pos);
+                                }
+                                audio.set_playback(id, Playback::Paused);
+                            }
+                        }
+                        Playback::Stopped => {
                             audio.set_playback(id, Playback::Stopped);
-                        } else {
+                            if pos > 0 && (duration == 0 || pos < duration) {
+                                audio.seek_ms(id, pos);
+                            }
+                        }
+                    }
+                    sound.restored_position_ms = 0;
+                    sound.backend_playing =
+                        sound.playback == Playback::Playing && audio.is_playing(id);
+                    if sound.playback == Playback::Playing
+                        && audio.tracks_playback()
+                        && !sound.backend_playing
+                    {
+                        sound.playback = Playback::Stopped;
+                    }
+                }
+                Object::Text(text) => {
+                    if text.restored_voice_playing && created.contains(&text.sound_id()) {
+                        let id = text.sound_id();
+                        let pos = text.restored_voice_pos_ms;
+                        let dur = audio.duration_ms(id);
+                        audio.set_volume(id, 1000);
+                        audio.set_loop(id, false);
+                        if dur == 0 || pos < dur {
                             if pos > 0 {
                                 audio.seek_ms(id, pos);
                             }
                             audio.set_playback(id, Playback::Playing);
-                        }
-                    }
-                    Playback::Paused => {
-                        if !sound.looping && duration > 0 && pos >= duration {
-                            sound.playback = Playback::Stopped;
-                            audio.set_playback(id, Playback::Stopped);
+                            text.voice_audio_active = true;
                         } else {
-                            if pos > 0 {
-                                audio.seek_ms(id, pos);
-                            }
-                            audio.set_playback(id, Playback::Paused);
+                            text.voice_audio_active = false;
                         }
+                    } else {
+                        text.voice_audio_active = false;
                     }
-                    Playback::Stopped => {
-                        audio.set_playback(id, Playback::Stopped);
-                        if pos > 0 && (duration == 0 || pos < duration) {
+                    text.restored_voice_playing = false;
+                    text.restored_voice_pos_ms = 0;
+                }
+                Object::Movie(movie) => {
+                    let id = movie.sound_id();
+                    movie.has_audio = created.contains(&id);
+                    if movie.has_audio {
+                        audio.set_loop(id, movie.looping);
+                        let pos = movie.position_ms(now);
+                        if pos > 0 {
                             audio.seek_ms(id, pos);
                         }
+                        match movie.clock {
+                            MovieClock::Playing { .. } => audio.set_playback(id, Playback::Playing),
+                            MovieClock::Paused { .. } => audio.set_playback(id, Playback::Paused),
+                            MovieClock::Stopped => audio.set_playback(id, Playback::Stopped),
+                        }
                     }
                 }
-                sound.restored_position_ms = 0;
-                sound.backend_playing = sound.playback == Playback::Playing && audio.is_playing(id);
-                if sound.playback == Playback::Playing
-                    && audio.tracks_playback()
-                    && !sound.backend_playing
-                {
-                    sound.playback = Playback::Stopped;
-                }
+                _ => {}
             }
+        }
+        if let Some(fg) = &mut self.foreground_movie {
+            fg.sync_audio(now, audio)?;
         }
         Ok(())
     }
@@ -447,6 +584,7 @@ impl Scene {
         match obj {
             Object::Texture(t) => Some((t.surface.width, t.surface.height)),
             Object::Movie(m) => Some((m.surface().width, m.surface().height)),
+            Object::Text(t) => Some((t.surface.width, t.surface.height)),
             Object::Rectangle(r) => Some((r.surface.width, r.surface.height)),
             Object::Image { image, .. } | Object::Mask { image, .. } => {
                 Some((image.surface.width, image.surface.height))
@@ -625,6 +763,15 @@ impl Scene {
             match obj {
                 Object::Process { .. } => self.events.push(ProcessEvent::Delete { id }),
                 Object::Sound(sound) => audio.remove(sound.sound_id()),
+                Object::Text(text) => {
+                    if text.voice_audio_active {
+                        audio.remove(text.sound_id());
+                    }
+                    if self.text_icon.is_some_and(|ic| ic.owner == id) {
+                        self.text_icon = None;
+                    }
+                }
+                Object::Movie(movie) if movie.has_audio => audio.remove(movie.sound_id()),
                 _ => {}
             }
             self.transitions.remove(&id);
@@ -912,6 +1059,13 @@ impl Scene {
             if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
                 if sound.set_volume(now, duration, volume, ease) {
                     audio.set_volume(sound.sound_id(), sound.volume);
+                    // Native `0x460C11`: setting volume to 0 stops any Playing or Paused sound
+                    // (`(sound->state & 0x10) != 0`).
+                    if sound.volume == 0 && sound.playback != Playback::Stopped {
+                        sound.playback = Playback::Stopped;
+                        sound.backend_playing = false;
+                        audio.set_playback(sound.sound_id(), Playback::Stopped);
+                    }
                 }
             }
         }
@@ -941,7 +1095,7 @@ impl Scene {
                     }
                 }
                 Some(Object::Movie(movie)) => {
-                    movie.seek_ms(ms, now)?;
+                    movie.seek_ms(ms, now, audio)?;
                 }
                 _ => {}
             }
@@ -1022,6 +1176,7 @@ impl Scene {
                 (b"Lock", obj) => obj.node_mut().locked = true,
                 (b"UnLock", obj) => obj.node_mut().locked = false,
                 (b"Disused", obj) => obj.node_mut().disused = true,
+                (b"Hideable", obj) => obj.node_mut().hideable = true,
                 (b"NormalRender", obj) => obj.node_mut().mode = crate::render::BlendMode::Normal,
                 (b"AddRender", obj) => {
                     let node = obj.node_mut();
@@ -1043,11 +1198,41 @@ impl Scene {
                         movie.node.smoothing = true;
                     }
                 }
+                (b"Smoothing", Object::Text(text)) => {
+                    if text.node.mode == crate::render::BlendMode::Normal {
+                        text.node.smoothing = true;
+                    }
+                }
                 (b"UnSmoothing", Object::Texture(texture)) => {
                     texture.node.smoothing = false;
                 }
                 (b"UnSmoothing", Object::Movie(movie)) => {
                     movie.node.smoothing = false;
+                }
+                (b"UnSmoothing", Object::Text(text)) => {
+                    text.node.smoothing = false;
+                }
+                (b"NoLog", Object::Text(text)) => {
+                    text.log_enabled = false;
+                }
+                (b"NoIcon", Object::Text(text)) => {
+                    text.icon_enabled = false;
+                    if self.text_icon.is_some_and(|ic| ic.owner == id) {
+                        self.text_icon = None;
+                    }
+                }
+                (b"PushText", Object::Text(text)) => {
+                    text.push_text = true;
+                }
+                (b"Erase", Object::Text(text)) => {
+                    text.node.erased = true;
+                    if self.text_icon.is_some_and(|ic| ic.owner == id) {
+                        self.text_icon = None;
+                    }
+                }
+                (b"Enter", Object::Text(text)) => {
+                    text.node.erased = false;
+                    text.last_tick_ms = now;
                 }
                 (b"Erase", obj) if obj.node().drawable() => obj.node_mut().erased = true,
                 (b"Enter", obj) if obj.node().drawable() => obj.node_mut().erased = false,
@@ -1058,7 +1243,7 @@ impl Scene {
                     self.events.push(ProcessEvent::Resume { id })
                 }
                 (b"Play" | b"Stop" | b"Pause" | b"Resume", Object::Movie(movie)) => {
-                    movie.request(word, now)?;
+                    movie.request(word, now, audio)?;
                 }
                 (b"Play", Object::Sound(sound)) => {
                     // Native `0x4609D0` only starts a stopped/fresh sound; Play on an already-
@@ -1154,6 +1339,16 @@ impl Scene {
                             sound.volume = v;
                             audio.set_volume(sound.sound_id(), v);
                         }
+                        // Native `0x462C17`: when a volume fade completes at 0 while Playing or
+                        // Paused (`(sound->state & 0x10) != 0`), stop playback.
+                        if sound.volume_action.is_none()
+                            && sound.volume == 0
+                            && sound.playback != Playback::Stopped
+                        {
+                            sound.playback = Playback::Stopped;
+                            sound.backend_playing = false;
+                            audio.set_playback(sound.sound_id(), Playback::Stopped);
+                        }
                     }
                     if let Some([p]) = Tween::advance(&mut sound.pan_action, now) {
                         let p = p.clamp(-1000, 1000);
@@ -1171,11 +1366,16 @@ impl Scene {
                     }
                 }
                 Object::Movie(movie) => {
-                    if let Err(cause) = movie.advance_to(now) {
+                    if let Err(cause) = movie.advance_to(now, audio) {
                         error.get_or_insert(cause);
                     }
                 }
                 _ => {}
+            }
+        }
+        if let Some(fg) = &mut self.foreground_movie {
+            if let Err(cause) = fg.advance_to(now, audio) {
+                error.get_or_insert(cause);
             }
         }
         audio.advance_to(now);
@@ -1220,6 +1420,7 @@ impl Scene {
                     && sound.frequency_action.is_none()
             }
             Object::Movie(movie) => matches!(movie.clock, MovieClock::Stopped),
+            Object::Text(text) => !text.is_busy(),
             Object::Process { active, .. } => !*active,
             _ => true,
         }
@@ -1319,13 +1520,25 @@ impl Scene {
         let left = self.object_action_left(obj, mask);
         let mut active = left > 0;
         let mut next_ms = (left > 0).then_some(left);
+        if mask.intersects(ActionMask::TEXT) {
+            if let Object::Text(text) = obj {
+                if text.is_busy() {
+                    active = true;
+                }
+            }
+        }
         if mask.intersects(ActionMask::MEDIA) {
             match obj {
                 Object::Sound(sound) if audio.is_playing(sound.sound_id()) => {
                     active = true;
                     if let Some(eof_ms) = audio.time_until_eof_ms(sound.sound_id()) {
                         next_ms = Some(match next_ms {
-                            Some(cur) if sound.frequency_action.is_some() => cur.min(eof_ms),
+                            Some(cur)
+                                if sound.frequency_action.is_some()
+                                    || sound.volume_action.is_some() =>
+                            {
+                                cur.min(eof_ms)
+                            }
                             Some(cur) => cur.max(eof_ms),
                             None => eof_ms,
                         });

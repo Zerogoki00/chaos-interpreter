@@ -22,6 +22,7 @@ pub enum Category {
     Se,
     Voice,
     Silent,
+    Movie,
 }
 
 impl Category {
@@ -57,6 +58,11 @@ pub struct SoundSource {
 pub trait AudioBackend {
     fn create(&mut self, _id: SoundId, _src: &SoundSource) -> Result<()> {
         Ok(())
+    }
+    /// Attach the decoded audio stream (MP2 / PCM) of a loose movie container to `id`.
+    /// Returns `Ok(true)` if an audio stream was found and opened, or `Ok(false)` otherwise.
+    fn create_movie_audio(&mut self, _id: SoundId, _path: &std::path::Path) -> Result<bool> {
+        Ok(false)
     }
     fn remove(&mut self, _id: SoundId) {}
     fn set_playback(&mut self, _id: SoundId, _p: Playback) {}

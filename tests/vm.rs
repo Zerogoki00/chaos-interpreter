@@ -521,12 +521,11 @@ chapter main {
 
 #[test]
 fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
-    let ctx = context(b"\nchapter main { WaitText(); }\n")?;
+    let ctx = context(b"\nchapter main { Rotate(); }\n")?;
     let mut vm = Vm::new(&ctx);
     let message = format!("{:#}", vm.step().unwrap_err());
     assert!(
-        message.contains("test.nss / main at byte 16")
-            && message.contains("native handler WaitText")
+        message.contains("test.nss / main at byte 16") && message.contains("native handler Rotate")
     );
     Ok(())
 }
@@ -2618,7 +2617,7 @@ chapter main {
 chapter main {
     $hal = EnableDirect3DHAL();
     $SYSTEM_video_aspect_fixed = 1;
-    $park = ($SYSTEM_window_full += 1) + Strlen("box");
+    $park = ($SYSTEM_window_full += 1) + ScrollbarValue("box");
 }
 "#,
     )?;
@@ -2636,7 +2635,7 @@ chapter main {
     hal_vm.step()?.unwrap(); // $hal = EnableDirect3DHAL()
     hal_vm.step()?.unwrap(); // $SYSTEM_video_aspect_fixed = 1
     let pending_err = format!("{:#}", hal_vm.step().unwrap_err());
-    assert!(pending_err.contains("expression intrinsic Strlen is pending"));
+    assert!(pending_err.contains("expression intrinsic ScrollbarValue is pending"));
     assert_eq!(hal_vm.variables.get(b"$hal"), Some(&Value::Number(0.0)));
     assert_eq!(
         hal_vm.variables.get(b"$SYSTEM_video_aspect_fixed"),

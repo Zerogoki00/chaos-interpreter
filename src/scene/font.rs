@@ -119,8 +119,8 @@ impl Scene {
                     size,
                     fill_rgb,
                     outline_rgb,
-                    weight: weight(&args.weight),
-                    direction: direction(&args.direction),
+                    weight: parse_weight(&args.weight),
+                    direction: parse_direction(&args.direction),
                     glyphs,
                 })
             },
@@ -130,7 +130,7 @@ impl Scene {
     }
 }
 
-fn weight(token: &[u8]) -> i32 {
+pub(crate) fn parse_weight(token: &[u8]) -> i32 {
     const WEIGHTS: &[(&[u8], i32)] = &[
         (b"DONTCARE", 0),
         (b"THIN", 100),
@@ -153,7 +153,7 @@ fn weight(token: &[u8]) -> i32 {
         )
 }
 
-fn direction(token: &[u8]) -> u32 {
+pub(crate) fn parse_direction(token: &[u8]) -> u32 {
     match token.to_ascii_uppercase().as_slice() {
         b"LEFT" => 0x0001,
         b"RIGHT" => 0x0010,

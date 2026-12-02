@@ -12,6 +12,7 @@ pub(crate) enum Kind {
     Movie,
     Sound,
     Font,
+    Text,
     Image,
     Mask,
     Choice,
@@ -31,6 +32,7 @@ pub struct Node {
     pub alias: Option<Vec<u8>>,
     pub locked: bool,
     pub disused: bool,
+    pub hideable: bool,
     pub priority: i32,
     pub x: i32,
     pub y: i32,
@@ -57,6 +59,7 @@ impl Node {
             alias: None,
             locked: false,
             disused: false,
+            hideable: false,
             kind,
             priority,
             x,
@@ -76,7 +79,7 @@ impl Node {
     pub(crate) fn drawable(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Rectangle | Kind::Texture | Kind::Movie | Kind::Mask
+            Kind::Rectangle | Kind::Texture | Kind::Movie | Kind::Mask | Kind::Text
         )
     }
 }

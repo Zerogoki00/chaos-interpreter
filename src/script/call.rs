@@ -248,7 +248,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateText,
         name: b"CreateText",
         args: &[T, O, O, O, O, O, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateTexture,
@@ -362,7 +362,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::LoadText,
         name: b"LoadText",
         args: &[S, S, S, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Move,
@@ -386,7 +386,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::MoviePlay,
         name: b"MoviePlay",
         args: &[S, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Request,
@@ -428,7 +428,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetBaseTextInterval,
         name: b"SetBaseTextInterval",
         args: &[O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetBlur,
@@ -452,7 +452,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetFont,
         name: b"SetFont",
         args: &[S, O, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetFov,
@@ -596,7 +596,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::WaitText,
         name: b"WaitText",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::WaitZoom,
@@ -954,7 +954,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.status == CommandStatus::Pending)
             .count();
-        assert_eq!((implemented, pending), (43, 38));
+        assert_eq!((implemented, pending), (49, 32));
     }
 
     #[test]

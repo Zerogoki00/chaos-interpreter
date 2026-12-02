@@ -260,16 +260,27 @@ pub(crate) struct Track {
 impl Track {
     fn open(src: &SoundSource) -> Result<Self> {
         let decoder = AudioDecoder::open(src)?;
+        Ok(Self::from_decoder(src.category, decoder))
+    }
+
+    fn open_movie_audio(path: &std::path::Path) -> Result<Option<Self>> {
+        let Some(decoder) = AudioDecoder::open_movie_audio(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_decoder(Category::Movie, decoder)))
+    }
+
+    fn from_decoder(category: Category, decoder: AudioDecoder) -> Self {
         let info = decoder.info();
-        let seg_ms: u64 = match src.category {
+        let seg_ms: u64 = match category {
             Category::Bgm => 500,
-            Category::Se => 100,
+            Category::Se | Category::Movie => 100,
             Category::Voice => 50,
             Category::Silent => 0,
         };
         let seg_frames = ((u64::from(info.sample_rate) * seg_ms) / 1000).max(1) as usize;
-        Ok(Self {
-            category: src.category,
+        Self {
+            category,
             decoder,
             info,
             playback: Playback::Stopped,
@@ -286,7 +297,7 @@ impl Track {
             buf_start: 0,
             decoder_pos: 0,
             amp_ring: AmpRing::new(seg_frames),
-        })
+        }
     }
 
     #[inline]
@@ -814,7 +825,7 @@ impl Track {
         }
 
         let win_cap = self.amp_ring.cap as u64;
-        if advance_frames <= win_cap.saturating_mul(2) {
+        if self.category != Category::Movie && advance_frames <= win_cap.saturating_mul(2) {
             self.consume_source_frames_for_amp(advance_frames);
             if self.playback == Playback::Playing {
                 self.frac_pos = new_frac;
@@ -822,7 +833,8 @@ impl Track {
             return;
         }
 
-        // Fast-forward path for large headless jumps.
+        // Fast-forward path for large headless jumps (and O(1) cursor advance for movie audio
+        // streams, which are never queried by `SoundAmplitude`).
         let (loop_start, limit) = if self.looping {
             self.active_loop_range()
         } else {
@@ -840,6 +852,10 @@ impl Track {
             return;
         }
         let target_frame = self.frame_pos;
+        if self.category == Category::Movie {
+            self.frac_pos = new_frac;
+            return;
+        }
         if !self.looping && !self.ensure_buffered(target_frame, 1) {
             self.stop_at_eof();
             return;
@@ -984,6 +1000,10 @@ impl SoftwareAudio {
         })
     }
 
+    pub(crate) fn prepare_movie_audio(path: &std::path::Path) -> Result<Option<PreparedTrack>> {
+        Ok(Track::open_movie_audio(path)?.map(|track| PreparedTrack { track }))
+    }
+
     pub(crate) fn insert_prepared(&mut self, id: SoundId, prepared: PreparedTrack) {
         self.tracks.insert(id, prepared.track);
     }
@@ -1013,6 +1033,7 @@ impl SoftwareAudio {
                 Category::Bgm => bgm,
                 Category::Se => se,
                 Category::Voice => voice,
+                Category::Movie => CategoryGain::default(),
                 Category::Silent => continue,
             };
             track.mix_into(out, gain);
@@ -1028,6 +1049,14 @@ impl AudioBackend for SoftwareAudio {
         let prepared = Self::prepare_track(src)?;
         self.insert_prepared(id, prepared);
         Ok(())
+    }
+
+    fn create_movie_audio(&mut self, id: SoundId, path: &std::path::Path) -> Result<bool> {
+        let Some(prepared) = Self::prepare_movie_audio(path)? else {
+            return Ok(false);
+        };
+        self.insert_prepared(id, prepared);
+        Ok(true)
     }
 
     fn remove(&mut self, id: SoundId) {
@@ -1086,7 +1115,7 @@ impl AudioBackend for SoftwareAudio {
             Category::Bgm => self.bgm = gain,
             Category::Se => self.se = gain,
             Category::Voice => self.voice = gain,
-            Category::Silent => {}
+            Category::Silent | Category::Movie => {}
         }
     }
 

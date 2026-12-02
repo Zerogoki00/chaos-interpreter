@@ -464,31 +464,36 @@ fn check_opening_handoff(vm: &mut Vm, boot: FrameId) -> Result<()> {
 
 fn run_until_dialogue(vm: &mut Vm) -> Result<(FrameId, usize)> {
     for _ in 0..10_000 {
-        match vm.step() {
-            Ok(Some(_)) => continue,
-            Ok(None) => {
-                let deadline = vm
-                    .next_deadline()
-                    .context("prologue stopped before <PRE box10> [text001]")?;
-                vm.advance_to(deadline)?;
+        if let Some((frame, pc)) = vm.position() {
+            let bytes = &vm.file(frame).bytes;
+            // Peek past whitespace, block terminators, and comments at the current PC without
+            // executing `<PRE box10>`.
+            let mut p = pc;
+            loop {
+                while p < bytes.len()
+                    && (bytes[p].is_ascii_whitespace() || matches!(bytes[p], b'{' | b'}' | b';'))
+                {
+                    p += 1;
+                }
+                if bytes.get(p..p + 2) == Some(b"//") {
+                    while p < bytes.len() && bytes[p] != b'\n' {
+                        p += 1;
+                    }
+                    continue;
+                }
+                break;
             }
-            Err(err) => {
-                let message = format!("{err:#}");
-                assert!(
-                    message.contains("dialogue selection needs a text handler"),
-                    "unexpected stop before dialogue: {message}"
-                );
-                let pos = vm.position().context("missing prologue frame at <PRE>")?;
-                // Retry at the same byte must stay cleanly parked.
-                let retry = format!("{:#}", vm.step().unwrap_err());
-                assert!(
-                    retry.contains("dialogue selection needs a text handler"),
-                    "{retry}"
-                );
-                assert_eq!(vm.position(), Some(pos));
-                return Ok(pos);
+            if bytes[p..].starts_with(b"<PRE box10>") {
+                return Ok((frame, p));
             }
         }
+        if vm.step()?.is_some() {
+            continue;
+        }
+        let deadline = vm
+            .next_deadline()
+            .context("prologue stopped before <PRE box10> [text001]")?;
+        vm.advance_to(deadline)?;
     }
     bail!("prologue did not reach <PRE box10> [text001] within 10000 steps")
 }
@@ -889,5 +894,350 @@ fn native_prologue_with_software_audio_provides_live_voice_timing_and_amplitude(
         .sound_id(SceneScope::ROOT, &takumi_name)
         .context("missing replayed @タクミ１ voice")?;
     assert_eq!(vm.host().audio().remain_ms(takumi_id_replayed), 2_640);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1() -> Result<()> {
+    let vfs = Vfs::mount(&game_dir())?;
+    let ctx = ScriptContext::boot(&vfs)?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+
+    let now = reach_menu(&mut vm, &ctx, None)?;
+    advance_menu_to(&mut vm, now + START_INPUT_DELAY_MS)?;
+    vm.click(Some((110, 88)));
+    let (pre_frame, pre_pc) = run_until_dialogue(&mut vm)?;
+    assert_prologue_state(&vm, pre_frame, pre_pc, true)?;
+
+    let mut pre_blocks = 0usize;
+    let mut load_texts = 0usize;
+    let mut wait_texts = 0usize;
+    let mut create_texts = 0usize;
+    let mut movies_played: Vec<Vec<u8>> = Vec::new();
+    let mut saw_painted_text = false;
+    let mut saw_movie_audio = false;
+    let mut saw_ch01_entry = false;
+    let mut checked_mid_dialogue_snapshot = false;
+
+    for _ in 0..200_000 {
+        match vm.step() {
+            Ok(Some(step)) => {
+                if vm.frame(step.frame).name == guest_bytes("ch01_002_西條拓巳")? {
+                    saw_ch01_entry = true;
+                }
+                match &step.action {
+                    Action::Skip if vm.file(step.frame).bytes[step.pc..].starts_with(b"<PRE") => {
+                        pre_blocks += 1;
+                    }
+                    Action::Command { name, args } if name == b"LoadText" => {
+                        load_texts += 1;
+                        let _ = args;
+                    }
+                    Action::Command { name, .. } if name == b"WaitText" => {
+                        wait_texts += 1;
+                        if !checked_mid_dialogue_snapshot && wait_texts == 2 {
+                            // Capture & restore a mid-dialogue portable snapshot with live Text + audio!
+                            let snap = vm.save_snapshot()?;
+                            let json = snap.to_json_bytes()?;
+                            let parsed = Snapshot::from_json_bytes(&json)?;
+                            vm.restore_snapshot(&parsed)?;
+                            checked_mid_dialogue_snapshot = true;
+                        }
+                    }
+                    Action::Command { name, .. } if name == b"CreateText" => {
+                        create_texts += 1;
+                    }
+                    Action::Command { name, args } if name == b"MoviePlay" => {
+                        if let Some(path) = args.first() {
+                            movies_played.push(path.clone());
+                        }
+                        if let Some(fg) = vm.scene().and_then(|s| s.foreground_movie()) {
+                            if fg.has_audio() {
+                                saw_movie_audio = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !saw_painted_text {
+                    if let Some(scene) = vm.scene() {
+                        if scene
+                            .texts()
+                            .iter()
+                            .any(|t| t.surface.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
+                        {
+                            saw_painted_text = true;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                if !saw_painted_text {
+                    if let Some(scene) = vm.scene() {
+                        if scene
+                            .texts()
+                            .iter()
+                            .any(|t| t.surface.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
+                        {
+                            saw_painted_text = true;
+                        }
+                    }
+                }
+                if vm.waiting_for_text_input() {
+                    vm.confirm();
+                    continue;
+                }
+                if let Some(deadline) = vm.next_deadline() {
+                    vm.advance_to(deadline)?;
+                    continue;
+                }
+                bail!(
+                    "prologue stalled unexpectedly at {:?}",
+                    vm.position().map(|(f, pc)| (
+                        nss_emulator::vfs::display_bytes(&vm.frame(f).name).into_owned(),
+                        pc
+                    ))
+                );
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                // Chapter 1 plays through all 18 Cyrillic `CreateText(..., Auto, Auto, ...)`
+                // monologues and the `bg004_01_1_作文用紙その目_a.png` flash before calling
+                // `CubeRoom3` -> `CreateCube` (Phase 4).
+                assert!(
+                    message.contains("native handler CreateCube is pending"),
+                    "unexpected stop during prologue/chapter-1 playthrough: {message}"
+                );
+                break;
+            }
+        }
+    }
+
+    assert!(
+        pre_blocks >= 30,
+        "expected >=30 prologue <PRE> blocks, got {pre_blocks}"
+    );
+    assert_eq!(load_texts, pre_blocks);
+    assert_eq!(wait_texts, pre_blocks);
+    assert!(
+        saw_painted_text,
+        "expected FreeType glyphs painted onto Text surface"
+    );
+    assert!(
+        checked_mid_dialogue_snapshot,
+        "mid-dialogue snapshot round-trip did not run"
+    );
+    assert_eq!(
+        movies_played,
+        vec![b"dx/mvINTER01.ngs".to_vec(), b"dx/mvOP.ngs".to_vec()]
+    );
+    assert!(
+        saw_movie_audio,
+        "expected MoviePlay to open embedded PCM/MP2 audio"
+    );
+    assert_eq!(vm.variables.get(b"#OpMovie"), Some(&Value::Number(1.0)));
+    assert!(
+        saw_ch01_entry,
+        "expected prologue to transition into ch01_002_西條拓巳"
+    );
+    assert!(
+        create_texts >= 15,
+        "expected ch01_002 Cyrillic CreateText monologues before CreateCube, got {create_texts}"
+    );
+    assert!(
+        !vm.backlog.is_empty(),
+        "expected dialogue to populate backlog"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn native_prologue_skip_mode_interruptible_movies_and_movie_audio_mixing() -> Result<()> {
+    use nss_emulator::render::FRAME_HEIGHT;
+    use nss_emulator::sound::{AudioBackend, Playback, SoftwareAudio, SoundId};
+    use tempfile::tempdir;
+
+    // 1. Verify `MovieAudioDecoder` + `SoftwareAudio::mix_into` produces real non-zero stereo PCM
+    //    samples for ALL installed movie audio formats: AVI PCM 48 kHz (`dx/mvINTER01.ngs`,
+    //    `dx/mvOP.ngs`), MPEG-PS MP2 48 kHz (`dx/mvin.ngs`), and MPEG-PS MP2 44.1 kHz (`dx/mv砂嵐.ngs`).
+    let root = game_dir();
+    for (idx, rel, min_ms) in [
+        (1u64, "dx/mvINTER01.ngs", 10_000u64),
+        (2u64, "dx/mvOP.ngs", 10_000u64),
+        (3u64, "dx/mvin.ngs", 1_000u64),
+        (4u64, "dx/mv砂嵐.ngs", 1_000u64),
+    ] {
+        let mut mixer = SoftwareAudio::new();
+        let id = SoundId(idx);
+        let opened = mixer.create_movie_audio(id, &root.join(rel))?;
+        assert!(opened, "expected embedded audio track in {rel}");
+        assert!(
+            mixer.duration_ms(id) >= min_ms,
+            "expected >={min_ms}ms duration for movie audio in {rel}, got {}",
+            mixer.duration_ms(id)
+        );
+        mixer.set_playback(id, Playback::Playing);
+        let mut pcm = vec![0.0f32; 4096 * 2];
+        let mut peak = 0.0f32;
+        for _ in 0..20 {
+            mixer.mix_into(&mut pcm);
+            for &s in &pcm {
+                peak = peak.max(s.abs());
+            }
+            if peak > 0.01 {
+                break;
+            }
+        }
+        assert!(
+            peak > 0.01,
+            "expected audible mixed stereo PCM samples from {rel}, got peak {peak}"
+        );
+    }
+
+    // 2. Verify `MoviePlay` interruptibility, `SYSTEM_break_play_movie`, `$SYSTEM_skip`
+    //    save/restore, and fullscreen `Layer` rendering using installed `dx/mvout.ngs`.
+    let tmp = tempdir()?;
+    std::os::unix::fs::symlink(root.join("dx"), tmp.path().join("dx"))?;
+    std::fs::write(
+        tmp.path().join("movie_test.nss"),
+        b"\r\nchapter main {\r\n\
+            $SYSTEM_skip_absolute = true;\r\n\
+            $SYSTEM_skip = 1;\r\n\
+            MoviePlay(\"dx/mvout.ngs\", false);\r\n\
+            $skip_after_first = $SYSTEM_skip;\r\n\
+            $SYSTEM_break_play_movie = true;\r\n\
+            MoviePlay(\"dx/mvout.ngs\", false);\r\n\
+            $skip_after_break = $SYSTEM_skip;\r\n\
+            $SYSTEM_break_play_movie = false;\r\n\
+            MoviePlay(\"dx/mvout.ngs\", true);\r\n\
+            $skip_after_allow = $SYSTEM_skip;\r\n\
+        }\r\n",
+    )?;
+    let mv_vfs = Vfs::mount(tmp.path())?;
+    let mv_ctx = ScriptContext::load(&mv_vfs, b"movie_test.nss", b"main")?;
+    let mut mv_vm = Vm::with_host(
+        &mv_ctx,
+        mv_vfs,
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    // Start first MoviePlay (`allow_interrupt = false`, `break_play_movie = false`).
+    while mv_vm.step()?.is_some() {}
+    assert!(mv_vm.waiting_for_movie());
+    assert_eq!(
+        mv_vm.variables.get(b"$SYSTEM_skip"),
+        Some(&Value::Number(0.0))
+    );
+    // Fullscreen layer is emitted while foreground movie is active.
+    let layers = mv_vm.scene().unwrap().layers();
+    assert_eq!(layers.len(), 1);
+    assert_eq!(
+        (layers[0].destination.width, layers[0].destination.height),
+        (FRAME_WIDTH, FRAME_HEIGHT)
+    );
+    // Pressing key MUST NOT interrupt non-interruptible movie when break_play_movie is false.
+    mv_vm.key_pressed();
+    assert!(mv_vm.waiting_for_movie());
+    // Let first movie finish naturally.
+    while mv_vm.waiting_for_movie() {
+        let d = mv_vm.next_deadline().expect("movie deadline");
+        mv_vm.advance_to(d)?;
+    }
+    while mv_vm.step()?.is_some() {}
+    assert_eq!(
+        mv_vm.variables.get(b"$skip_after_first"),
+        Some(&Value::Number(1.0)),
+        "MoviePlay must restore $SYSTEM_skip after finishing"
+    );
+    // Second MoviePlay has `allow_interrupt = false` BUT `$SYSTEM_break_play_movie = true`!
+    assert!(mv_vm.waiting_for_movie());
+    mv_vm.key_pressed();
+    assert!(
+        !mv_vm.waiting_for_movie(),
+        "break_play_movie must allow interrupting"
+    );
+    while mv_vm.step()?.is_some() {}
+    assert_eq!(
+        mv_vm.variables.get(b"$skip_after_break"),
+        Some(&Value::Number(1.0))
+    );
+    // Third MoviePlay has `allow_interrupt = true`!
+    assert!(mv_vm.waiting_for_movie());
+    mv_vm.key_pressed();
+    assert!(
+        !mv_vm.waiting_for_movie(),
+        "allow_interrupt=true must interrupt on input"
+    );
+    while mv_vm.step()?.is_some() {}
+    assert_eq!(
+        mv_vm.variables.get(b"$skip_after_allow"),
+        Some(&Value::Number(1.0))
+    );
+    assert!(mv_vm.position().is_none());
+
+    // 3. Fast-skip playthrough of the installed prologue into `ch01_002`:
+    //    - First verify that holding skip on unread prologue dialogue (`!skip_absolute`) cancels
+    //      `$SYSTEM_skip` back to 0 on the unread statement (`0x45DB10`).
+    //    - Then verify re-applying skip drives `WaitKey(...)` inline blocks and dialogue cleanly
+    //      through both movies and into `ch01_002` -> `CreateCube`.
+    let vfs = Vfs::mount(&root)?;
+    let ctx = ScriptContext::boot(&vfs)?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    let now = reach_menu(&mut vm, &ctx, None)?;
+    advance_menu_to(&mut vm, now + START_INPUT_DELAY_MS)?;
+    vm.click(Some((110, 88)));
+    let _ = run_until_dialogue(&mut vm)?;
+
+    vm.set_skip(true);
+    assert_eq!(vm.system().skip, 1);
+
+    let mut saw_unread_skip_cancel = false;
+    let mut saw_ch01 = false;
+    for _ in 0..200_000 {
+        match vm.step() {
+            Ok(Some(step)) => {
+                if !saw_unread_skip_cancel && vm.system().skip == 0 {
+                    saw_unread_skip_cancel = true;
+                }
+                if vm.frame(step.frame).name == guest_bytes("ch01_002_西條拓巳")? {
+                    saw_ch01 = true;
+                }
+            }
+            Ok(None) => {
+                if vm.waiting_for_text_input() {
+                    vm.confirm();
+                    continue;
+                }
+                if saw_unread_skip_cancel
+                    && !vm.waiting_for_movie()
+                    && vm.system().skip == 0
+                    && !vm.system().skip_lock
+                    && !vm.system().menu_lock
+                {
+                    vm.set_skip(true);
+                    continue;
+                }
+                if let Some(deadline) = vm.next_deadline() {
+                    vm.advance_to(deadline)?;
+                    continue;
+                }
+                bail!("skip-mode prologue stalled at {:?}", vm.position());
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("native handler CreateCube is pending"),
+                    "unexpected error in skip-mode prologue: {msg}"
+                );
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_unread_skip_cancel,
+        "unread prologue statement must cancel skip when !skip_absolute"
+    );
+    assert!(saw_ch01, "skip-mode prologue must reach ch01_002");
     Ok(())
 }

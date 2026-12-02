@@ -273,10 +273,22 @@ impl Vm {
             .is_empty()
             .then_some(process.object_id)
             .flatten();
+        let finished_inline = process
+            .stack
+            .is_empty()
+            .then(|| process.inline_owner.take())
+            .flatten();
         if process.stack.is_empty() {
             process.initializing = false;
             if let (Some(id), Some(scene)) = (finished_object, &mut self.scene) {
                 scene.set_process_active(id, false);
+            }
+            if let Some(text_id) = finished_inline {
+                if let Some(scene) = &mut self.scene {
+                    scene.complete_text_inline(text_id, self.now_ms);
+                }
+                self.tick_texts()?;
+                self.wake_ready();
             }
         } else {
             if self.running == 0 {

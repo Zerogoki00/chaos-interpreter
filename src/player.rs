@@ -240,8 +240,11 @@ fn deliver_frame_input(
                     }
                 }
                 WindowKey::Confirm => vm.confirm(),
+                WindowKey::Auto => vm.toggle_auto(),
+                WindowKey::TextErase => vm.toggle_text_erase(),
                 WindowKey::Other => vm.key_pressed(),
             },
+            InputEvent::SkipHold(active) => vm.set_skip(active),
         }
         if budget > 0 {
             budget -= execute_ready(vm, budget, trace)?;

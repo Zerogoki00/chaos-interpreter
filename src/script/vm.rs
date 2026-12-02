@@ -1,4 +1,5 @@
 mod chapter;
+mod read_text;
 mod scheduler;
 mod select;
 
@@ -11,16 +12,19 @@ pub use super::expression::{Value, Variables};
 use super::source::{closing_brace, comment, space, spaces, width};
 use super::{Frame, FrameId, Kind, ScriptContext, ScriptFile};
 use crate::backlog::Backlog;
+use crate::config::SystemConfig;
 use crate::host::{HeadlessHost, Host, HostRequest};
 use crate::save::{CommonSnapshot, Snapshot};
 use crate::scene::{
-    decimal, integer_token, ActionMask, ColorArgs, FadeArgs, FontArgs, RelativeInt, Scene,
-    SceneScope, Sound, Sounds, TextureArgs,
+    decimal, integer_token, ActionMask, ColorArgs, FadeArgs, FontArgs, ForegroundMovie,
+    RelativeInt, Scene, SceneScope, Sound, Sounds, TextureArgs, ICON_FOLLOW_GLYPH,
 };
 use crate::sound::Category;
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
 pub(crate) use chapter::{Chapter, Sources};
+use read_text::script_basename;
+pub use read_text::ReadTextMap;
 use scheduler::{inline_action_wait, parse_duration, standalone_action_wait};
 pub use scheduler::{CommandOutcome, WaitKind};
 pub(crate) use scheduler::{Process, Wait, Wake};
@@ -132,10 +136,45 @@ pub struct SystemState {
     pub script_debug: Vec<u8>,
 }
 
+/// Native `dbl_566C78..=dbl_566CD0` playback speed multipliers indexed by `SYSTEM_play_speed` (`1..=12`).
+const PLAY_SPEED_TABLE: [f64; 12] = [
+    0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.5, 8.0, 12.0, 16.0, 32.0,
+];
+
+impl SystemState {
+    pub fn from_config(cfg: &SystemConfig) -> Self {
+        Self {
+            sound_volume_bgm: cfg.bgm_volume,
+            sound_volume_se: cfg.se_volume,
+            sound_volume_voice: cfg.voice_volume,
+            voice_enable_list: cfg.voice_all_name.clone(),
+            script_menu: cfg.script_menu.clone(),
+            script_save: cfg.script_save.clone(),
+            script_load: cfg.script_load.clone(),
+            script_config: cfg.script_config.clone(),
+            script_return: cfg.script_back.clone(),
+            script_close: cfg.script_close.clone(),
+            script_reset: cfg.script_reset.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Active guest clock speed multiplier (`0x4696E0`): `32.0` during skip, otherwise
+    /// `PLAY_SPEED_TABLE[clamp(play_speed, 1, 12) - 1]` (default `3` -> `1.0`).
+    pub fn play_speed_multiplier(&self) -> f64 {
+        if self.skip != 0 {
+            32.0
+        } else {
+            let idx = (self.play_speed as i32).clamp(1, 12) as usize;
+            PLAY_SPEED_TABLE[idx - 1]
+        }
+    }
+}
+
 impl Default for SystemState {
     fn default() -> Self {
         Self {
-            play_speed: 1.0,
+            play_speed: 3.0,
             sound_bgm: true,
             sound_se: true,
             sound_voice: true,
@@ -147,17 +186,17 @@ impl Default for SystemState {
             backlog_lock: false,
             text_auto: false,
             text_auto_lock: false,
-            text_speed: 0.0,
+            text_speed: 0.5,
             text_erase: false,
             text_erase_lock: false,
-            text_interval: 0,
+            text_interval: 30,
             skip: 0,
             keep_skip: false,
             skip_absolute: false,
             skip_lock: false,
             voice_enable_list: Vec::new(),
-            voice_enable_another: 0,
-            auto_wait_per_character: 0,
+            voice_enable_another: 1,
+            auto_wait_per_character: 100,
             auto_text_break_voice: false,
             click_break_voice: false,
             save_last_select: 0,
@@ -168,8 +207,8 @@ impl Default for SystemState {
             video_aspect_fixed: 0,
             save_lock: false,
             load_lock: false,
-            position_x_text_icon: 0,
-            position_y_text_icon: 0,
+            position_x_text_icon: ICON_FOLLOW_GLYPH,
+            position_y_text_icon: ICON_FOLLOW_GLYPH,
             current_path: Vec::new(),
             spt_name: Vec::new(),
             product_code: Vec::new(),
@@ -238,29 +277,20 @@ impl EvalContext for VmEvalContext<'_> {
             .map_or(0, |(_, h)| h))
     }
 
-    fn sound_amplitude(&self, target: &[u8], class: Option<&[u8]>) -> Result<u32> {
-        ensure!(
-            class.is_none(),
-            "expression intrinsic SoundAmplitude voice-class filter is pending"
-        );
+    fn strlen(&self, target: &[u8]) -> Result<i32> {
         Ok(self
             .scene
-            .and_then(|scene| scene.sound_id(self.scope, target))
-            .map_or(0, |id| self.host.audio().amplitude(id)))
+            .map_or(0, |scene| scene.text_strlen(self.scope, target) as i32))
+    }
+
+    fn sound_amplitude(&self, target: &[u8], class: Option<&[u8]>) -> Result<u32> {
+        Ok(self.scene.map_or(0, |scene| {
+            scene.voice_or_sound_amplitude(self.scope, target, class, self.host.audio())
+        }))
     }
 
     fn module_file_name(&self) -> Result<Vec<u8>> {
-        // Walk on CP932 character boundaries so 0x5C trail bytes are never mistaken for '\'.
-        let mut start = 0;
-        let mut p = 0;
-        while p < self.file_path.len() {
-            let len = width(self.file_path, p);
-            if len == 1 && matches!(self.file_path[p], b'/' | b'\\') {
-                start = p + 1;
-            }
-            p += len;
-        }
-        Ok(self.file_path[start..].to_vec())
+        Ok(script_basename(self.file_path).to_vec())
     }
 
     fn enable_backlog(&self) -> Result<bool> {
@@ -312,6 +342,7 @@ impl Activation {
 pub struct Vm {
     pub(crate) sources: Sources,
     pub(crate) vfs: Option<Arc<Vfs>>,
+    pub(crate) config: SystemConfig,
     pub(crate) processes: Vec<Process>,
     pub(crate) locals: HashMap<(u64, FrameId), Vec<Vec<u8>>>,
     pub(crate) running: usize,
@@ -323,6 +354,7 @@ pub struct Vm {
     pub(crate) system: SystemState,
     pub(crate) needs_present_process_sync: bool,
     pub(crate) restored_during_step: bool,
+    pub read_text: ReadTextMap,
     pub backlog: Backlog,
     pub variables: Variables,
 }
@@ -334,12 +366,31 @@ impl Vm {
         sources: Sources,
         chapter: Chapter,
         vfs: Option<Arc<Vfs>>,
-        host: Box<dyn Host>,
+        mut host: Box<dyn Host>,
     ) -> Self {
-        let scene = vfs.as_ref().map(|v| Scene::new(Arc::clone(v)));
+        let config = vfs
+            .as_deref()
+            .and_then(|v| SystemConfig::load(v).ok())
+            .unwrap_or_default();
+        let system = SystemState::from_config(&config);
+        if config.loaded_from_ini {
+            let audio = host.audio_mut();
+            audio.set_category_gain(Category::Bgm, system.sound_bgm, system.sound_volume_bgm);
+            audio.set_category_gain(Category::Se, system.sound_se, system.sound_volume_se);
+            audio.set_category_gain(
+                Category::Voice,
+                system.sound_voice,
+                system.sound_volume_voice,
+            );
+        }
+        let backlog = Backlog::with_word_in_row(config.word_in_row);
+        let scene = vfs
+            .as_ref()
+            .map(|v| Scene::with_config(Arc::clone(v), config.clone()));
         Self {
             sources,
             vfs,
+            config,
             processes: vec![Process::new(None, None, id, body, chapter)],
             running: 0,
             locals: HashMap::new(),
@@ -348,12 +399,17 @@ impl Vm {
             pointer_position: None,
             scene,
             host,
-            system: SystemState::default(),
+            system,
             needs_present_process_sync: true,
             restored_during_step: false,
-            backlog: Backlog::new(),
+            read_text: ReadTextMap::new(),
+            backlog,
             variables: Variables::default(),
         }
+    }
+
+    pub fn config(&self) -> &SystemConfig {
+        &self.config
     }
 
     /// Inspect script execution, leaving a decoded host call at its source PC.
@@ -564,6 +620,18 @@ impl Vm {
             }
             break p;
         };
+        // Track foreground read progress per script file (`0x45DB10`) and cancel skip on unread
+        // Chapter/Scene lines unless `$SYSTEM_skip_absolute` is set.
+        if self.running == 0 && matches!(frame.kind, Kind::Chapter | Kind::Scene) {
+            let base = script_basename(&file.path);
+            let was_read = self.read_text.visit(base, &file.bytes, pc);
+            if !was_read && self.system.skip != 0 && !self.system.skip_absolute {
+                self.system.skip = 0;
+                if self.variables.get(b"$SYSTEM_skip").is_some() {
+                    let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
+                }
+            }
+        }
         let action = self.dispatch(id, frame, pc, s).with_context(|| {
             format!(
                 "{} / {} at byte {pc}",
@@ -579,11 +647,28 @@ impl Vm {
     }
 
     fn dispatch(&mut self, id: FrameId, frame: &Frame, pc: usize, s: &[u8]) -> Result<Action> {
-        if let Some(&(start, end)) = frame.skips.iter().find(|(start, _)| *start == pc) {
-            ensure!(
-                !s[start..].starts_with(b"<"),
-                "dialogue selection needs a text handler"
-            );
+        if let Some((skip_idx, &(start, end))) = frame
+            .skips
+            .iter()
+            .enumerate()
+            .find(|(_, (start, _))| *start == pc)
+        {
+            if s[start..].starts_with(b"<") {
+                // Native `<PRE>` handoff (`0x45FBD0`): jump past `</PRE>` and seed
+                // `$SYSTEM_present_preprocess` and `$SYSTEM_present_text` from the first label.
+                if let Some(label) = frame.labels.iter().find(|l| l.skip == skip_idx) {
+                    let _ = self.variables.set(
+                        b"$SYSTEM_present_preprocess",
+                        Value::Text(label.box_name.clone()),
+                    );
+                    let mut text_ref = Vec::with_capacity(1 + label.text_id.len());
+                    text_ref.push(b'@');
+                    text_ref.extend_from_slice(&label.text_id);
+                    let _ = self
+                        .variables
+                        .set(b"$SYSTEM_present_text", Value::Text(text_ref));
+                }
+            }
             self.processes[self.running].stack.last_mut().unwrap().pc = end;
             return Ok(Action::Skip);
         }
@@ -920,12 +1005,195 @@ impl Vm {
                 scene.create_sound(scope, name, category, path, self.host.audio_mut())?;
                 Ok(CommandOutcome::Continue)
             }
+            CommandId::SetFont => {
+                let scene = self.scene.as_mut().unwrap();
+                scene.set_font(
+                    bound.get(0),
+                    bound.get(1),
+                    bound.get(2),
+                    bound.get(3),
+                    bound.get(4),
+                    bound.get(5),
+                )?;
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::CreateText => {
+                let vars = &self.variables;
+                let resolve_var = |var_name: &[u8]| vars.get(var_name).map(Value::token);
+                let scene = self.scene.as_mut().unwrap();
+                scene.create_text(
+                    scope,
+                    bound.get_or_empty(0),
+                    bound.get_or_empty(1),
+                    bound.get_or_empty(2),
+                    bound.get_or_empty(3),
+                    bound.get_or_empty(4),
+                    bound.get_or_empty(5),
+                    bound.get_or_empty(6),
+                    &resolve_var,
+                    self.host.audio_mut(),
+                )?;
+                self.tick_texts()?;
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::LoadText => {
+                let frame_name = bound.get_or_empty(0);
+                let box_name = bound.get_or_empty(1);
+                let raw_pattern = bound.get_or_empty(2);
+                let stripped = raw_pattern.strip_prefix(b"@").unwrap_or(raw_pattern);
+                let (prefix, is_wildcard) = match stripped.iter().position(|&b| b == b'*') {
+                    Some(star) => (&stripped[..star], true),
+                    None => (stripped, false),
+                };
+                let box_w = bound
+                    .get(3)
+                    .and_then(integer_token)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(800);
+                let box_h = bound
+                    .get(4)
+                    .and_then(integer_token)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(600);
+                let x_spacing = bound
+                    .get(5)
+                    .filter(|s| !s.eq_ignore_ascii_case(b"null"))
+                    .and_then(integer_token)
+                    .unwrap_or(self.config.margin_line);
+                let y_spacing = bound
+                    .get(6)
+                    .filter(|s| !s.eq_ignore_ascii_case(b"null"))
+                    .and_then(integer_token)
+                    .unwrap_or(self.config.margin_row);
+
+                // Prefer a matching frame currently active on the foreground stack, else scan chapter.
+                let active_match = self.processes.first().and_then(|p| {
+                    p.stack.iter().rev().find_map(|a| {
+                        let f = &self.sources.files[a.id.slot].frames[a.id.frame];
+                        (a.chapter == chapter && f.name == frame_name).then_some(a.id)
+                    })
+                });
+                let target_frame = active_match.or_else(|| {
+                    chapter.slots().find_map(|slot| {
+                        self.sources.files[slot].frames.iter().enumerate().find_map(
+                            |(frame_idx, f)| {
+                                (f.name == frame_name).then_some(FrameId {
+                                    slot,
+                                    frame: frame_idx,
+                                })
+                            },
+                        )
+                    })
+                });
+                if let Some(fid) = target_frame {
+                    let file = Arc::clone(&self.sources.files[fid.slot]);
+                    let frame = &file.frames[fid.frame];
+                    let matched: Vec<_> = frame
+                        .labels
+                        .iter()
+                        .filter(|l| {
+                            l.box_name == box_name
+                                && if is_wildcard {
+                                    l.text_id.starts_with(prefix)
+                                } else {
+                                    l.text_id == prefix
+                                }
+                        })
+                        .collect();
+                    let vars = &self.variables;
+                    let resolve_var = |var_name: &[u8]| vars.get(var_name).map(Value::token);
+                    let scene = self.scene.as_mut().unwrap();
+                    let audio = self.host.audio_mut();
+                    for label in matched {
+                        let end =
+                            if file.bytes.get(label.end..).is_some_and(|s| {
+                                s.len() >= 6 && s[..6].eq_ignore_ascii_case(b"</pre>")
+                            }) {
+                                label.end
+                            } else {
+                                label.end.saturating_add(1).min(file.bytes.len())
+                            };
+                        let raw_bytes = if label.start <= end && end <= file.bytes.len() {
+                            &file.bytes[label.start..end]
+                        } else {
+                            &[]
+                        };
+                        scene.load_text_label(
+                            scope,
+                            frame_name,
+                            box_name,
+                            &label.text_id,
+                            raw_bytes,
+                            label.start,
+                            box_w,
+                            box_h,
+                            x_spacing,
+                            y_spacing,
+                            &resolve_var,
+                            audio,
+                        )?;
+                    }
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::SetBaseTextInterval => {
+                let ms = decimal(bound.get_or_empty(0));
+                if ms >= 0 {
+                    self.system.text_interval = ms;
+                    let _ = self
+                        .variables
+                        .set(b"$SYSTEM_text_interval", Value::Number(f64::from(ms)));
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::MoviePlay => {
+                let path = bound.get_or_empty(0);
+                let allow_interrupt = bound
+                    .get(1)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
+                if path.is_empty() {
+                    return Ok(CommandOutcome::Continue);
+                }
+                let Some(vfs) = &self.vfs else {
+                    return Ok(CommandOutcome::Continue);
+                };
+                let Some(file) = vfs.find_loose(path)? else {
+                    return Ok(CommandOutcome::Continue);
+                };
+                let saved_skip = self.system.skip;
+                let now = self.now_ms;
+                let Some(fg) = ForegroundMovie::open(
+                    &file,
+                    path.to_vec(),
+                    allow_interrupt,
+                    saved_skip,
+                    now,
+                    self.host.audio_mut(),
+                )?
+                else {
+                    return Ok(CommandOutcome::Continue);
+                };
+                self.system.skip = 0;
+                if self.variables.get(b"$SYSTEM_skip").is_some() {
+                    let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
+                }
+                if let Some(scene) = &mut self.scene {
+                    if let Some(mut prev) = scene.foreground_movie.take() {
+                        prev.stop(self.host.audio_mut());
+                    }
+                    scene.foreground_movie = Some(fg);
+                }
+                Ok(CommandOutcome::Wait(WaitKind::Movie))
+            }
             CommandId::Request => {
-                let Action::Request { target, .. } = action else {
+                let Action::Request { target, verb } = action else {
                     unreachable!()
                 };
                 let scene = self.scene.as_mut().unwrap();
                 scene.request(scope, target, bound.get(1), self.host.audio_mut())?;
+                if matches!(verb.as_slice(), b"Enter" | b"PushText") {
+                    self.tick_texts()?;
+                }
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetVolume => {
@@ -1064,10 +1332,20 @@ impl Vm {
             }
             CommandId::Reset => Ok(CommandOutcome::Reset),
             CommandId::Exit => Ok(CommandOutcome::Exit),
-            CommandId::Wait => Ok(CommandOutcome::Wait(WaitKind::Time {
-                ms: parse_duration(bound.get_or_empty(0)),
-            })),
+            CommandId::Wait => {
+                let raw = parse_duration(bound.get_or_empty(0));
+                let mult = self.system.play_speed_multiplier();
+                let ms = if (mult - 1.0).abs() < f64::EPSILON || raw == 0 {
+                    raw
+                } else {
+                    ((raw as f64) / mult).floor().max(1.0) as u64
+                };
+                Ok(CommandOutcome::Wait(WaitKind::Time { ms }))
+            }
             CommandId::WaitKey => {
+                if self.system.skip != 0 {
+                    return Ok(CommandOutcome::Continue);
+                }
                 // A numeric zero polls immediately; an omitted or nonnumeric (or -1)
                 // operand passes INFINITE to the original Win32 key wait.
                 let timeout_ms = integer_token(bound.get_or_empty(0))
@@ -1081,7 +1359,8 @@ impl Vm {
             | CommandId::WaitMove
             | CommandId::WaitZoom
             | CommandId::WaitRotate
-            | CommandId::WaitShake => {
+            | CommandId::WaitShake
+            | CommandId::WaitText => {
                 let mask = match spec.id {
                     CommandId::WaitAction | CommandId::WaitPlay => ActionMask::ALL,
                     CommandId::WaitFade => ActionMask::FADE,
@@ -1089,6 +1368,7 @@ impl Vm {
                     CommandId::WaitZoom => ActionMask::ZOOM,
                     CommandId::WaitRotate => ActionMask::ROTATE,
                     CommandId::WaitShake => ActionMask::SHAKE,
+                    CommandId::WaitText => ActionMask::TEXT,
                     _ => unreachable!(),
                 };
                 Ok(standalone_action_wait(
@@ -1133,11 +1413,27 @@ impl Vm {
                     bound.get_or_empty(wait_index),
                 ))
             }
+            CommandId::Delete => {
+                let Action::Command { name, args } = action else {
+                    unreachable!()
+                };
+                let scene = self.scene.as_mut().unwrap();
+                scene.execute_command_in(scope, name, args, self.host.audio_mut())?;
+                for i in 1..self.processes.len() {
+                    if let Some(owner) = self.processes[i].inline_owner {
+                        if self.scene.as_ref().unwrap().node(owner).is_none() {
+                            self.processes[i].stop();
+                            self.processes[i].inline_owner = None;
+                            self.processes[i].prefix = None;
+                        }
+                    }
+                }
+                Ok(CommandOutcome::Continue)
+            }
             CommandId::CreateChoice
             | CommandId::CreateMask
             | CommandId::CreateMovie
             | CommandId::CreateName
-            | CommandId::Delete
             | CommandId::SetLoop
             | CommandId::SetNextFocus => {
                 let Action::Command { name, args } = action else {
@@ -1161,7 +1457,7 @@ impl Vm {
         let prev_window_full = self.system.window_full;
         let prev_show_cursor = self.system.show_cursor;
         let prev_video_aspect = self.system.video_aspect_fixed;
-        self.system = SystemState::default();
+        self.system = SystemState::from_config(&self.config);
         let mut system_writes = self.variables.system_entries();
         // Apply `SYSTEM_show_cursor` before `SYSTEM_break_play_movie` so its native fallthrough
         // does not clobber an explicit `SYSTEM_break_play_movie` value, and apply lock flags last
@@ -1209,6 +1505,9 @@ impl Vm {
             self.system.sound_voice,
             self.system.sound_volume_voice,
         );
+        if let Some(scene) = &mut self.scene {
+            scene.text_erase = self.system.text_erase;
+        }
     }
 
     fn apply_system_hooks_inner(&mut self, writes: &[(Vec<u8>, Value)], emit_side_effects: bool) {
@@ -1294,6 +1593,9 @@ impl Vm {
                     if self.system.menu_lock {
                         self.system.skip = 0;
                         self.system.text_erase = false;
+                        if let Some(scene) = &mut self.scene {
+                            scene.text_erase = false;
+                        }
                     }
                 }
                 b"SYSTEM_backlog_lock" => {
@@ -1310,11 +1612,17 @@ impl Vm {
                 }
                 b"SYSTEM_text_erase" => {
                     self.system.text_erase = value_as_bool(value);
+                    if let Some(scene) = &mut self.scene {
+                        scene.text_erase = self.system.text_erase;
+                    }
                 }
                 b"SYSTEM_text_erase_lock" => {
                     self.system.text_erase_lock = value_as_bool(value);
                     if self.system.text_erase_lock {
                         self.system.text_erase = false;
+                        if let Some(scene) = &mut self.scene {
+                            scene.text_erase = false;
+                        }
                     }
                 }
                 b"SYSTEM_text_interval" => {

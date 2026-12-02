@@ -71,7 +71,7 @@ pub(super) fn comment(s: &[u8], p: usize) -> Option<usize> {
 
 /// Return the matching right brace. An ASCII backslash and the trail byte
 /// of a CP932 character ending in 0x5c have different effects on quotes.
-pub(super) fn closing_brace(s: &[u8], open: usize) -> Result<usize> {
+pub(crate) fn closing_brace(s: &[u8], open: usize) -> Result<usize> {
     let mut depth = 0;
     let mut quoted = false;
     let mut backslash = false;

@@ -161,6 +161,15 @@ impl AudioBackend for SdlAudio {
         Ok(())
     }
 
+    fn create_movie_audio(&mut self, id: SoundId, path: &std::path::Path) -> Result<bool> {
+        // Probe and open FFmpeg outside the mixer lock so the SDL3 audio callback never stalls.
+        let Some(prepared) = SoftwareAudio::prepare_movie_audio(path)? else {
+            return Ok(false);
+        };
+        self.lock_mixer().insert_prepared(id, prepared);
+        Ok(true)
+    }
+
     fn remove(&mut self, id: SoundId) {
         // Drop the removed track (and its open file handle) after releasing the lock.
         let removed = self.lock_mixer().remove_track(id);

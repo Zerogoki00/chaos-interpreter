@@ -1,10 +1,139 @@
 use super::{exact_target, sprite_position, Kind, Node, Object, Scene, SceneScope};
 use crate::image::ImageSurface;
 use crate::movie::MovieDecoder;
-use crate::sound::AudioBackend;
+use crate::sound::{AudioBackend, Playback, SoundId};
 use anyhow::{Context, Result};
 use std::ops::Deref;
 use std::path::Path;
+
+/// Reserved audio track ID for fullscreen foreground `MoviePlay` (never collides with scene `ObjectId`).
+pub const FOREGROUND_MOVIE_SOUND_ID: SoundId = SoundId(u64::MAX);
+
+/// Fullscreen foreground movie started by `MoviePlay(path, allowInterrupt)` (`0x40F150`, `0x4560C0`).
+pub struct ForegroundMovie {
+    pub guest_path: Vec<u8>,
+    pub allow_interrupt: bool,
+    pub saved_skip: i32,
+    decoder: MovieDecoder,
+    started_at: u64,
+    last_copy: u64,
+    has_audio: bool,
+}
+
+impl ForegroundMovie {
+    pub fn open(
+        file: &Path,
+        guest_path: Vec<u8>,
+        allow_interrupt: bool,
+        saved_skip: i32,
+        now: u64,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<Option<Self>> {
+        let Some(decoder) = MovieDecoder::open(file, false)
+            .with_context(|| format!("opening foreground movie {}", file.display()))?
+        else {
+            return Ok(None);
+        };
+        let has_audio = audio.create_movie_audio(FOREGROUND_MOVIE_SOUND_ID, file)?;
+        if has_audio {
+            audio.set_loop(FOREGROUND_MOVIE_SOUND_ID, false);
+            audio.set_playback(FOREGROUND_MOVIE_SOUND_ID, Playback::Playing);
+        }
+        Ok(Some(Self {
+            guest_path,
+            allow_interrupt,
+            saved_skip,
+            decoder,
+            started_at: now,
+            last_copy: now,
+            has_audio,
+        }))
+    }
+
+    pub fn path(&self) -> &Path {
+        self.decoder.path()
+    }
+
+    pub fn surface(&self) -> &ImageSurface {
+        self.decoder.surface()
+    }
+
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.decoder.duration_ms()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.decoder.finished()
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.has_audio
+    }
+
+    pub fn elapsed_ms(&self, now: u64) -> u64 {
+        now.saturating_sub(self.started_at)
+    }
+
+    pub fn next_deadline(&self, now: u64) -> Option<u64> {
+        if self.decoder.finished() {
+            return None;
+        }
+        if let Some(dur) = self.decoder.duration_ms().filter(|&d| d > 0) {
+            let end = self.started_at.saturating_add(dur);
+            if end > now {
+                return Some(end);
+            }
+            return Some(now.saturating_add(1));
+        }
+        Some(self.last_copy.saturating_add(32).max(now.saturating_add(1)))
+    }
+
+    pub fn advance_to(&mut self, now: u64, audio: &mut dyn AudioBackend) -> Result<()> {
+        if self.decoder.finished() {
+            return Ok(());
+        }
+        let elapsed = now.saturating_sub(self.started_at);
+        let past_known_end = self
+            .decoder
+            .duration_ms()
+            .is_some_and(|dur| dur > 0 && elapsed >= dur);
+        if past_known_end || now.saturating_sub(self.last_copy) >= 32 {
+            self.decoder.sample_foreground(elapsed).with_context(|| {
+                format!(
+                    "sampling foreground movie {} at {elapsed} ms",
+                    self.path().display()
+                )
+            })?;
+            self.last_copy = now;
+            if self.decoder.finished() && self.has_audio {
+                audio.remove(FOREGROUND_MOVIE_SOUND_ID);
+                self.has_audio = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stop(&mut self, audio: &mut dyn AudioBackend) {
+        if self.has_audio {
+            audio.remove(FOREGROUND_MOVIE_SOUND_ID);
+            self.has_audio = false;
+        }
+    }
+
+    pub(crate) fn sync_audio(&mut self, now: u64, audio: &mut dyn AudioBackend) -> Result<()> {
+        let has_audio = audio.create_movie_audio(FOREGROUND_MOVIE_SOUND_ID, self.path())?;
+        self.has_audio = has_audio;
+        if has_audio && !self.decoder.finished() {
+            let elapsed = now.saturating_sub(self.started_at);
+            audio.set_loop(FOREGROUND_MOVIE_SOUND_ID, false);
+            if elapsed > 0 {
+                audio.seek_ms(FOREGROUND_MOVIE_SOUND_ID, elapsed);
+            }
+            audio.set_playback(FOREGROUND_MOVIE_SOUND_ID, Playback::Playing);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MovieClock {
@@ -23,9 +152,18 @@ pub struct Movie {
     pub(crate) clock: MovieClock,
     pub(crate) last_copy: u64,
     pub(crate) seek_offset_ms: u64,
+    pub(crate) has_audio: bool,
 }
 
 impl Movie {
+    pub fn sound_id(&self) -> SoundId {
+        SoundId(self.node.id.0)
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.has_audio
+    }
+
     pub fn path(&self) -> &Path {
         self.decoder.path()
     }
@@ -127,10 +265,11 @@ impl Movie {
             clock,
             last_copy,
             seek_offset_ms,
+            has_audio: false,
         })
     }
 
-    pub(super) fn advance_to(&mut self, now: u64) -> Result<()> {
+    pub(super) fn advance_to(&mut self, now: u64, audio: &mut dyn AudioBackend) -> Result<()> {
         let MovieClock::Playing { started_at } = self.clock else {
             return Ok(());
         };
@@ -148,12 +287,20 @@ impl Movie {
             if self.decoder.finished() {
                 self.clock = MovieClock::Stopped;
                 self.seek_offset_ms = 0;
+                if self.has_audio {
+                    audio.set_playback(self.sound_id(), Playback::Stopped);
+                }
             }
         }
         Ok(())
     }
 
-    pub(super) fn seek_ms(&mut self, ms: u64, now: u64) -> Result<()> {
+    pub(super) fn seek_ms(
+        &mut self,
+        ms: u64,
+        now: u64,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<()> {
         // Native `0x4433C9` ignores `SetStream` at or beyond `movie.duration_ms`.
         let applied = self
             .decoder
@@ -163,11 +310,17 @@ impl Movie {
             return Ok(());
         }
         self.last_copy = now;
+        if self.has_audio {
+            audio.seek_ms(self.sound_id(), ms);
+        }
         match self.clock {
             MovieClock::Playing { .. } => {
                 if self.decoder.finished() {
                     self.clock = MovieClock::Stopped;
                     self.seek_offset_ms = 0;
+                    if self.has_audio {
+                        audio.set_playback(self.sound_id(), Playback::Stopped);
+                    }
                 } else {
                     self.clock = MovieClock::Playing { started_at: now };
                     self.seek_offset_ms = ms;
@@ -184,7 +337,12 @@ impl Movie {
         Ok(())
     }
 
-    pub(super) fn request(&mut self, word: &[u8], now: u64) -> Result<()> {
+    pub(super) fn request(
+        &mut self,
+        word: &[u8],
+        now: u64,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<()> {
         match (word, &self.clock) {
             // Native `0x456910` (`Movie::Stop`) returns immediately when already Stopped.
             (b"Stop", MovieClock::Stopped) => {}
@@ -193,8 +351,15 @@ impl Movie {
                 self.last_copy = now;
                 self.seek_offset_ms = 0;
                 self.clock = if word == b"Play" && !self.decoder.finished() {
+                    if self.has_audio {
+                        audio.seek_ms(self.sound_id(), 0);
+                        audio.set_playback(self.sound_id(), Playback::Playing);
+                    }
                     MovieClock::Playing { started_at: now }
                 } else {
+                    if self.has_audio {
+                        audio.set_playback(self.sound_id(), Playback::Stopped);
+                    }
                     MovieClock::Stopped
                 };
             }
@@ -205,10 +370,16 @@ impl Movie {
                         .saturating_add(self.seek_offset_ms),
                 };
                 self.seek_offset_ms = 0;
+                if self.has_audio {
+                    audio.set_playback(self.sound_id(), Playback::Paused);
+                }
             }
             (b"Resume", MovieClock::Paused { elapsed }) => {
                 self.seek_offset_ms = *elapsed;
                 self.clock = MovieClock::Playing { started_at: now };
+                if self.has_audio {
+                    audio.set_playback(self.sound_id(), Playback::Playing);
+                }
             }
             _ => {}
         }
@@ -259,7 +430,15 @@ impl Scene {
             } else {
                 MovieClock::Playing { started_at: now }
             };
-            self.insert_object(
+            let next_id = super::ObjectId(self.last_order + 1);
+            let has_audio = audio.create_movie_audio(SoundId(next_id.0), &file)?;
+            if has_audio {
+                audio.set_loop(SoundId(next_id.0), looping);
+                if matches!(clock, MovieClock::Playing { .. }) {
+                    audio.set_playback(SoundId(next_id.0), Playback::Playing);
+                }
+            }
+            let id = self.insert_object(
                 scope.manager,
                 name,
                 Kind::Movie,
@@ -277,9 +456,11 @@ impl Scene {
                         clock,
                         last_copy: now,
                         seek_offset_ms: 0,
+                        has_audio,
                     }))
                 },
             );
+            debug_assert_eq!(id, next_id);
         } else {
             self.remove_at(scope.manager, name, audio);
         }
