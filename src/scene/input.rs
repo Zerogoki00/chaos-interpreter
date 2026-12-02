@@ -111,14 +111,18 @@ impl Scene {
         sounds.sort_unstable();
         for id in sounds {
             if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
-                // Native choice state activation (`0x441819`) stops before playing so rapid
-                // re-hover retriggers an already-playing hover SE from frame 0.
-                if audio.is_playing(sound.sound_id()) {
-                    audio.set_playback(sound.sound_id(), Playback::Stopped);
+                let sid = sound.sound_id();
+                // Native choice state activation (`0x441819`) unconditionally stops before playing
+                // so rapid re-hover, paused, or pre-seeked choice SE always restarts from frame 0.
+                // Skip the redundant Stop on non-tracking mock backends when idle so their
+                // callback logs stay minimal.
+                let (playing, pos) = audio.playback_state(sid);
+                if audio.tracks_playback() || playing || pos > 0 {
+                    audio.set_playback(sid, Playback::Stopped);
                 }
                 sound.playback = Playback::Playing;
-                audio.set_playback(sound.sound_id(), Playback::Playing);
-                sound.backend_playing = audio.is_playing(sound.sound_id());
+                audio.set_playback(sid, Playback::Playing);
+                sound.backend_playing = audio.is_playing(sid);
                 if audio.tracks_playback() && !sound.backend_playing {
                     sound.playback = Playback::Stopped;
                 }

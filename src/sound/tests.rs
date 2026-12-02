@@ -799,5 +799,343 @@ fn vorbis_seek_matches_linear_decode_across_short_mid_and_near_eof_offsets() -> 
     assert_eq!(dec.read_frames(&mut tail)?, 10);
     dec.seek_frame(ch08_total)?;
     assert_eq!(dec.read_frames(&mut tail)?, 0);
+
+    // Linear playback of ch08.ogg across corrupt-CRC page seq=52 must pad the missing gap with
+    // silence so total decoded frames match `total_frames` and post-gap frames match `seek_frame`.
+    let mut linear_ch08 = AudioDecoder::open(&ch08)?;
+    let mut ch08_all = Vec::with_capacity(ch08_total as usize);
+    let mut chunk = vec![[0i16; 2]; 8192];
+    loop {
+        let n = linear_ch08.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        ch08_all.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(ch08_all.len(), ch08_total as usize);
+    dec.seek_frame(445_000)?;
+    let mut seek_445k = vec![[0i16; 2]; 256];
+    assert_eq!(dec.read_frames(&mut seek_445k)?, 256);
+    let post_gap_diff = ch08_all[445_000..445_256]
+        .iter()
+        .zip(&seek_445k)
+        .map(|(a, b)| {
+            (i32::from(a[0]) - i32::from(b[0]))
+                .abs()
+                .max((i32::from(a[1]) - i32::from(b[1])).abs())
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        post_gap_diff <= 1,
+        "ch08.ogg linear playback desynced from seek_frame(445000) by {post_gap_diff}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn vorbis_handles_multipage_start_delay_trailing_bytes_corrupt_tail_and_chained_streams(
+) -> Result<()> {
+    use super::decode::AudioDecoder;
+    use std::path::PathBuf;
+
+    fn ogg_crc32(page: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for (i, &byte) in page.iter().enumerate() {
+            let b = if (22..26).contains(&i) { 0 } else { byte };
+            crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                if (crc & 0x8000_0000) != 0 {
+                    crc = (crc << 1) ^ 0x04c1_1db7;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    }
+
+    fn shift_ogg_granules(orig: &[u8], delta: i64) -> Vec<u8> {
+        let mut out = orig.to_vec();
+        let mut pos = 0usize;
+        while pos + 27 <= out.len() {
+            assert_eq!(&out[pos..pos + 4], b"OggS");
+            let nsegs = usize::from(out[pos + 26]);
+            let body: usize = out[pos + 27..pos + 27 + nsegs]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            let end = pos + 27 + nsegs + body;
+            let granule = i64::from_le_bytes(out[pos + 6..pos + 14].try_into().unwrap());
+            if granule > 0 {
+                let new_g = granule + delta;
+                assert!(new_g > 0, "granule underflow {granule} + {delta}");
+                out[pos + 6..pos + 14].copy_from_slice(&new_g.to_le_bytes());
+                let crc = ogg_crc32(&out[pos..end]);
+                out[pos + 22..pos + 26].copy_from_slice(&crc.to_le_bytes());
+            }
+            pos = end;
+        }
+        out
+    }
+
+    fn corrupt_page_seq(orig: &[u8], target_seq: u32) -> Vec<u8> {
+        let mut out = orig.to_vec();
+        let mut pos = 0usize;
+        while pos + 27 <= out.len() {
+            let seq = u32::from_le_bytes(out[pos + 18..pos + 22].try_into().unwrap());
+            let nsegs = usize::from(out[pos + 26]);
+            let body: usize = out[pos + 27..pos + 27 + nsegs]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            let end = pos + 27 + nsegs + body;
+            if seq == target_seq {
+                out[pos + 22] ^= 0xff;
+                break;
+            }
+            pos = end;
+        }
+        out
+    }
+
+    let game_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let dir = tempdir()?;
+    let mut chunk = vec![[0i16; 2]; 8192];
+
+    // 1. Multi-page Ogg Vorbis with genuine start_delay=700 on both small (linear seek scan)
+    //    and large (> 1 MiB, binary bisection) files.
+    for (label, rel_path) in [
+        ("voice_delay", "voice/ch01/00100010ta.ogg"),
+        ("bgm_delay", "sound/bgm/ch00.ogg"),
+    ] {
+        let orig = fs::read(game_dir.join(rel_path))?;
+        let shifted = shift_ogg_granules(&orig, -700);
+        let orig_name = format!("{label}_orig.ogg");
+        let delay_name = format!("{label}_700.ogg");
+        fs::write(dir.path().join(&orig_name), &orig)?;
+        fs::write(dir.path().join(&delay_name), &shifted)?;
+        let tvfs = Vfs::mount(dir.path())?;
+
+        let mut orig_dec = AudioDecoder::open(&SoundSource {
+            category: Category::Bgm,
+            asset: Some(tvfs.resolve(orig_name.as_bytes())?),
+        })?;
+        let mut orig_all = Vec::with_capacity(orig_dec.info().total_frames as usize);
+        loop {
+            let n = orig_dec.read_frames(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            orig_all.extend_from_slice(&chunk[..n]);
+        }
+
+        let mut del_dec = AudioDecoder::open(&SoundSource {
+            category: Category::Bgm,
+            asset: Some(tvfs.resolve(delay_name.as_bytes())?),
+        })?;
+        let del_total = del_dec.info().total_frames as usize;
+        assert_eq!(del_total, orig_all.len() - 700, "{label}");
+        let mut del_all = Vec::with_capacity(del_total);
+        loop {
+            let n = del_dec.read_frames(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            del_all.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(del_all.len(), del_total, "{label}");
+        let lin_diff = del_all
+            .iter()
+            .zip(&orig_all[700..])
+            .map(|(a, b)| {
+                (i32::from(a[0]) - i32::from(b[0]))
+                    .abs()
+                    .max((i32::from(a[1]) - i32::from(b[1])).abs())
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(lin_diff <= 1, "{label} linear diff={lin_diff}");
+
+        for &t in &[
+            0usize,
+            10,
+            441,
+            8192,
+            del_total / 4,
+            del_total / 2,
+            (del_total * 3) / 4,
+            del_total - 500,
+            del_total - 1,
+        ] {
+            del_dec.seek_frame(t as u64)?;
+            let mut got = vec![[0i16; 2]; 1024];
+            let n = del_dec.read_frames(&mut got)?;
+            let exp_len = (del_total - t).min(got.len());
+            assert_eq!(n, exp_len, "{label} seek({t}) len");
+            let diff = got[..n]
+                .iter()
+                .zip(&orig_all[700 + t..700 + t + n])
+                .map(|(a, b)| {
+                    (i32::from(a[0]) - i32::from(b[0]))
+                        .abs()
+                        .max((i32::from(a[1]) - i32::from(b[1])).abs())
+                })
+                .max()
+                .unwrap_or(0);
+            assert!(diff <= 1, "{label} seek({t}) diff={diff}");
+        }
+    }
+
+    // 2. Trailing non-Ogg bytes after EOS must not truncate `total_frames` or break near-EOF seek.
+    let voice_orig = fs::read(game_dir.join("voice/ch01/00100010ta.ogg"))?;
+    let mut with_tail = voice_orig.clone();
+    with_tail.extend_from_slice(b"TAGtrailing_metadata_padding_bytes_1234567890");
+    fs::write(dir.path().join("with_tail.ogg"), &with_tail)?;
+
+    // 3. Corrupt-CRC page inside trailing 256 KiB must preserve `total_frames` and keep linear
+    //    playback timestamp-aligned with post-gap seeks.
+    let corrupted_tail = corrupt_page_seq(&voice_orig, 5);
+    fs::write(dir.path().join("corrupt_tail.ogg"), &corrupted_tail)?;
+
+    // 4. Chained physical Ogg stream (two different serials concatenated) stops at stream 1 EOS.
+    let mut second = voice_orig.clone();
+    let mut pos = 0;
+    while pos + 27 <= second.len() {
+        let nsegs = usize::from(second[pos + 26]);
+        let body: usize = second[pos + 27..pos + 27 + nsegs]
+            .iter()
+            .map(|&b| usize::from(b))
+            .sum();
+        let end = pos + 27 + nsegs + body;
+        let ser =
+            u32::from_le_bytes(second[pos + 14..pos + 18].try_into().unwrap()).wrapping_add(1);
+        second[pos + 14..pos + 18].copy_from_slice(&ser.to_le_bytes());
+        let crc = ogg_crc32(&second[pos..end]);
+        second[pos + 22..pos + 26].copy_from_slice(&crc.to_le_bytes());
+        pos = end;
+    }
+    let mut chained = voice_orig.clone();
+    chained.extend_from_slice(&second);
+    fs::write(dir.path().join("chained.ogg"), &chained)?;
+
+    let tvfs = Vfs::mount(dir.path())?;
+    let expected_total = AudioDecoder::open(&SoundSource {
+        category: Category::Voice,
+        asset: Some(tvfs.resolve(b"voice_delay_orig.ogg")?),
+    })?
+    .info()
+    .total_frames;
+
+    let mut tail_dec = AudioDecoder::open(&SoundSource {
+        category: Category::Voice,
+        asset: Some(tvfs.resolve(b"with_tail.ogg")?),
+    })?;
+    assert_eq!(tail_dec.info().total_frames, expected_total);
+    tail_dec.seek_frame(expected_total - 10)?;
+    let mut small = vec![[0i16; 2]; 32];
+    assert_eq!(tail_dec.read_frames(&mut small)?, 10);
+
+    let mut cor_dec = AudioDecoder::open(&SoundSource {
+        category: Category::Voice,
+        asset: Some(tvfs.resolve(b"corrupt_tail.ogg")?),
+    })?;
+    assert_eq!(cor_dec.info().total_frames, expected_total);
+    let mut cor_all = Vec::with_capacity(expected_total as usize);
+    loop {
+        let n = cor_dec.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        cor_all.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(cor_all.len(), expected_total as usize);
+    let check_off = (expected_total - 500) as usize;
+    cor_dec.seek_frame(check_off as u64)?;
+    let mut cor_seek = vec![[0i16; 2]; 256];
+    assert_eq!(cor_dec.read_frames(&mut cor_seek)?, 256);
+    let cor_diff = cor_all[check_off..check_off + 256]
+        .iter()
+        .zip(&cor_seek)
+        .map(|(a, b)| (i32::from(a[0]) - i32::from(b[0])).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(cor_diff <= 1, "corrupt_tail linear vs seek diff={cor_diff}");
+    // Seeking directly inside the silence-padded gap before EOS must also match linear output.
+    let gap_off = 75_000usize;
+    cor_dec.seek_frame(gap_off as u64)?;
+    let mut gap_seek = vec![[0i16; 2]; 512];
+    assert_eq!(cor_dec.read_frames(&mut gap_seek)?, 512);
+    assert_eq!(&gap_seek[..], &cor_all[gap_off..gap_off + 512]);
+
+    let mut chain_dec = AudioDecoder::open(&SoundSource {
+        category: Category::Voice,
+        asset: Some(tvfs.resolve(b"chained.ogg")?),
+    })?;
+    assert_eq!(chain_dec.info().total_frames, expected_total);
+    let mut chain_read = 0u64;
+    loop {
+        let n = chain_dec.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        chain_read += n as u64;
+    }
+    assert_eq!(chain_read, expected_total);
+    Ok(())
+}
+
+#[test]
+fn mixer_advance_to_is_monotonic_pause_if_playing_rejects_eof_and_loop_seek_wraps() -> Result<()> {
+    let dir = tempdir()?;
+    // 200 ms stereo 44.1 kHz WAV: [0..100ms) = 4,000, [100..200ms) = 12,000.
+    let mut frames = Vec::with_capacity(8_820);
+    frames.extend(std::iter::repeat_n([4_000i16, 4_000i16], 4_410));
+    frames.extend(std::iter::repeat_n([12_000i16, 12_000i16], 4_410));
+    fs::write(
+        dir.path().join("tone.wav"),
+        make_wav(44_100, 2, 16, &[], &pcm16_bytes(&frames, 2)),
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let src = SoundSource {
+        category: Category::Se,
+        asset: find_asset(&vfs, b"tone")?,
+    };
+    let mut audio = SoftwareAudio::new();
+    let id = SoundId(1);
+    audio.create(id, &src)?;
+    audio.set_playback(id, Playback::Playing);
+
+    // 1. Out-of-order `advance_to` must NOT rewind `rendered_output_frames` and double-advance.
+    audio.advance_to(100);
+    assert_eq!(audio.playback_state(id), (true, 100));
+    audio.advance_to(50);
+    assert_eq!(audio.playback_state(id), (true, 100));
+    audio.advance_to(100);
+    assert_eq!(audio.playback_state(id), (true, 100));
+
+    // 2. `pause_if_playing` pauses active tracks, but rejects an already-finished (EOF) track
+    //    without resurrecting it as Paused at frame 0.
+    assert!(audio.pause_if_playing(id));
+    assert_eq!(audio.playback_state(id), (false, 100));
+    assert_eq!(audio.remain_ms(id), 100);
+    audio.set_playback(id, Playback::Playing);
+    audio.advance_to(250);
+    assert_eq!(audio.playback_state(id), (false, 0));
+    assert!(!audio.pause_if_playing(id));
+    assert_eq!(audio.remain_ms(id), 0);
+    assert_eq!(audio.amplitude(id), 0);
+
+    // 3. Seeking a Playing looping track to `duration_ms` wraps to `loop_start` with primed amp.
+    audio.set_loop(id, true);
+    audio.set_loop_point(id, 100, 200);
+    audio.set_playback(id, Playback::Playing);
+    audio.seek_ms(id, 200);
+    assert_eq!(audio.playback_state(id), (true, 100));
+    assert_eq!(audio.amplitude(id), 12_000);
     Ok(())
 }

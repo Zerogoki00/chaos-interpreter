@@ -391,7 +391,15 @@ impl Track {
         if self.decoder.is_silent() {
             return;
         }
-        let target = frame.min(self.info.total_frames);
+        let mut target = frame.min(self.info.total_frames);
+        if self.playback == Playback::Playing && self.looping && target >= self.info.total_frames {
+            let (loop_start, limit) = self.active_loop_range();
+            if limit == 0 || loop_start >= limit {
+                self.stop_at_eof();
+                return;
+            }
+            target = loop_start;
+        }
         self.frame_pos = target;
         self.frac_pos = 0.0;
         self.amp_ring.clear();
@@ -399,6 +407,8 @@ impl Track {
         self.buf_start = target;
         if self.decoder.seek_frame(target).is_ok() {
             self.decoder_pos = target;
+        } else {
+            self.decoder_pos = u64::MAX;
         }
         if self.playback == Playback::Playing {
             if !self.looping && target >= self.info.total_frames {
@@ -454,9 +464,12 @@ impl Track {
             }
             Playback::Stopped => {
                 self.stop_at_eof();
-                if !self.decoder.is_silent() {
-                    let _ = self.decoder.seek_frame(0);
-                    self.decoder_pos = 0;
+                if !self.decoder.is_silent() && self.decoder_pos != 0 {
+                    if self.decoder.seek_frame(0).is_ok() {
+                        self.decoder_pos = 0;
+                    } else {
+                        self.decoder_pos = u64::MAX;
+                    }
                 }
             }
         }
@@ -787,7 +800,8 @@ impl Track {
             let step = self.effective_rate() / f64::from(MIXER_SAMPLE_RATE);
             let total = self.frac_pos + (delta_output_frames as f64) * step;
             let whole = total.floor() as u64;
-            (whole, total - (whole as f64))
+            let frac = (total - (whole as f64)).clamp(0.0, 1.0 - f64::EPSILON);
+            (whole, frac)
         };
 
         if advance_frames == 0 {
@@ -1070,11 +1084,11 @@ impl AudioBackend for SoftwareAudio {
 
     fn advance_to(&mut self, now_ms: u64) {
         let target_frames = ((u128::from(now_ms) * u128::from(MIXER_SAMPLE_RATE)) / 1000) as u64;
-        let delta_frames = target_frames.saturating_sub(self.rendered_output_frames);
-        self.rendered_output_frames = target_frames;
-        if delta_frames == 0 {
+        if target_frames <= self.rendered_output_frames {
             return;
         }
+        let delta_frames = target_frames - self.rendered_output_frames;
+        self.rendered_output_frames = target_frames;
         for track in self.tracks.values_mut() {
             track.advance_headless(delta_frames);
         }
@@ -1109,6 +1123,22 @@ impl AudioBackend for SoftwareAudio {
         self.tracks
             .get(&id)
             .is_some_and(|t| t.playback == Playback::Playing)
+    }
+
+    fn pause_if_playing(&mut self, id: SoundId) -> bool {
+        if let Some(track) = self.tracks.get_mut(&id) {
+            if track.playback == Playback::Playing {
+                track.playback = Playback::Paused;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn playback_state(&self, id: SoundId) -> (bool, u64) {
+        self.tracks.get(&id).map_or((false, 0), |t| {
+            (t.playback == Playback::Playing, t.position_ms())
+        })
     }
 
     fn tracks_playback(&self) -> bool {

@@ -28,6 +28,47 @@ const VORBIS_SEEK_PREROLLS: [u64; 3] = [VORBIS_SEEK_PREROLL_FRAMES, 65_536, u64:
 /// (`4 * OGG_PAGE_MAX_SIZE`, guaranteeing at least the final two pages are seen).
 const OGG_TAIL_SCAN_BYTES: u64 = 256 * 1024;
 
+/// Direct (unreflected, zero-init, zero-xorout) CRC-32 lookup table with polynomial `0x04C11DB7`
+/// used by RFC 3533 Ogg page headers.
+const OGG_CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut r = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            if (r & 0x8000_0000) != 0 {
+                r = (r << 1) ^ 0x04c1_1db7;
+            } else {
+                r <<= 1;
+            }
+            bit += 1;
+        }
+        table[i] = r;
+        i += 1;
+    }
+    table
+};
+
+/// Verify the RFC 3533 CRC-32 checksum embedded at bytes `22..26` of an Ogg page.
+fn ogg_page_crc_valid(page: &[u8]) -> bool {
+    if page.len() < 27 {
+        return false;
+    }
+    let stored = u32::from_le_bytes([page[22], page[23], page[24], page[25]]);
+    let mut crc = 0u32;
+    for &b in &page[..22] {
+        crc = (crc << 8) ^ OGG_CRC_TABLE[((crc >> 24) as u8 ^ b) as usize];
+    }
+    for _ in 0..4 {
+        crc = (crc << 8) ^ OGG_CRC_TABLE[(crc >> 24) as usize];
+    }
+    for &b in &page[26..] {
+        crc = (crc << 8) ^ OGG_CRC_TABLE[((crc >> 24) as u8 ^ b) as usize];
+    }
+    crc == stored
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct OggPageBounds {
     /// True when the very first audio page of the Vorbis bitstream also carries the EOS flag.
@@ -36,6 +77,9 @@ struct OggPageBounds {
     last_page_prev_absgp: Option<u64>,
     /// Granule position of the EOS (final) audio page, if found.
     last_page_absgp: Option<u64>,
+    /// True when a sequence-number discontinuity exists immediately before the final valid audio
+    /// page (e.g. a corrupt-CRC page right before EOS was dropped).
+    last_page_has_gap: bool,
 }
 
 /// Inspect Ogg page headers at the start and tail of `stream` without decoding audio packets.
@@ -122,7 +166,7 @@ fn probe_ogg_page_bounds(stream: &mut AssetStream) -> OggPageBounds {
     let tail_len = (file_len - tail_start) as usize;
     let mut tail = vec![0u8; tail_len];
     if stream.seek(SeekFrom::Start(tail_start)).is_ok() && stream.read_exact(&mut tail).is_ok() {
-        let parse_page_at = |off: usize| -> Option<(u8, i64, u32, usize)> {
+        let parse_page_at = |off: usize| -> Option<(u8, i64, u32, u32, usize)> {
             if off.checked_add(27)? > tail.len() || &tail[off..off + 4] != b"OggS" {
                 return None;
             }
@@ -132,6 +176,7 @@ fn probe_ogg_page_bounds(stream: &mut AssetStream) -> OggPageBounds {
             let htype = tail[off + 5];
             let granule = i64::from_le_bytes(tail[off + 6..off + 14].try_into().ok()?);
             let page_serial = u32::from_le_bytes(tail[off + 14..off + 18].try_into().ok()?);
+            let page_seq = u32::from_le_bytes(tail[off + 18..off + 22].try_into().ok()?);
             let nsegs = usize::from(tail[off + 26]);
             let segs_end = off.checked_add(27)?.checked_add(nsegs)?;
             if segs_end > tail.len() {
@@ -142,37 +187,50 @@ fn probe_ogg_page_bounds(stream: &mut AssetStream) -> OggPageBounds {
                 .map(|&b| usize::from(b))
                 .sum();
             let next = segs_end.checked_add(body_len)?;
-            if next > tail.len() {
+            if next > tail.len() || !ogg_page_crc_valid(&tail[off..next]) {
                 return None;
             }
-            if next < tail.len() && (next + 4 > tail.len() || &tail[next..next + 4] != b"OggS") {
-                return None;
-            }
-            Some((htype, granule, page_serial, next))
+            Some((htype, granule, page_serial, page_seq, next))
         };
 
-        // Locate the first valid Ogg page sync inside `tail`, then walk page-by-page.
-        let mut cursor = (0..tail.len().saturating_sub(26))
-            .find(|&i| &tail[i..i + 4] == b"OggS" && parse_page_at(i).is_some());
+        // Walk valid-CRC Ogg pages inside `tail`, rescanning forward past any mid-page start or
+        // corrupt-CRC page and accepting an EOS page even if trailing non-Ogg bytes follow it.
+        let mut off = 0usize;
         let mut prev_absgp: Option<u64> = None;
         let mut last_absgp: Option<u64> = None;
-        while let Some(off) = cursor {
-            let Some((htype, granule, page_serial, next)) = parse_page_at(off) else {
-                break;
-            };
-            if page_serial == serial {
-                if granule > 0 {
-                    prev_absgp = last_absgp;
-                    last_absgp = Some(granule as u64);
-                }
-                if (htype & 0x04) != 0 {
-                    break;
+        let mut last_valid_seq: Option<u32> = None;
+        let mut pending_gap = false;
+        let mut last_page_has_gap = false;
+        while off + 27 <= tail.len() {
+            if &tail[off..off + 4] == b"OggS" {
+                if let Some((htype, granule, page_serial, page_seq, next)) = parse_page_at(off) {
+                    if page_serial == serial {
+                        let seq_gap =
+                            last_valid_seq.is_some_and(|prev| page_seq != prev.wrapping_add(1));
+                        pending_gap |= seq_gap;
+                        if granule > 0 {
+                            prev_absgp = last_absgp;
+                            last_absgp = Some(granule as u64);
+                            last_page_has_gap = pending_gap;
+                            pending_gap = false;
+                        }
+                        last_valid_seq = Some(page_seq);
+                        if (htype & 0x04) != 0 {
+                            if pending_gap {
+                                last_page_has_gap = true;
+                            }
+                            break;
+                        }
+                    }
+                    off = next;
+                    continue;
                 }
             }
-            cursor = (next < tail.len()).then_some(next);
+            off += 1;
         }
         bounds.last_page_prev_absgp = prev_absgp;
         bounds.last_page_absgp = last_absgp;
+        bounds.last_page_has_gap = last_page_has_gap;
     }
 
     let _ = stream.seek(SeekFrom::Start(0));
@@ -340,6 +398,7 @@ pub(crate) struct VorbisStream {
     start_delay: u64,
     is_single_audio_page: bool,
     last_page_prev_absgp: Option<u64>,
+    last_page_has_gap: bool,
     info: StreamInfo,
     sample_buf: Option<SampleBuffer<i16>>,
     pending: Vec<[i16; 2]>,
@@ -417,6 +476,9 @@ impl VorbisStream {
                         break;
                     }
                     Err(SymphoniaError::ResetRequired) => {
+                        if reader.tracks().iter().all(|t| t.id != track_id) {
+                            break;
+                        }
                         decoder.reset();
                     }
                     Err(err) => return Err(err.into()),
@@ -441,6 +503,7 @@ impl VorbisStream {
             start_delay,
             is_single_audio_page: bounds.is_single_audio_page,
             last_page_prev_absgp: bounds.last_page_prev_absgp,
+            last_page_has_gap: bounds.last_page_has_gap,
             info: StreamInfo {
                 sample_rate,
                 channels,
@@ -518,15 +581,20 @@ impl VorbisStream {
             self.pending.clear();
             self.pending_pos = 0;
             self.leading_silence = 0;
-            self.reader
-                .seek(
-                    SeekMode::Accurate,
-                    SeekTo::TimeStamp {
-                        ts: prime_ts,
-                        track_id: self.track_id,
-                    },
-                )
-                .with_context(|| format!("seeking Vorbis stream to frame {target}"))?;
+            match self.reader.seek(
+                SeekMode::Accurate,
+                SeekTo::TimeStamp {
+                    ts: prime_ts,
+                    track_id: self.track_id,
+                },
+            ) {
+                Ok(_) => {}
+                Err(_) if prime_ts > self.start_ts => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("seeking Vorbis stream to frame {target}"));
+                }
+            }
             self.decoder.reset();
 
             if prime_ts == self.start_ts {
@@ -540,11 +608,12 @@ impl VorbisStream {
         Ok(())
     }
 
-    fn is_before_last_page(&self, ts: u64) -> bool {
+    fn allow_gap_pad(&self, ts: u64) -> bool {
         !self.is_single_audio_page
-            && self
-                .last_page_prev_absgp
-                .is_none_or(|prev| ts < prev.saturating_add(self.start_delay))
+            && (self.last_page_has_gap
+                || self
+                    .last_page_prev_absgp
+                    .is_none_or(|prev| ts < prev.saturating_add(self.start_delay)))
     }
 
     fn advance_to_ts_from_start(&mut self, target_ts: u64) -> Result<()> {
@@ -557,7 +626,7 @@ impl VorbisStream {
             if frames_decoded == 0 {
                 continue;
             }
-            let cur_ts = if pkt_ts > stream_ts && self.is_before_last_page(stream_ts) {
+            let cur_ts = if pkt_ts > stream_ts && self.allow_gap_pad(stream_ts) {
                 pkt_ts
             } else {
                 stream_ts
@@ -598,7 +667,7 @@ impl VorbisStream {
                     pkt_ts
                 }
                 Some(expected) => {
-                    if pkt_ts > expected && self.is_before_last_page(expected) {
+                    if pkt_ts > expected && self.allow_gap_pad(expected) {
                         pkt_ts
                     } else {
                         expected
@@ -633,6 +702,11 @@ impl VorbisStream {
                     return Ok(None);
                 }
                 Err(SymphoniaError::ResetRequired) => {
+                    // A chained physical Ogg stream replaced the track list with a new serial;
+                    // treat the original logical bitstream as finished.
+                    if self.reader.tracks().iter().all(|t| t.id != self.track_id) {
+                        return Ok(None);
+                    }
                     self.decoder.reset();
                     continue;
                 }
@@ -711,9 +785,21 @@ impl VorbisStream {
                 written += want;
                 continue;
             }
+            let expected_ts = self
+                .start_ts
+                .saturating_add(self.start_delay)
+                .saturating_add(self.current_frame);
             match self.decode_next_packet()? {
                 Some((_, 0)) => continue,
-                Some(_) => continue,
+                Some((pkt_ts, _)) => {
+                    // If `OggReader` dropped a corrupt-CRC page midstream (such as shipped
+                    // `sound/bgm/ch08.ogg` page `seq=52`), pad the missing frames with silence so
+                    // linear playback stays timestamp-aligned with `seek_frame` and `total_frames`.
+                    if pkt_ts > expected_ts && self.allow_gap_pad(expected_ts) {
+                        self.leading_silence = pkt_ts - expected_ts;
+                    }
+                    continue;
+                }
                 None => {
                     self.eof = true;
                     break;

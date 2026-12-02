@@ -4714,3 +4714,125 @@ chapter main {
     assert_eq!(hover_saved, (nss_emulator::save::SavedPlayback::Stopped, 0));
     Ok(())
 }
+
+#[test]
+fn choice_retriggers_paused_or_seeked_sound_movie_set_stream_ignores_eof_and_pause_after_eof_stops(
+) -> Result<()> {
+    use nss_emulator::host::HeadlessHost;
+    use nss_emulator::sound::Playback;
+
+    let root = tempdir()?;
+    let frames = vec![[6_000i16, 6_000i16]; 22_050]; // 500 ms WAV
+    fs::write(root.path().join("se.wav"), synth_wav_16(44_100, 2, &frames))?;
+    fs::write(
+        root.path().join("clip.nut"),
+        include_bytes!("../fixtures/movie_timestamps.nut"),
+    )?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    // 1. Choice sound seeked while Stopped or Paused mid-stream must restart from 0 ms on hover.
+    CreateChoice("btn");
+    CreateColor("btn/MouseUsual/hit", 1, 0, 0, 20, 20, WHITE);
+    CreateSound("btn/MouseOver/hover", SE, "se");
+    SetStream("btn/MouseOver/hover", 300);
+
+    // 2. Movie SetStream >= duration_ms (200 ms) must be ignored without stopping or corrupting frame.
+    CreateMovie("mv", 1, 0, 0, false, false, "clip.nut");
+    Wait(40);
+    SetStream("mv", 9999);
+    SetStream("mv", 200);
+    $mv_dur = DurationTime("mv");
+    $mv_rem = RemainTime("mv");
+
+    // 3. Separate sound for EOF-then-Pause race check.
+    CreateSound("s", SE, "se");
+    Request("s", Play);
+    WaitKey();
+    Request("s", Pause);
+    $s_rem_after_pause = RemainTime("s");
+
+    select {
+        case btn: {}
+    }
+}
+"#,
+    )?;
+
+    let mut vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    // Run until WaitKey() (after Wait(40) and out-of-range Movie SetStream calls).
+    for _ in 0..200 {
+        if vm.step()?.is_some() {
+            continue;
+        }
+        if let Some(deadline) = vm.next_deadline() {
+            vm.advance_to(deadline)?;
+        } else {
+            break;
+        }
+    }
+
+    // Movie must still be playing at its 40 ms picture (not stopped/clobbered by SetStream(9999/200)).
+    let mv = vm.scene().unwrap().movie(b"mv").unwrap();
+    assert!(mv.is_playing(), "out-of-range SetStream stopped movie");
+    assert_eq!(mv.frame_pts_us(), 40_000);
+    assert_eq!(vm.variables.get(b"$mv_dur"), Some(&Value::Number(200.0)));
+    assert_eq!(vm.variables.get(b"$mv_rem"), Some(&Value::Number(160.0)));
+
+    // Simulate real-time SdlAudio reaching EOF on "s" right before `Request("s", Pause)`, then
+    // restore the headless mixer clock epoch back to `now` for subsequent `vm.advance_to` calls.
+    let s_id = vm.scene().unwrap().sounds().get(b"s").unwrap().sound_id();
+    let now = vm.guest_time_ms();
+    vm.host_mut().audio_mut().advance_to(now + 600);
+    vm.host_mut().audio_mut().sync_clock_ms(now);
+    assert!(!vm.host().audio().is_playing(s_id));
+
+    // Wake WaitKey -> executes `Request("s", Pause)` and parks at `select`.
+    vm.key_pressed();
+    for _ in 0..200 {
+        if vm.step()?.is_some() {
+            continue;
+        }
+        if vm.waiting_for_choice() {
+            break;
+        }
+    }
+    assert!(vm.waiting_for_choice());
+    assert_eq!(
+        vm.scene().unwrap().sounds().get(b"s").unwrap().playback,
+        Playback::Stopped,
+        "Pause after backend EOF must settle to Stopped, not resurrect Paused at 0 ms"
+    );
+    assert_eq!(
+        vm.variables.get(b"$s_rem_after_pause"),
+        Some(&Value::Number(0.0))
+    );
+
+    // Hover button whose sound was pre-seeked to 300 ms while Stopped -> must restart from 0 ms!
+    let hover_id = vm
+        .scene()
+        .unwrap()
+        .sounds()
+        .get(b"btn/MouseOver/hover")
+        .unwrap()
+        .sound_id();
+    assert_eq!(vm.host().audio().position_ms(hover_id), 300);
+    vm.pointer(Some((5, 5)));
+    assert_eq!(vm.host().audio().playback_state(hover_id), (true, 0));
+
+    // Advance 150 ms, pause hover sound manually on backend & scene, leave and re-hover -> restarts at 0 ms!
+    let t = vm.guest_time_ms();
+    vm.advance_to(t + 150)?;
+    assert_eq!(vm.host().audio().position_ms(hover_id), 150);
+    vm.pointer(None);
+    vm.host_mut().audio_mut().pause_if_playing(hover_id);
+    assert_eq!(vm.host().audio().playback_state(hover_id), (false, 150));
+    vm.pointer(Some((5, 5)));
+    assert_eq!(vm.host().audio().playback_state(hover_id), (true, 0));
+    Ok(())
+}

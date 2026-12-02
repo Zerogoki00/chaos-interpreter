@@ -737,6 +737,58 @@ fn installed_ogg_vorbis_ch00_and_00100010ta_timing_loop_seek_amplitude_and_wait_
             "unexpected WaitPlay completion time {} ms",
             vm.guest_time_ms()
         );
+
+        // 3. Installed MPEG-PS movie (`dx/mvout.ngs`) exposes stream duration on open and
+        //    ignores out-of-range `SetStream` without stopping or corrupting its frame.
+        std::fs::create_dir_all(tmp.join("dx"))?;
+        std::fs::copy(game_dir().join("dx/mvout.ngs"), tmp.join("dx/mvout.ngs"))?;
+        std::fs::write(
+            tmp.join("nss/00_boot.nss"),
+            b"\nchapter main {\n\
+                CreateMovie(\"mv\", 1, 0, 0, false, false, \"dx/mvout.ngs\");\n\
+                $mv_dur0 = DurationTime(\"mv\");\n\
+                $mv_rem0 = RemainTime(\"mv\");\n\
+                Wait(64);\n\
+                SetStream(\"mv\", 99999);\n\
+                $mv_rem64 = RemainTime(\"mv\");\n\
+                WaitKey();\n\
+            }\n",
+        )?;
+        let mv_vfs = Vfs::mount(&tmp)?;
+        let mv_ctx = ScriptContext::load(&mv_vfs, b"nss/00_boot.nss", b"main")?;
+        let mut mv_vm = Vm::with_host(
+            &mv_ctx,
+            std::sync::Arc::clone(&mv_vfs),
+            Box::new(HeadlessHost::with_software_audio()),
+        );
+        for _ in 0..200 {
+            if mv_vm.step()?.is_some() {
+                continue;
+            }
+            if let Some(deadline) = mv_vm.next_deadline() {
+                mv_vm.advance_to(deadline)?;
+            } else {
+                break;
+            }
+        }
+        let mv = mv_vm.scene().unwrap().movie(b"mv").unwrap();
+        assert!(mv.is_playing());
+        let mv_dur0 = match mv_vm.variables.get(b"$mv_dur0") {
+            Some(Value::Number(v)) => *v as u64,
+            other => anyhow::bail!("unexpected $mv_dur0: {other:?}"),
+        };
+        assert!(
+            (600..=750).contains(&mv_dur0),
+            "unexpected dx/mvout.ngs duration {mv_dur0} ms"
+        );
+        assert_eq!(
+            mv_vm.variables.get(b"$mv_rem0"),
+            Some(&Value::Number(mv_dur0 as f64))
+        );
+        assert_eq!(
+            mv_vm.variables.get(b"$mv_rem64"),
+            Some(&Value::Number((mv_dur0 - 64) as f64))
+        );
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&tmp);

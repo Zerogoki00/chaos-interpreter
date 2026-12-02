@@ -232,6 +232,14 @@ impl AudioBackend for SdlAudio {
         self.lock_mixer().is_playing(id)
     }
 
+    fn pause_if_playing(&mut self, id: SoundId) -> bool {
+        self.lock_mixer().pause_if_playing(id)
+    }
+
+    fn playback_state(&self, id: SoundId) -> (bool, u64) {
+        self.lock_mixer().playback_state(id)
+    }
+
     fn tracks_playback(&self) -> bool {
         true
     }

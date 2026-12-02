@@ -1517,12 +1517,10 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                 seek_offset_ms: m.seek_offset_ms,
             },
             Object::Sound(s) => {
-                // Read position before `is_playing` so a real-time backend EOF cannot save
-                // `Playing` paired with a post-EOF reset position of 0.
-                let raw_pos = audio.position_ms(s.sound_id());
+                let (playing, raw_pos) = audio.playback_state(s.sound_id());
                 let finished_on_backend = s.playback == Playback::Playing
                     && (s.backend_playing || audio.tracks_playback())
-                    && !audio.is_playing(s.sound_id());
+                    && !playing;
                 let (playback, position_ms) = if finished_on_backend {
                     (Playback::Stopped, 0)
                 } else {

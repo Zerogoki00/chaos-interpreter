@@ -42,6 +42,43 @@ impl Movie {
         matches!(self.clock, MovieClock::Playing { .. })
     }
 
+    /// Known movie stream duration in milliseconds (from video stream header or observed EOF).
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.decoder.duration_ms()
+    }
+
+    /// Current logical stream cursor in milliseconds for `RemainTime` / `PassageTime` (`0x456AC0`).
+    pub fn position_ms(&self, now: u64) -> u64 {
+        let raw = match self.clock {
+            MovieClock::Playing { started_at } => now
+                .saturating_sub(started_at)
+                .saturating_add(self.seek_offset_ms),
+            MovieClock::Paused { elapsed } => elapsed,
+            MovieClock::Stopped => {
+                if self.decoder.finished() {
+                    return self.duration_ms().unwrap_or(0);
+                }
+                self.seek_offset_ms
+            }
+        };
+        match self.duration_ms() {
+            Some(dur) if dur > 0 && self.looping => raw % dur,
+            Some(dur) => raw.min(dur),
+            None => raw,
+        }
+    }
+
+    fn displayed_elapsed_ms(&self) -> u64 {
+        match self.clock {
+            MovieClock::Playing { started_at } => self
+                .last_copy
+                .saturating_sub(started_at)
+                .saturating_add(self.seek_offset_ms),
+            MovieClock::Paused { elapsed } => elapsed,
+            MovieClock::Stopped => self.seek_offset_ms,
+        }
+    }
+
     /// Remaining time until the next 32 ms sample tick for a playing non-looping movie.
     pub fn remaining_ms(&self, now: u64) -> Option<u64> {
         match self.clock {
@@ -116,9 +153,20 @@ impl Movie {
     }
 
     pub(super) fn seek_ms(&mut self, ms: u64, now: u64) -> Result<()> {
+        // Native `0x4433C9` ignores `SetStream` at or beyond `movie.duration_ms`.
+        if self.decoder.duration_ms().is_some_and(|dur| ms >= dur) {
+            return Ok(());
+        }
+        let prev_elapsed = self.displayed_elapsed_ms();
         self.decoder
             .sample(ms, self.looping)
             .with_context(|| format!("seeking movie {} to {ms} ms", self.path().display()))?;
+        // For containers without header duration (e.g. test NUT clips), `sample` discovers exact
+        // `known_end_ms` at EOF; if `ms >= dur`, restore the previous displayed frame untouched.
+        if self.decoder.known_end_ms().is_some_and(|dur| ms >= dur) {
+            self.decoder.sample(prev_elapsed, self.looping)?;
+            return Ok(());
+        }
         self.last_copy = now;
         match self.clock {
             MovieClock::Playing { .. } => {
@@ -144,7 +192,11 @@ impl Movie {
     pub(super) fn request(&mut self, word: &[u8], now: u64) -> Result<()> {
         match (word, &self.clock) {
             (b"Stop", MovieClock::Stopped) => {
-                self.seek_offset_ms = 0;
+                if self.seek_offset_ms > 0 {
+                    self.decoder.sample(0, self.looping)?;
+                    self.last_copy = now;
+                    self.seek_offset_ms = 0;
+                }
             }
             (b"Play" | b"Stop", _) => {
                 self.decoder.sample(0, self.looping)?;

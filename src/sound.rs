@@ -97,6 +97,24 @@ pub trait AudioBackend {
     fn is_playing(&self, _id: SoundId) -> bool {
         false
     }
+    /// Atomically transition a currently playing sound to [`Playback::Paused`], returning `true`
+    /// if paused or `false` if a playback-tracking backend had already stopped at EOF.
+    ///
+    /// Non-tracking backends (`!tracks_playback()`, e.g. `NullAudio`) unconditionally forward
+    /// `set_playback(id, Playback::Paused)` and return `true`.
+    fn pause_if_playing(&mut self, id: SoundId) -> bool {
+        if self.tracks_playback() && !self.is_playing(id) {
+            return false;
+        }
+        self.set_playback(id, Playback::Paused);
+        true
+    }
+    /// Atomically read `(is_playing, position_ms)` so real-time backends cannot observe a
+    /// half-transitioned EOF between separate calls.
+    fn playback_state(&self, id: SoundId) -> (bool, u64) {
+        let pos = self.position_ms(id);
+        (self.is_playing(id), pos)
+    }
     /// Returns `true` if this backend accurately reports active playback via [`Self::is_playing`].
     /// `NullAudio` returns `false` so headless scripts keep `Playing` sounds alive until `Stop`.
     fn tracks_playback(&self) -> bool {

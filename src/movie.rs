@@ -114,6 +114,12 @@ impl MovieDecoder {
         Some(u64::try_from(ms).unwrap_or(u64::MAX))
     }
 
+    /// Stream duration in milliseconds: exact decoded EOF once observed, otherwise the video
+    /// stream's probed header duration if positive.
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.known_end_ms().or(self.reader.probed_duration_ms)
+    }
+
     pub fn sample(&mut self, elapsed_ms: u64, looping: bool) -> Result<()> {
         let Rational(num, den) = self.reader.time_base;
         let elapsed = u128::from(elapsed_ms) * den as u128 / (num as u128 * 1000);
@@ -164,6 +170,7 @@ struct VideoReader {
     origin: Option<(i64, u64)>,
     estimated_pts: u64,
     nominal_duration: u64,
+    probed_duration_ms: Option<u64>,
     draining: bool,
 }
 
@@ -210,6 +217,15 @@ impl VideoReader {
         } else {
             1
         };
+        let probed_duration_ms = {
+            let dur = stream.duration();
+            if dur > 0 {
+                let ms = u128::from(dur as u64) * time_base.0 as u128 * 1000 / time_base.1 as u128;
+                Some(u64::try_from(ms).unwrap_or(u64::MAX))
+            } else {
+                None
+            }
+        };
         let mut codec =
             ffmpeg::codec::context::Context::from_parameters(stream.parameters())?.decoder();
         codec.set_packet_time_base(time_base);
@@ -220,6 +236,7 @@ impl VideoReader {
             video,
             time_base,
             nominal_duration,
+            probed_duration_ms,
             origin: None,
             estimated_pts: 0,
             draining: false,

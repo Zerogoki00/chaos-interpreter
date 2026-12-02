@@ -312,12 +312,10 @@ impl Scene {
         for obj in self.objects.values_mut() {
             if let Object::Sound(sound) = obj {
                 let id = sound.sound_id();
-                // Read position before `is_playing` so a concurrent real-time EOF cannot yield
-                // `Playing` paired with a post-EOF reset position of 0.
-                let pos = audio.position_ms(id);
+                let (playing, pos) = audio.playback_state(id);
                 if sound.playback == Playback::Playing
                     && (sound.backend_playing || audio.tracks_playback())
-                    && !audio.is_playing(id)
+                    && !playing
                 {
                     sound.playback = Playback::Stopped;
                     sound.backend_playing = false;
@@ -1083,15 +1081,19 @@ impl Scene {
                 }
                 (b"Pause", Object::Sound(sound)) => {
                     if sound.playback == Playback::Playing {
-                        if (sound.backend_playing || audio.tracks_playback())
-                            && !audio.is_playing(sound.sound_id())
+                        let id = sound.sound_id();
+                        if sound.backend_playing
+                            && !audio.tracks_playback()
+                            && !audio.is_playing(id)
                         {
                             sound.playback = Playback::Stopped;
                             sound.backend_playing = false;
-                        } else {
+                        } else if audio.pause_if_playing(id) {
                             sound.playback = Playback::Paused;
                             sound.backend_playing = false;
-                            audio.set_playback(sound.sound_id(), Playback::Paused);
+                        } else {
+                            sound.playback = Playback::Stopped;
+                            sound.backend_playing = false;
                         }
                     }
                 }
@@ -1407,25 +1409,43 @@ impl Scene {
     }
 
     fn object_remain_time(&self, obj: &Object, audio: &dyn AudioBackend) -> u64 {
-        if let Object::Sound(sound) = obj {
-            // Native `0x43B7B8` -> `0x461230`: for decoded streams, `RemainTime` reflects live
-            // stream remaining ms (`0` when stopped). When the backend reports no stream duration
-            // (e.g. `NullAudio` or `SILENT`), fall back to active sound tweens.
-            if audio.duration_ms(sound.sound_id()) > 0 {
-                return audio.remain_ms(sound.sound_id());
+        match obj {
+            Object::Sound(sound) => {
+                // Native `0x43B7B8` -> `0x461230`: for decoded streams, `RemainTime` reflects live
+                // stream remaining ms (`0` when stopped). When the backend reports no stream
+                // duration (e.g. `NullAudio` or `SILENT`), fall back to active sound tweens.
+                if audio.duration_ms(sound.sound_id()) > 0 {
+                    return audio.remain_ms(sound.sound_id());
+                }
             }
+            Object::Movie(movie) => {
+                // Native `0x43B7CC`: `RemainTime` returns `duration_ms - position_ms` when known.
+                if let Some(dur) = movie.duration_ms() {
+                    return dur.saturating_sub(movie.position_ms(self.now));
+                }
+            }
+            _ => {}
         }
         self.object_action_left(obj, ActionMask::ALL)
     }
 
     fn object_duration_time(&self, obj: &Object, audio: &dyn AudioBackend) -> u64 {
-        if let Object::Sound(sound) = obj {
-            // Native `0x43B98E`: `DurationTime` returns the stream duration unconditionally,
-            // even while Stopped.
-            let dur = audio.duration_ms(sound.sound_id());
-            if dur > 0 {
-                return dur;
+        match obj {
+            Object::Sound(sound) => {
+                // Native `0x43B98E`: `DurationTime` returns the stream duration unconditionally,
+                // even while Stopped.
+                let dur = audio.duration_ms(sound.sound_id());
+                if dur > 0 {
+                    return dur;
+                }
             }
+            Object::Movie(movie) => {
+                // Native `0x43B9A3`: `DurationTime` returns the movie's stream duration in ms.
+                if let Some(dur) = movie.duration_ms() {
+                    return dur;
+                }
+            }
+            _ => {}
         }
         self.object_action_duration(obj)
     }
