@@ -2773,6 +2773,21 @@ chapter main {
     WaitMove("box", true);
     $after_move_done = MilliTime();
 
+    // WaitZoom ignores active Fade, respects bounded timeouts, and waits for Zoom completion.
+    Fade("box", 200, 1000, null, false);
+    WaitZoom("box", null);
+    $after_wait_zoom_idle = MilliTime();
+    Zoom("box", 100, 2000, 2000, null, false);
+    WaitZoom("box", 40);
+    $after_wait_zoom_bounded = MilliTime();
+    WaitZoom("box", null);
+    $after_wait_zoom_done = MilliTime();
+    // WaitRotate and WaitShake execute as implemented standalone wait handlers.
+    WaitRotate("box", null);
+    WaitShake("box", null);
+    $after_wait_rotate_shake = MilliTime();
+    WaitFade("box", null);
+
     // WaitAction on a non-looping Movie waits until EOF (200ms movie sampled every 32ms -> 224ms).
     CreateMovie("m", 10, 0, 0, false, false, "clip.nut");
     Request("m", Play);
@@ -2826,16 +2841,32 @@ function Worker() {
         vm.variables.get(b"$after_move_done"),
         Some(&Value::Number(600.0))
     );
-    // 200ms movie started at t=600, sampled every 32ms -> finishes at 600 + 224 = 824ms.
+    assert_eq!(
+        vm.variables.get(b"$after_wait_zoom_idle"),
+        Some(&Value::Number(600.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_wait_zoom_bounded"),
+        Some(&Value::Number(640.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_wait_zoom_done"),
+        Some(&Value::Number(700.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_wait_rotate_shake"),
+        Some(&Value::Number(700.0))
+    );
+    // WaitFade finishes the 200ms fade at t=800; 200ms movie starts at t=800 -> finishes at 1024ms.
     assert_eq!(
         vm.variables.get(b"$after_movie"),
-        Some(&Value::Number(824.0))
+        Some(&Value::Number(1024.0))
     );
     assert_eq!(vm.variables.get(b"$worker_ran"), Some(&Value::Number(1.0)));
-    // Worker ran 250ms starting at 824 -> finished at 1074ms.
+    // Worker ran 250ms starting at 1024 -> finished at 1274ms.
     assert_eq!(
         vm.variables.get(b"$after_worker"),
-        Some(&Value::Number(1074.0))
+        Some(&Value::Number(1274.0))
     );
     Ok(())
 }
@@ -4120,5 +4151,90 @@ chapter main {
     assert!(full_vm.variables.get(b"#bg001").is_none());
     let rain = full_vm.scene().unwrap().sounds().get(b"rain").unwrap();
     assert_eq!((rain.pan, rain.frequency), (-250, 1500));
+    Ok(())
+}
+
+#[test]
+fn save_snapshot_preserves_input_triggered_choice_processes_and_negative_window_is_safe(
+) -> Result<()> {
+    use nss_emulator::save::Snapshot;
+
+    let root = tempdir()?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    // Negative window dimensions must not register an unloadable Window object.
+    CreateWindow("neg_w", 10, 0, 0, -10, 100, false);
+    CreateWindow("neg_h", 10, 0, 0, 100, -5, false);
+    CreateWindow("zero_ok", 10, 0, 0, 0, 0, false);
+
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 10, 0, 0, 8, 8, WHITE);
+    CreateProcess("a/MouseOver/p", 0, 0, 0, "OnOverA");
+    CreateProcess("a/MouseLeave/p", 0, 0, 0, "OnLeaveA");
+
+    CreateChoice("b");
+    CreateColor("b/MouseUsual/hit", 10, 20, 0, 8, 8, WHITE);
+    CreateProcess("b/MouseOver/p", 0, 0, 0, "OnOverB");
+    CreateProcess("b/MouseClick/p", 0, 0, 0, "OnClickB");
+
+    SetNextFocus("a/MouseUsual/hit", "b/MouseUsual/hit", RIGHT);
+
+    select {
+        case a: { $picked = 1; }
+        case b: { $picked = 2; }
+    }
+    $done = 1;
+}
+function OnOverA() { $over_a += 1; }
+function OnLeaveA() { $leave_a += 1; }
+function OnOverB() { $over_b += 1; }
+function OnClickB() { $click_b += 1; }
+"#,
+    )?;
+
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    run_to_end(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    assert!(vm.scene().unwrap().window(b"neg_w").is_none());
+    assert!(vm.scene().unwrap().window(b"neg_h").is_none());
+    assert!(vm.scene().unwrap().window(b"zero_ok").is_some());
+
+    // 1. Save immediately after pointer hover (before vm.step()) and verify OnOverA runs on restore.
+    vm.pointer(Some((2, 2)));
+    let after_pointer = Snapshot::from_json_bytes(&vm.save_snapshot()?.to_json_bytes()?)?;
+    let mut r_pointer = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    r_pointer.restore_snapshot(&after_pointer)?;
+    run_to_end(&mut r_pointer)?;
+    assert_eq!(
+        r_pointer.variables.get(b"$over_a"),
+        Some(&Value::Number(1.0))
+    );
+
+    // 2. Save immediately after keyboard navigate (before vm.step()) and verify OnLeaveA + OnOverB run on restore.
+    r_pointer.navigate(b"RIGHT");
+    let after_nav = Snapshot::from_json_bytes(&r_pointer.save_snapshot()?.to_json_bytes()?)?;
+    let mut r_nav = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    r_nav.restore_snapshot(&after_nav)?;
+    run_to_end(&mut r_nav)?;
+    assert_eq!(r_nav.variables.get(b"$leave_a"), Some(&Value::Number(1.0)));
+    assert_eq!(r_nav.variables.get(b"$over_b"), Some(&Value::Number(1.0)));
+
+    // 3. Save immediately after confirm (before vm.step()) and verify OnClickB runs on restore.
+    r_nav.confirm();
+    let after_confirm = Snapshot::from_json_bytes(&r_nav.save_snapshot()?.to_json_bytes()?)?;
+    let mut r_confirm = Vm::with_vfs(&ctx, vfs);
+    r_confirm.restore_snapshot(&after_confirm)?;
+    run_to_end(&mut r_confirm)?;
+    assert_eq!(
+        r_confirm.variables.get(b"$picked"),
+        Some(&Value::Number(2.0))
+    );
+    assert_eq!(
+        r_confirm.variables.get(b"$click_b"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(r_confirm.variables.get(b"$done"), Some(&Value::Number(1.0)));
     Ok(())
 }

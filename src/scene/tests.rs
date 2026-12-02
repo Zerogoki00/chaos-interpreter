@@ -1351,7 +1351,7 @@ fn create_window_validates_dimensions_and_stores_bounds() -> Result<()> {
     let mut s = Scene::new(Vfs::mount(dir.path())?);
     let mut audio = NullAudio;
 
-    // Non-numeric width/height silently skips.
+    // Non-numeric or negative width/height silently skips.
     s.create_window(
         SceneScope::ROOT,
         b"bad",
@@ -1364,6 +1364,18 @@ fn create_window_validates_dimensions_and_stores_bounds() -> Result<()> {
         &mut audio,
     )?;
     assert!(s.window(b"bad").is_none());
+    s.create_window(
+        SceneScope::ROOT,
+        b"neg",
+        b"100",
+        b"0",
+        b"0",
+        b"-10",
+        b"100",
+        Some(b"false"),
+        &mut audio,
+    )?;
+    assert!(s.window(b"neg").is_none());
 
     s.create_window(
         SceneScope::ROOT,

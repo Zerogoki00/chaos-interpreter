@@ -667,7 +667,7 @@ impl Scene {
         let (Some(width), Some(height)) = (integer_token(w_tok), integer_token(h_tok)) else {
             return Ok(());
         };
-        if name.is_empty() {
+        if width < 0 || height < 0 || name.is_empty() {
             return Ok(());
         }
         exact_target(name)?;

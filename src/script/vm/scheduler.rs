@@ -305,15 +305,21 @@ impl Vm {
             if let Some(scene) = &mut self.scene {
                 scene.pointer_in(&managers, point, self.host.audio_mut());
             }
+            let applied = self.apply_process_events();
+            debug_assert!(applied.is_ok());
         }
     }
 
     pub fn navigate(&mut self, direction: &[u8]) -> Option<(i32, i32)> {
         let managers = self.choice_managers();
         let center = if !managers.is_empty() {
-            self.scene
+            let center = self
+                .scene
                 .as_mut()
-                .and_then(|scene| scene.navigate_in(&managers, direction, self.host.audio_mut()))
+                .and_then(|scene| scene.navigate_in(&managers, direction, self.host.audio_mut()));
+            let applied = self.apply_process_events();
+            debug_assert!(applied.is_ok());
+            center
         } else {
             None
         };
@@ -357,6 +363,8 @@ impl Vm {
                 if let Some(scene) = &mut self.scene {
                     scene.clear_inactive_focus(&active);
                 }
+                let applied = self.apply_process_events();
+                debug_assert!(applied.is_ok());
             }
         }
         self.key_pressed();
