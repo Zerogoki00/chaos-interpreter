@@ -268,7 +268,11 @@ impl Vm {
             }
         }
         let chapter = process.stack.pop().unwrap().chapter;
-        let finished_object = process.stack.is_empty().then_some(process.object_id).flatten();
+        let finished_object = process
+            .stack
+            .is_empty()
+            .then_some(process.object_id)
+            .flatten();
         if process.stack.is_empty() {
             process.initializing = false;
             if let (Some(id), Some(scene)) = (finished_object, &mut self.scene) {

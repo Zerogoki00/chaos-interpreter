@@ -402,11 +402,8 @@ impl Vm {
             }
             CommandOutcome::Wait(kind) => {
                 let on = Wake::from_wait_kind(self.now_ms, kind);
-                let keep_waiting = !on.ready(
-                    self.now_ms,
-                    self.scene.as_ref().unwrap(),
-                    self.host.audio(),
-                );
+                let keep_waiting =
+                    !on.ready(self.now_ms, self.scene.as_ref().unwrap(), self.host.audio());
                 let process = &mut self.processes[self.running];
                 if keep_waiting {
                     process.wait = Some(Wait::Call { resume, on });

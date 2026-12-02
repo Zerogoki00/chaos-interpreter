@@ -22,8 +22,8 @@ use crate::vfs::{display_bytes, Vfs};
 use anyhow::{bail, ensure, Context, Result};
 pub(crate) use chapter::{Chapter, Sources};
 use scheduler::{inline_action_wait, parse_duration, standalone_action_wait};
-pub(crate) use scheduler::{Process, Wait, Wake};
 pub use scheduler::{CommandOutcome, WaitKind};
+pub(crate) use scheduler::{Process, Wait, Wake};
 pub(crate) use select::Selection;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -297,12 +297,7 @@ pub(crate) struct Activation {
 }
 
 impl Activation {
-    pub(crate) fn new(
-        id: FrameId,
-        pc: usize,
-        chapter: Chapter,
-        prefix: Option<Rc<[u8]>>,
-    ) -> Self {
+    pub(crate) fn new(id: FrameId, pc: usize, chapter: Chapter, prefix: Option<Rc<[u8]>>) -> Self {
         Self {
             id,
             pc,
@@ -772,7 +767,8 @@ impl Vm {
             if self.scene.is_some() {
                 let prefix = active.prefix.clone();
                 let scope = SceneScope::new(chapter.instance, prefix.as_deref());
-                let outcome = self.execute_command(spec, &action, &bound, chapter, scope, resume)?;
+                let outcome =
+                    self.execute_command(spec, &action, &bound, chapter, scope, resume)?;
                 self.apply_outcome(outcome, resume)?;
             }
             return Ok(action);
@@ -1186,8 +1182,9 @@ impl Vm {
                 .on_request(HostRequest::SetCursorVisible(self.system.show_cursor));
         }
         if self.system.video_aspect_fixed != prev_video_aspect {
-            self.host
-                .on_request(HostRequest::SetVideoAspectMode(self.system.video_aspect_fixed));
+            self.host.on_request(HostRequest::SetVideoAspectMode(
+                self.system.video_aspect_fixed,
+            ));
         }
         let audio = self.host.audio_mut();
         audio.set_category_gain(

@@ -440,8 +440,7 @@ fn check_opening_handoff(vm: &mut Vm, boot: FrameId) -> Result<()> {
     assert!(!vm.host().save_exists(9999));
     // Common `#` gallery progress written after Save(9999) survives live Load.
     assert_eq!(
-        vm.variables
-            .get(&guest_bytes("#bg001_01_1_崩壊渋谷_a")?),
+        vm.variables.get(&guest_bytes("#bg001_01_1_崩壊渋谷_a")?),
         Some(&Value::Number(1.0))
     );
     // Scenario `$` variable and scene objects created after Save(9999) were reverted.
@@ -494,12 +493,7 @@ fn run_until_dialogue(vm: &mut Vm) -> Result<(FrameId, usize)> {
     bail!("prologue did not reach <PRE box10> [text001] within 10000 steps")
 }
 
-fn assert_prologue_state(
-    vm: &Vm,
-    frame: FrameId,
-    pc: usize,
-    expect_save_9999: bool,
-) -> Result<()> {
+fn assert_prologue_state(vm: &Vm, frame: FrameId, pc: usize, expect_save_9999: bool) -> Result<()> {
     let ch00_name = guest_bytes("ch00_001_インターミッション０１")?;
     assert_eq!(vm.frame(frame).name, ch00_name.as_ref());
     assert!(
@@ -512,8 +506,7 @@ fn assert_prologue_state(
         Some(&Value::Text(ch00_name.into_owned()))
     );
     assert_eq!(
-        vm.variables
-            .get(&guest_bytes("#bg001_01_1_崩壊渋谷_a")?),
+        vm.variables.get(&guest_bytes("#bg001_01_1_崩壊渋谷_a")?),
         Some(&Value::Number(1.0))
     );
 
@@ -793,9 +786,7 @@ fn native_title_exit_flow_plays_movie_and_requests_exit() -> Result<()> {
                 Action::Command { name, .. } if name == b"WaitAction" => {
                     saw_wait_action = true;
                 }
-                Action::CallChapter(target)
-                    if vm.file(*target).path == b"nss/sys_close.nss" =>
-                {
+                Action::CallChapter(target) if vm.file(*target).path == b"nss/sys_close.nss" => {
                     saw_sys_close = true;
                 }
                 Action::Command { name, .. } if name == b"Exit" => {

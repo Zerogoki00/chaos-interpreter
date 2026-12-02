@@ -980,7 +980,9 @@ impl Snapshot {
                     "duplicate snapshot worker object_id {raw_oid}"
                 );
                 let scene = restored_scene.as_ref().with_context(|| {
-                    format!("snapshot worker {proc_idx} references object {raw_oid} without a scene")
+                    format!(
+                        "snapshot worker {proc_idx} references object {raw_oid} without a scene"
+                    )
                 })?;
                 ensure!(
                     matches!(scene.objects.get(&oid), Some(Object::Process { .. })),
@@ -1019,28 +1021,28 @@ impl Snapshot {
             max_instance = max_instance.max(saved.instance.saturating_add(1));
         }
 
-        let resolve_frame =
-            |instance: u64, slot_offset: usize, frame: usize| -> Result<(Chapter, FrameId)> {
-                let &chapter = chapter_map
-                    .get(&instance)
-                    .with_context(|| format!("unknown snapshot chapter instance {instance}"))?;
-                let slot = chapter
-                    .first
-                    .checked_add(slot_offset)
-                    .filter(|&s| s < chapter.end)
-                    .with_context(|| {
-                        format!(
-                            "snapshot file slot {slot_offset} out of range for chapter {instance}"
-                        )
-                    })?;
-                let file = &vm.sources.files[slot];
-                ensure!(
-                    frame < file.frames.len(),
-                    "snapshot frame index {frame} out of range for {}",
-                    display_bytes(&file.path)
-                );
-                Ok((chapter, FrameId { slot, frame }))
-            };
+        let resolve_frame = |instance: u64,
+                             slot_offset: usize,
+                             frame: usize|
+         -> Result<(Chapter, FrameId)> {
+            let &chapter = chapter_map
+                .get(&instance)
+                .with_context(|| format!("unknown snapshot chapter instance {instance}"))?;
+            let slot = chapter
+                .first
+                .checked_add(slot_offset)
+                .filter(|&s| s < chapter.end)
+                .with_context(|| {
+                    format!("snapshot file slot {slot_offset} out of range for chapter {instance}")
+                })?;
+            let file = &vm.sources.files[slot];
+            ensure!(
+                frame < file.frames.len(),
+                "snapshot frame index {frame} out of range for {}",
+                display_bytes(&file.path)
+            );
+            Ok((chapter, FrameId { slot, frame }))
+        };
 
         // 4. Reconstruct processes and validate all PCs, selections, and waits.
         let mut processes = Vec::with_capacity(proc_count);
@@ -1075,7 +1077,10 @@ impl Snapshot {
                 );
                 if let Some((cond, end)) = act.active_loop {
                     ensure!(
-                        cond >= frame.body && cond <= end && end <= frame.end && end < file.bytes.len(),
+                        cond >= frame.body
+                            && cond <= end
+                            && end <= frame.end
+                            && end < file.bytes.len(),
                         "invalid snapshot loop bounds ({cond}, {end}) for frame {}..={}",
                         frame.body,
                         frame.end
@@ -1083,7 +1088,12 @@ impl Snapshot {
                 }
                 let selecting = match &act.selecting {
                     Some(sel) => {
-                        let s = validate_selection(&sel.selection, frame.body, frame.end, file.bytes.len())?;
+                        let s = validate_selection(
+                            &sel.selection,
+                            frame.body,
+                            frame.end,
+                            file.bytes.len(),
+                        )?;
                         Some((s, sel.choice.0.clone()))
                     }
                     None => None,
@@ -1121,7 +1131,9 @@ impl Snapshot {
                 Some(SavedWait::Choice { selection }) => {
                     let (body, end, file_len) =
                         top_bounds.context("snapshot choice wait has empty stack")?;
-                    Some(Wait::Choice(validate_selection(selection, body, end, file_len)?))
+                    Some(Wait::Choice(validate_selection(
+                        selection, body, end, file_len,
+                    )?))
                 }
                 None => None,
             };
@@ -1414,10 +1426,7 @@ fn capture_image_source(
     }
 }
 
-fn restore_image_source(
-    saved: &SavedImageSource,
-    vfs: &crate::vfs::Vfs,
-) -> Result<LoadedImage> {
+fn restore_image_source(saved: &SavedImageSource, vfs: &crate::vfs::Vfs) -> Result<LoadedImage> {
     match saved {
         SavedImageSource::Asset { path } => {
             let asset = vfs.resolve(&path.0)?;
@@ -1485,11 +1494,7 @@ fn capture_scene(scene: &Scene) -> Result<SavedScene> {
                 argb: r.surface.argb,
             },
             Object::Texture(t) => SavedObjectPayload::Texture {
-                source: capture_image_source(
-                    &t.source,
-                    t.source_path.as_deref(),
-                    &t.surface,
-                )?,
+                source: capture_image_source(&t.source, t.source_path.as_deref(), &t.surface)?,
             },
             Object::Movie(m) => SavedObjectPayload::Movie {
                 path: GuestBytes(m.guest_path.clone()),
@@ -1915,9 +1920,9 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
     let mut transitions = HashMap::with_capacity(saved.transitions.len());
     for t in &saved.transitions {
         let id = ObjectId(t.target_id);
-        let target = objects.get(&id).with_context(|| {
-            format!("snapshot transition references missing object {}", id.0)
-        })?;
+        let target = objects
+            .get(&id)
+            .with_context(|| format!("snapshot transition references missing object {}", id.0))?;
         ensure!(
             target.node().drawable(),
             "snapshot transition references non-drawable object {}",
@@ -1960,8 +1965,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
     Ok(scene)
 }
 
-const B64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);

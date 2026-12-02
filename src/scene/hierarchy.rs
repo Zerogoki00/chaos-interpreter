@@ -89,14 +89,9 @@ impl Scene {
                 if !self.can_create(scope.manager, name) {
                     return Ok(());
                 }
-                let pos = sprite_position(
-                    arg(2)?,
-                    arg(3)?,
-                    image.surface.width,
-                    image.surface.height,
-                )?;
-                let inherit_position =
-                    args.get(5).is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
+                let pos =
+                    sprite_position(arg(2)?, arg(3)?, image.surface.width, image.surface.height)?;
+                let inherit_position = args.get(5).is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
                 if let Some((x, y)) = pos {
                     self.insert_object(
                         scope.manager,

@@ -243,8 +243,14 @@ mod tests {
                 0x000A,
             ]
         );
-        assert_eq!(log.entries[2].voice_path.as_deref(), Some(b"v/01".as_slice()));
-        assert_eq!(log.entries[2].voice_class.as_deref(), Some(b"tk".as_slice()));
+        assert_eq!(
+            log.entries[2].voice_path.as_deref(),
+            Some(b"v/01".as_slice())
+        );
+        assert_eq!(
+            log.entries[2].voice_class.as_deref(),
+            Some(b"tk".as_slice())
+        );
         assert_eq!(log.rows(), 3);
 
         log.set_enabled(true);

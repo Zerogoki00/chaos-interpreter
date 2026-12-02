@@ -1163,7 +1163,10 @@ fn set_vertex_pivots_zoom_placement_and_validates_bounds() -> Result<()> {
         &mut audio,
     )?;
     // Default center pivot with 1500% zoom -> (-200, -300, 1200, 1800).
-    s.execute_command(b"Zoom", &[b"bg".into(), b"0".into(), b"1500".into(), b"1500".into()])?;
+    s.execute_command(
+        b"Zoom",
+        &[b"bg".into(), b"0".into(), b"1500".into(), b"1500".into()],
+    )?;
     assert_eq!(
         s.sprite_rect(b"bg"),
         Some(crate::render::Rect {
@@ -1378,7 +1381,10 @@ fn create_window_validates_dimensions_and_stores_bounds() -> Result<()> {
         (w.priority, w.x, w.y, w.width, w.height, w.inherit_transform),
         (20500, 100, 200, 600, 200, true)
     );
-    assert_eq!(s.image_dimensions(SceneScope::ROOT, b"box10"), Some((600, 200)));
+    assert_eq!(
+        s.image_dimensions(SceneScope::ROOT, b"box10"),
+        Some((600, 200))
+    );
     Ok(())
 }
 

@@ -357,12 +357,7 @@ impl<'a> PlayerSession<'a> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn play(
-    context: &ScriptContext,
-    vfs: Arc<Vfs>,
-    save_dir: PathBuf,
-    trace: bool,
-) -> Result<()> {
+pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bool) -> Result<()> {
     use nss_emulator::render::{Vulkan, FRAME_CLEAR};
     use nss_emulator::window::GameWindow;
     use std::time::Duration;
@@ -389,11 +384,7 @@ pub fn play(
             FrameStatus::Reset => continue,
             FrameStatus::Present => {}
         }
-        let layers = session
-            .vm
-            .scene()
-            .expect("game VM owns its scene")
-            .layers();
+        let layers = session.vm.scene().expect("game VM owns its scene").layers();
         window.present(gpu.compose(FRAME_CLEAR, &layers)?)?;
         std::thread::sleep(Duration::from_micros(16_667).saturating_sub(frame_start.elapsed()));
     }
@@ -806,7 +797,9 @@ chapter main {
     #[cfg(target_os = "linux")]
     #[test]
     fn player_session_handles_startup_common_load_clock_rollback_reset_and_exit() -> Result<()> {
-        use nss_emulator::save::{CommonSnapshot, GuestBytes, SavedValue, SavedVar, SCHEMA_VERSION};
+        use nss_emulator::save::{
+            CommonSnapshot, GuestBytes, SavedValue, SavedVar, SCHEMA_VERSION,
+        };
 
         #[derive(Default)]
         struct RecordingWindow {
@@ -874,8 +867,13 @@ chapter main {
         let vfs = Vfs::mount(dir.path())?;
         let ctx = ScriptContext::load(&vfs, b"flow.nss", b"main")?;
         let mut win = RecordingWindow::default();
-        let mut session =
-            PlayerSession::new(&ctx, Arc::clone(&vfs), save_dir.path().to_path_buf(), false, &mut win)?;
+        let mut session = PlayerSession::new(
+            &ctx,
+            Arc::clone(&vfs),
+            save_dir.path().to_path_buf(),
+            false,
+            &mut win,
+        )?;
         // Startup common.json immediately applied SetFullscreen(true).
         assert_eq!(win.fullscreen, vec![true]);
 
@@ -885,10 +883,16 @@ chapter main {
         assert_eq!(session.step_frame(50, &[], &mut win)?, FrameStatus::Present);
         assert!(store.save_exists(1));
         // Frame 3 (t=260): completes Wait(200), executes Load(1) rolling guest_time_ms back to 50!
-        assert_eq!(session.step_frame(260, &[], &mut win)?, FrameStatus::Present);
+        assert_eq!(
+            session.step_frame(260, &[], &mut win)?,
+            FrameStatus::Present
+        );
         assert_eq!(session.vm.guest_time_ms(), 50);
         // Frame 4 (t=276, delta=+16): guest clock advances monotonically from 50 -> 66 (no backwards error!).
-        assert_eq!(session.step_frame(276, &[], &mut win)?, FrameStatus::Present);
+        assert_eq!(
+            session.step_frame(276, &[], &mut win)?,
+            FrameStatus::Present
+        );
         assert_eq!(session.vm.guest_time_ms(), 66);
         // Frame 5 (t=476, delta=+200 -> guest 266 >= 250): wakes Wait(200), sets cursor=false & aspect=2, calls Reset()!
         assert_eq!(session.step_frame(476, &[], &mut win)?, FrameStatus::Reset);
@@ -897,7 +901,10 @@ chapter main {
         assert_eq!(win.aspect, vec![2, 0]);
         assert_eq!(win.fullscreen, vec![true]);
         // Frame 6 & 7: freshly reset VM loads #stage=1 from common.json, waits 50ms, and executes Exit().
-        assert_eq!(session.step_frame(476, &[], &mut win)?, FrameStatus::Present);
+        assert_eq!(
+            session.step_frame(476, &[], &mut win)?,
+            FrameStatus::Present
+        );
         assert_eq!(session.step_frame(530, &[], &mut win)?, FrameStatus::Exit);
         Ok(())
     }

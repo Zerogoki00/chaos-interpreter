@@ -2729,9 +2729,15 @@ chapter main {
     assert_eq!(vm.variables.get(b"$init_line"), Some(&Value::Number(4.0)));
     // "hello" = 1 row; 35 chars wraps at word_in_row=30 into 2 rows -> total 3 rows.
     assert_eq!(vm.variables.get(b"$rows_after"), Some(&Value::Number(3.0)));
-    assert_eq!(vm.variables.get(b"$rows_cleared"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        vm.variables.get(b"$rows_cleared"),
+        Some(&Value::Number(0.0))
+    );
     assert_eq!(vm.variables.get(b"$en_cleared"), Some(&Value::Number(0.0)));
-    assert_eq!(vm.variables.get(b"$line_cleared"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        vm.variables.get(b"$line_cleared"),
+        Some(&Value::Number(0.0))
+    );
     assert!(vm.backlog.is_empty());
     Ok(())
 }
@@ -2796,7 +2802,10 @@ function Worker() {
         vm.advance_to(deadline)?;
     }
     assert!(vm.position().is_none());
-    assert_eq!(vm.variables.get(b"$after_wait_move"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        vm.variables.get(b"$after_wait_move"),
+        Some(&Value::Number(0.0))
+    );
     assert_eq!(
         vm.variables.get(b"$after_wait_fade_bounded"),
         Some(&Value::Number(40.0))
@@ -2805,7 +2814,10 @@ function Worker() {
         vm.variables.get(b"$after_wait_play"),
         Some(&Value::Number(100.0))
     );
-    assert_eq!(vm.variables.get(b"$after_zero"), Some(&Value::Number(100.0)));
+    assert_eq!(
+        vm.variables.get(b"$after_zero"),
+        Some(&Value::Number(100.0))
+    );
     assert_eq!(
         vm.variables.get(b"$after_false"),
         Some(&Value::Number(100.0))
@@ -2862,7 +2874,10 @@ fn reset_and_exit_emit_host_requests_and_halt_vm() -> Result<()> {
 
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
-    for (cmd, expected) in [("Reset()", HostRequest::Reset), ("Exit()", HostRequest::Exit)] {
+    for (cmd, expected) in [
+        ("Reset()", HostRequest::Reset),
+        ("Exit()", HostRequest::Exit),
+    ] {
         let script = format!("\nchapter main {{ $before = 1; {cmd}; $after = 2; }}\n");
         let ctx = context(script.as_bytes())?;
         let requests = Rc::new(RefCell::new(Vec::new()));
@@ -2973,10 +2988,7 @@ scene Sub {
     );
 
     // Gallery progress writes `#<basename> = 1.0` for lowercase `bg*`/`ev*` in CreateTexture & LoadImage.
-    assert_eq!(
-        vm.variables.get(b"#bg001_test"),
-        Some(&Value::Number(1.0))
-    );
+    assert_eq!(vm.variables.get(b"#bg001_test"), Some(&Value::Number(1.0)));
     assert_eq!(vm.variables.get(b"#ev999"), Some(&Value::Number(1.0)));
     assert!(vm.variables.get(b"#BG_upper").is_none());
     assert!(vm.variables.get(b"#logo").is_none());
@@ -2987,7 +2999,14 @@ scene Sub {
     let mut vm2 = Vm::with_vfs(&ctx2, vfs2);
     while let Some(step) = vm2.step()? {
         if matches!(step.action, Action::Command { ref name, .. } if name == b"SetFrequency")
-            && vm2.scene().unwrap().sounds().get(b"Sub/rain").unwrap().frequency == 1500
+            && vm2
+                .scene()
+                .unwrap()
+                .sounds()
+                .get(b"Sub/rain")
+                .unwrap()
+                .frequency
+                == 1500
         {
             break;
         }
@@ -3007,7 +3026,10 @@ scene Sub {
         })
     );
     let win = scene.window(b"Sub/box10").unwrap();
-    assert_eq!((win.x, win.y, win.width, win.height, win.inherit_transform), (50, 260, 800, 130, true));
+    assert_eq!(
+        (win.x, win.y, win.width, win.height, win.inherit_transform),
+        (50, 260, 800, 130, true)
+    );
     let sound = scene.sounds().get(b"Sub/rain").unwrap();
     assert_eq!((sound.pan, sound.frequency), (-150, 1500));
     Ok(())
@@ -3218,7 +3240,10 @@ chapter main {
     assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
     assert_eq!(vm.variables.get(b"$returned"), Some(&Value::Number(1.0)));
     // Scenario var was restored to 42 (not 999) and common `#did_reload = 1` survived Load!
-    assert_eq!(vm.variables.get(b"$before_save"), Some(&Value::Number(42.0)));
+    assert_eq!(
+        vm.variables.get(b"$before_save"),
+        Some(&Value::Number(42.0))
+    );
     assert_eq!(vm.variables.get(b"$after_save"), Some(&Value::Number(43.0)));
     assert_eq!(vm.variables.get(b"#did_reload"), Some(&Value::Number(1.0)));
     // Consuming Load(9999, true) deleted slot 9999 after successful restore!
@@ -3228,7 +3253,10 @@ chapter main {
     );
     assert!(!store.save_exists(9999));
     // Guest time rolled back to 50ms at Save(9999) and replayed +50ms -> 100ms!
-    assert_eq!(vm.variables.get(b"$final_time"), Some(&Value::Number(100.0)));
+    assert_eq!(
+        vm.variables.get(b"$final_time"),
+        Some(&Value::Number(100.0))
+    );
     // Backlog was restored from Save(9999) even though ClearBacklog() ran before Load!
     assert_eq!(vm.backlog.rows(), 1);
     assert_eq!(vm.backlog.entries.len(), 1);
@@ -3276,7 +3304,16 @@ chapter main {
     let win = scene.window(b"win").unwrap();
     assert_eq!((win.x, win.y, win.width, win.height), (5, 6, 300, 120));
     let bgm = scene.sounds().get(b"bgm").unwrap();
-    assert_eq!((bgm.volume, bgm.pan, bgm.frequency, bgm.looping, bgm.playback), (750, -300, 1250, true, Playback::Playing));
+    assert_eq!(
+        (
+            bgm.volume,
+            bgm.pan,
+            bgm.frequency,
+            bgm.looping,
+            bgm.playback
+        ),
+        (750, -300, 1250, true, Playback::Playing)
+    );
     assert_eq!(scene.font(b"f").unwrap().glyphs.len(), 2);
     assert!(scene.movie(b"mv").unwrap().is_playing());
 
@@ -3412,7 +3449,11 @@ chapter main {
     assert!(vm.waiting_for_choice());
     assert_eq!(vm.guest_time_ms(), 50);
     assert_eq!(
-        vm.scene().unwrap().movie(b"playing_mv").unwrap().frame_pts_us(),
+        vm.scene()
+            .unwrap()
+            .movie(b"playing_mv")
+            .unwrap()
+            .frame_pts_us(),
         0
     );
     vm.pointer(Some((2, 2)));
@@ -3428,7 +3469,10 @@ chapter main {
     restored.restore_snapshot(&mid_select)?;
     assert!(restored.waiting_for_choice());
     assert_eq!(restored.guest_time_ms(), 50);
-    assert_eq!(restored.scene().unwrap().focused_choice(), Some(b"b".as_slice()));
+    assert_eq!(
+        restored.scene().unwrap().focused_choice(),
+        Some(b"b".as_slice())
+    );
     // Exact movie frame PTS (from last_copy=32, NOT now=50) must be preserved!
     assert_eq!(
         restored
@@ -3476,7 +3520,10 @@ chapter main {
         restored2.advance_to(deadline)?;
     }
     assert!(restored2.position().is_none());
-    assert_eq!(restored2.variables.get(b"$picked"), Some(&Value::Number(2.0)));
+    assert_eq!(
+        restored2.variables.get(b"$picked"),
+        Some(&Value::Number(2.0))
+    );
     assert_eq!(
         restored2.variables.get(b"$worker_steps"),
         Some(&Value::Number(2.0))
@@ -3518,14 +3565,27 @@ chapter main {
     let snap210 = Snapshot::from_json_bytes(&mv_vm.save_snapshot()?.to_json_bytes()?)?;
     let mut mv_restored = Vm::with_vfs(&mv_ctx, vfs);
     mv_restored.restore_snapshot(&snap210)?;
-    assert!(mv_restored.scene().unwrap().movie(b"m").unwrap().is_playing());
+    assert!(mv_restored
+        .scene()
+        .unwrap()
+        .movie(b"m")
+        .unwrap()
+        .is_playing());
     assert_eq!(
-        mv_restored.scene().unwrap().movie(b"m").unwrap().frame_pts_us(),
+        mv_restored
+            .scene()
+            .unwrap()
+            .movie(b"m")
+            .unwrap()
+            .frame_pts_us(),
         160_000
     );
     mv_restored.advance_to(224)?;
     while mv_restored.step()?.is_some() {}
-    assert_eq!(mv_restored.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        mv_restored.variables.get(b"$done"),
+        Some(&Value::Number(1.0))
+    );
     Ok(())
 }
 
@@ -3844,7 +3904,10 @@ function W2() { Wait(100); }
     // 4. Duplicate child IDs on parent node.
     let mut s = base.clone();
     let child_id = s.scene.as_ref().unwrap().objects[0].node.children[0];
-    s.scene.as_mut().unwrap().objects[0].node.children.push(child_id);
+    s.scene.as_mut().unwrap().objects[0]
+        .node
+        .children
+        .push(child_id);
     assert_rejected(&mut vm, s, "duplicate children");
 
     // 5. Orphan child (child.parent = Some(P), but P.children does not list child).
@@ -3890,7 +3953,8 @@ function W2() { Wait(100); }
 
     // 12. Movie started_at > saved.now and last_copy > saved.now.
     let mut s = base.clone();
-    if let SavedObjectPayload::Movie { clock, .. } = &mut s.scene.as_mut().unwrap().objects[2].payload
+    if let SavedObjectPayload::Movie { clock, .. } =
+        &mut s.scene.as_mut().unwrap().objects[2].payload
     {
         *clock = SavedMovieClock::Playing { started_at: 100 };
     }

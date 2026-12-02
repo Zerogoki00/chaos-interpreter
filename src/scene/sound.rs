@@ -55,8 +55,7 @@ impl Sound {
         ease: Ease,
     ) -> bool {
         let frequency = frequency.max(1);
-        self.frequency_action =
-            Tween::changing(now, duration, [self.frequency], [frequency], ease);
+        self.frequency_action = Tween::changing(now, duration, [self.frequency], [frequency], ease);
         if self.frequency_action.is_none() {
             self.frequency = frequency;
             true
