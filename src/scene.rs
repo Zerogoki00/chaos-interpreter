@@ -446,6 +446,20 @@ impl Scene {
                 _ => {}
             }
         }
+        if let Some(fg) = &self.foreground_movie {
+            if !fg.is_finished() {
+                match audio.create_movie_audio(FOREGROUND_MOVIE_SOUND_ID, fg.path()) {
+                    Ok(true) => created.push(FOREGROUND_MOVIE_SOUND_ID),
+                    Ok(false) => {}
+                    Err(err) => {
+                        for prev in created {
+                            audio.remove(prev);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
 
         // Phase 2 (infallible): sync headless clock and configure parameters/positions/playback.
         audio.sync_clock_ms(self.now);
@@ -545,7 +559,16 @@ impl Scene {
             }
         }
         if let Some(fg) = &mut self.foreground_movie {
-            fg.sync_audio(now, audio)?;
+            let has_audio = created.contains(&FOREGROUND_MOVIE_SOUND_ID);
+            fg.set_has_audio(has_audio);
+            if has_audio && !fg.is_finished() {
+                let elapsed = fg.elapsed_ms(now);
+                audio.set_loop(FOREGROUND_MOVIE_SOUND_ID, false);
+                if elapsed > 0 {
+                    audio.seek_ms(FOREGROUND_MOVIE_SOUND_ID, elapsed);
+                }
+                audio.set_playback(FOREGROUND_MOVIE_SOUND_ID, Playback::Playing);
+            }
         }
         Ok(())
     }
@@ -653,6 +676,64 @@ impl Scene {
         !name.is_empty()
             && !self.node_at(manager, name).is_some_and(|n| n.locked)
             && parent(name).is_none_or(|p| self.id_at(manager, p).is_some())
+    }
+
+    /// Resolve a scene creation name (supporting native `0x43C540:77-81` `@alias/child` parent
+    /// lookup) into `(target_manager, canonical_path)`. Returns `Ok(None)` if `@alias` is missing.
+    pub(crate) fn resolve_creation_target(
+        &self,
+        manager: u64,
+        name: &[u8],
+    ) -> Result<Option<(u64, Vec<u8>)>> {
+        if let Some(rest) = name.strip_prefix(b"@") {
+            if let Some(slash) = rest.iter().rposition(|&b| b == b'/') {
+                let alias_part = &rest[..slash];
+                let child = &rest[slash + 1..];
+                if alias_part.is_empty() || child.is_empty() {
+                    return Ok(None);
+                }
+                ensure!(
+                    !alias_part.contains(&b'*') && !child.contains(&b'*'),
+                    "invalid scene creation name {:?}",
+                    display_bytes(name)
+                );
+                let Some(parent_node) = self
+                    .objects
+                    .values()
+                    .map(Object::node)
+                    .find(|n| n.alias.as_deref() == Some(alias_part))
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some((parent_node.manager, join(&parent_node.name, child))));
+            }
+        }
+        exact_target(name)?;
+        Ok(Some((manager, name.to_vec())))
+    }
+
+    /// Parent priority and inherited initial origin matching native `0x43CF90:66-76`
+    /// (`CreateWindow::inherit_transform` / `Mask::inherit_position`).
+    pub(crate) fn parent_inheritance(&self, manager: u64, parent_path: &[u8]) -> (i32, i32, i32) {
+        let Some(id) = self.id_at(manager, parent_path) else {
+            return (0, 0, 0);
+        };
+        let Some(obj) = self.objects.get(&id) else {
+            return (0, 0, 0);
+        };
+        let node = obj.node();
+        let inherit_pos = match obj {
+            Object::Window(w) => w.inherit_transform,
+            Object::Mask {
+                inherit_position, ..
+            } => *inherit_position,
+            _ => true,
+        };
+        if inherit_pos {
+            (node.priority, node.x, node.y)
+        } else {
+            (node.priority, 0, 0)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

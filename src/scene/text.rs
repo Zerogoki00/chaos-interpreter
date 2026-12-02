@@ -6,13 +6,12 @@
 
 use super::color::read_color;
 use super::{
-    decimal, exact_target, integer_token, sprite_position, Kind, Node, Object, ObjectId, Scene,
-    SceneScope,
+    decimal, integer_token, sprite_position, Kind, Node, Object, ObjectId, Scene, SceneScope,
 };
-use crate::config::SystemConfig;
+use crate::config::{contains_cp932_subslice, SystemConfig};
 use crate::font::{allocate_text_surface, blit_glyph, FontEngine, FontStyle, RasterizedGlyph};
 use crate::image::ImageSurface;
-use crate::script::source::closing_brace;
+use crate::script::source::{closing_brace, comment};
 use crate::sound::{find_asset, AudioBackend, Category, Playback, SoundId, SoundSource};
 use crate::vfs::guest_char_width;
 use anyhow::Result;
@@ -74,8 +73,14 @@ pub enum TextSource {
         frame_name: Vec<u8>,
         box_name: Vec<u8>,
         text_id: Vec<u8>,
-        /// Post-`<VALUE>` raw markup bytes of the `[textNNN]` span.
+        /// Script basename (e.g. `ch00_001_インターミッション０１.nss`) for `ReadTextMap`
+        /// and inline `{...}` worker resolution (`0x40B9C0:247`).
+        source_file: Vec<u8>,
+        /// Original raw markup bytes of the `[textNNN]` span (pre-`<VALUE>` expansion so
+        /// file byte offsets stay exact).
         raw_bytes: Vec<u8>,
+        /// Resolved `<VALUE name="...">` expansions keyed by byte offset in `raw_bytes`.
+        value_expansions: Vec<(usize, Vec<u8>)>,
         file_base_offset: usize,
         box_w: i32,
         box_h: i32,
@@ -84,8 +89,10 @@ pub enum TextSource {
         initial_style: FontStyle,
     },
     CreateText {
-        /// Post-`<VALUE>` raw markup bytes.
+        /// Original raw markup bytes.
         raw_bytes: Vec<u8>,
+        /// Resolved `<VALUE name="...">` expansions keyed by byte offset in `raw_bytes`.
+        value_expansions: Vec<(usize, Vec<u8>)>,
         box_w: i32,
         box_h: i32,
         auto_w: bool,
@@ -128,6 +135,8 @@ pub struct TextTickParams<'a> {
 pub enum TextEvent {
     SpawnInline {
         text_id: ObjectId,
+        source_slot: Option<usize>,
+        source_file: Option<Vec<u8>>,
         body_offset: usize,
     },
     BacklogVoice {
@@ -143,13 +152,15 @@ pub enum TextEvent {
 pub struct Text {
     pub(crate) node: Node,
     pub source: TextSource,
+    /// Script slot in `Vm::sources.files` for `LoadText` objects (when known in this session).
+    pub(crate) source_slot: Option<usize>,
     pub surface: ImageSurface,
     pub slots: Vec<TextSlot>,
     /// Next slot index to reveal (`0..=slots.len()`).
     pub slot_index: usize,
     /// Number of occupied glyph slots (returned by `Strlen`, `0x43A2B0`).
     pub glyph_count: usize,
-    /// `0` = running, `1` = entering input wait, `2` = waiting for click/confirm.
+    /// `0` = running, `1` = entering input wait, `2` = waiting for click/confirm/auto.
     pub waiting_state: u8,
     /// Active inline `{...}` block `body` offset while suspended on inline script execution.
     pub active_inline: Option<usize>,
@@ -161,8 +172,12 @@ pub struct Text {
     pub reveal_accum_ms: f64,
     /// Last guest timestamp at which this text object ticked.
     pub last_tick_ms: u64,
-    /// Characters revealed since the last page clear (used by auto mode wait calculation).
+    /// Characters revealed since the last page clear.
     pub revealed_chars: u32,
+    /// Characters revealed since the last `<k>` / blank-line prompt (`*(text + 8300)` in `0x46BEB0`).
+    pub(crate) prompt_revealed_chars: u32,
+    /// True once auto-mode's character countdown timer has been armed for the current prompt.
+    pub(crate) auto_timer_armed: bool,
     /// Trailing glyph screen-local `(end_x, y)` for default icon placement.
     pub last_glyph_pos: (i32, i32),
     /// Whether `Request(..., NoLog)` has been applied (default `true` = log enabled).
@@ -202,12 +217,21 @@ impl Text {
         SoundId(self.node.id.0)
     }
 
+    pub(crate) fn source_file(&self) -> Option<&[u8]> {
+        match &self.source {
+            TextSource::LoadText { source_file, .. } if !source_file.is_empty() => {
+                Some(source_file.as_slice())
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         !self.finished && !self.node.erased
     }
 
     pub fn is_waiting_for_input(&self) -> bool {
-        !self.finished && !self.node.erased && self.waiting_state == 2
+        !self.finished && !self.node.erased && self.waiting_state == 2 && !self.auto_timer_armed
     }
 
     /// True if `active_voice` matches an optional `SoundAmplitude` class substring filter.
@@ -228,7 +252,7 @@ impl Text {
         let Some(voice) = &self.active_voice else {
             return false;
         };
-        voice.class.windows(filter.len()).any(|w| w == filter)
+        contains_cp932_subslice(&voice.class, filter)
     }
 
     /// Reset surface pixels and replay revealed glyphs up to `self.slot_index` (for snapshot restore).
@@ -276,23 +300,19 @@ impl Text {
         if self.advance_requested || self.flush_requested {
             return Some(now);
         }
-        if self.pending_wait_ms > 0 {
-            if params.skip != 0 {
-                return Some(now);
-            }
-            // If sitting in state 2 with auto mode disabled, wait indefinitely for click.
-            if self.waiting_state == 2 && !(params.text_auto && !params.text_auto_lock) {
-                return None;
-            }
-            let mult = params.play_speed_mult.max(0.1);
-            let wait_scaled = ((self.pending_wait_ms as f64) / mult).ceil().max(1.0) as u64;
-            return Some(self.last_tick_ms.saturating_add(wait_scaled).max(now));
-        }
         if self.waiting_state == 2 {
             if params.skip != 0 {
                 return Some(now);
             }
             if params.text_auto && !params.text_auto_lock {
+                if !self.auto_timer_armed {
+                    return Some(now);
+                }
+                if self.pending_wait_ms > 0 {
+                    let mult = params.play_speed_mult.max(0.1);
+                    let wait_scaled = ((self.pending_wait_ms as f64) / mult).ceil().max(1.0) as u64;
+                    return Some(self.last_tick_ms.saturating_add(wait_scaled).max(now));
+                }
                 if !params.auto_text_break_voice
                     && self.voice_audio_active
                     && audio.is_playing(self.sound_id())
@@ -306,18 +326,13 @@ impl Text {
             }
             return None;
         }
-        // Auto mode waiting for voice end before advancing past a prompt.
-        if self.waiting_state == 1
-            && params.text_auto
-            && !params.text_auto_lock
-            && !params.auto_text_break_voice
-            && self.voice_audio_active
-            && audio.is_playing(self.sound_id())
-        {
-            return audio
-                .time_until_eof_ms(self.sound_id())
-                .map(|rem| now.saturating_add(rem.max(1)))
-                .or(Some(now.saturating_add(16)));
+        if self.pending_wait_ms > 0 {
+            if params.skip != 0 {
+                return Some(now);
+            }
+            let mult = params.play_speed_mult.max(0.1);
+            let wait_scaled = ((self.pending_wait_ms as f64) / mult).ceil().max(1.0) as u64;
+            return Some(self.last_tick_ms.saturating_add(wait_scaled).max(now));
         }
         let eff = self.effective_char_interval_ms(params);
         if eff <= 0.0 || self.push_text || params.skip != 0 {
@@ -379,40 +394,52 @@ pub(crate) fn parse_set_font(
     Ok(style)
 }
 
-/// Expand `<VALUE name="var">` tags up front using `resolve_var`, preserving all other bytes.
-pub(crate) fn expand_value_tags(
+/// Resolve `<VALUE name="var">` tags against the current VM variable table without altering
+/// byte offsets in `raw`, returning `(tag_offset_in_raw, resolved_bytes)` pairs.
+pub(crate) fn resolve_value_tags(
     raw: &[u8],
+    is_load_text: bool,
     resolve_var: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
+) -> Vec<(usize, Vec<u8>)> {
+    let mut out = Vec::new();
     let mut p = 0;
     let mut literal_pre = false;
     while p < raw.len() {
+        if is_load_text && !literal_pre && raw[p] == b'/' {
+            if let Some(end) = comment(raw, p) {
+                p = skip_one_newline(raw, end);
+                continue;
+            }
+        }
+        if is_load_text && !literal_pre && raw[p] == b'{' {
+            let close = closing_brace(raw, p).unwrap_or(raw.len().saturating_sub(1));
+            p = (close + 1).min(raw.len());
+            continue;
+        }
         if raw[p] == b'<' {
             if let Some(close_rel) = raw[p..].iter().position(|&b| b == b'>') {
-                let tag = &raw[p + 1..p + close_rel];
-                let tag_trim = tag.trim_ascii();
-                if tag_trim.eq_ignore_ascii_case(b"PRE") {
+                let tag = raw[p + 1..p + close_rel].trim_ascii();
+                if tag.eq_ignore_ascii_case(b"PRE") {
                     literal_pre = true;
-                } else if tag_trim.eq_ignore_ascii_case(b"/PRE") {
+                    p += close_rel + 1;
+                    continue;
+                }
+                if tag.eq_ignore_ascii_case(b"/PRE") {
                     literal_pre = false;
-                } else if !literal_pre
-                    && tag_trim.len() >= 5
-                    && tag_trim[..5].eq_ignore_ascii_case(b"VALUE")
-                {
-                    if let Some(var_name) = parse_tag_attr(tag_trim, b"name") {
-                        if let Some(val) = resolve_var(&var_name) {
-                            out.extend_from_slice(&val);
-                        }
-                    }
+                    p += close_rel + 1;
+                    continue;
+                }
+                if !literal_pre && tag.len() >= 5 && tag[..5].eq_ignore_ascii_case(b"VALUE") {
+                    let val = parse_tag_attr(&tag[5..], b"name")
+                        .and_then(|var_name| resolve_var(&var_name))
+                        .unwrap_or_default();
+                    out.push((p, val));
                     p += close_rel + 1;
                     continue;
                 }
             }
         }
-        let len = guest_char_width(raw, p);
-        out.extend_from_slice(&raw[p..p + len]);
-        p += len;
+        p += guest_char_width(raw, p);
     }
     out
 }
@@ -423,11 +450,94 @@ pub(crate) struct LayoutResult {
     pub glyph_count: usize,
     pub measured_width: i32,
     pub measured_height: i32,
+    pub used_center: bool,
+    pub used_middle: bool,
+}
+
+/// Compute `LoadText` surface dimensions matching native `0x40B9C0:233-234` + `0x46CF10`
+/// (`measured + 1`), expanding to `box_w`/`box_h` only when `<CENTER>`/`<MIDDLE>` is used.
+pub(crate) fn load_text_surface_size(layout: &LayoutResult, box_w: i32, box_h: i32) -> (i32, i32) {
+    let measured_w = layout.measured_width.saturating_add(1).max(1);
+    let measured_h = layout.measured_height.saturating_add(1).max(1);
+    let surf_w = if layout.used_center {
+        box_w.max(measured_w).max(1)
+    } else {
+        measured_w
+    };
+    let surf_h = if layout.used_middle {
+        box_h.max(measured_h).max(1)
+    } else {
+        measured_h
+    };
+    (surf_w, surf_h)
+}
+
+/// Shared two-pass `CreateText` layout (`Auto` +32 px sizing + `<CENTER>`/`<MIDDLE>` re-layout)
+/// used by both live `CreateText` and portable `Snapshot` restore.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_create_text(
+    raw: &[u8],
+    value_expansions: &[(usize, Vec<u8>)],
+    req_w: i32,
+    req_h: i32,
+    auto_w: bool,
+    auto_h: bool,
+    initial_style: &FontStyle,
+    cfg: &SystemConfig,
+    engine: &mut FontEngine,
+) -> (LayoutResult, i32, i32) {
+    let x_sp = cfg.margin_line;
+    let y_sp = cfg.margin_row;
+    let layout_w = if auto_w { 0 } else { req_w };
+    let layout_h = if auto_h { 0 } else { req_h };
+    let layout = layout_text(
+        raw,
+        value_expansions,
+        0,
+        layout_w,
+        layout_h,
+        x_sp,
+        y_sp,
+        initial_style,
+        false,
+        cfg,
+        engine,
+    );
+    // Native `0x409830` adds +32 px padding to auto-sized dimensions.
+    let surf_w = if auto_w {
+        layout.measured_width.saturating_add(32).max(1)
+    } else {
+        req_w.max(1)
+    };
+    let surf_h = if auto_h {
+        layout.measured_height.saturating_add(32).max(1)
+    } else {
+        req_h.max(1)
+    };
+    let layout = if (auto_w || auto_h) && (layout.used_center || layout.used_middle) {
+        layout_text(
+            raw,
+            value_expansions,
+            0,
+            surf_w,
+            surf_h,
+            x_sp,
+            y_sp,
+            initial_style,
+            false,
+            cfg,
+            engine,
+        )
+    } else {
+        layout
+    };
+    (layout, surf_w, surf_h)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_text(
     raw: &[u8],
+    value_expansions: &[(usize, Vec<u8>)],
     file_base_offset: usize,
     box_w: i32,
     box_h: i32,
@@ -451,7 +561,10 @@ pub(crate) fn layout_text(
         }
     };
 
-    let has_ruby = contains_ascii_ci(raw, b"<ruby");
+    let has_ruby = contains_ascii_ci(raw, b"<ruby")
+        || value_expansions
+            .iter()
+            .any(|(_, v)| contains_ascii_ci(v, b"<ruby"));
     let start_y = if is_load_text || has_ruby {
         ruby_height_for(style.size)
     } else {
@@ -468,10 +581,13 @@ pub(crate) fn layout_text(
 
     let mut center_mode = false;
     let mut middle_mode = false;
+    let mut used_center = false;
+    let mut used_middle = false;
     let mut literal_pre = false;
     let mut suppress_next_newline = false;
     let mut suppress_page_clear = false;
     let mut just_ended_line = false;
+    let mut just_pushed_k = false;
     let mut overflowed_kinsoku = false;
     let mut line_start_slot: usize = 0;
     let mut page_start_slot: usize = 0;
@@ -530,6 +646,9 @@ pub(crate) fn layout_text(
     };
 
     let mut p = 0;
+    // Temporary inline `<VALUE>` expansion buffer matching native `0x46B070` `Buffer`/`Val` so
+    // `file_base_offset + p` in `raw` is never shifted by variable substitution.
+    let mut val_buf: Option<(Vec<u8>, usize)> = None;
     // Skip leading blank lines in LoadText blocks (immediately after `[textNNN]\r\n`).
     if is_load_text {
         while p < raw.len() && matches!(raw[p], b'\r' | b'\n') {
@@ -537,48 +656,62 @@ pub(crate) fn layout_text(
         }
     }
 
-    while p < raw.len() {
-        // 1. Comments inside `<PRE>` (outside literal `<PRE>` tag mode).
-        if is_load_text && !literal_pre && raw[p] == b'/' {
-            if raw.get(p + 1) == Some(&b'/') {
-                p += 2;
-                while p < raw.len() && raw[p] != b'\n' {
-                    p += 1;
-                }
-                if raw.get(p) == Some(&b'\n') {
-                    p += 1;
-                }
-                continue;
+    loop {
+        let in_buf = match &mut val_buf {
+            Some((b, bp)) if *bp < b.len() => true,
+            Some(_) => {
+                val_buf = None;
+                false
             }
-            if raw.get(p + 1) == Some(&b'*') {
-                p += 2;
-                while p + 1 < raw.len() && !(raw[p] == b'*' && raw[p + 1] == b'/') {
-                    p += 1;
-                }
-                p = (p + 2).min(raw.len());
-                p = skip_one_newline(raw, p);
+            None => false,
+        };
+        let (cur_raw, cur_p) = if in_buf {
+            let (b, bp) = val_buf.as_ref().unwrap();
+            (b.as_slice(), *bp)
+        } else {
+            if p >= raw.len() {
+                break;
+            }
+            (raw, p)
+        };
+        let advance = |next_pos: usize, p: &mut usize, val_buf: &mut Option<(Vec<u8>, usize)>| {
+            if in_buf {
+                val_buf.as_mut().unwrap().1 = next_pos;
+            } else {
+                *p = next_pos;
+            }
+        };
+
+        // 1. Comments inside `<PRE>` (outside literal `<PRE>` tag mode), supporting nested `/* */`.
+        if is_load_text && !in_buf && !literal_pre && cur_raw[cur_p] == b'/' {
+            if let Some(end) = comment(cur_raw, cur_p) {
+                let next_p = skip_one_newline(cur_raw, end);
+                advance(next_p, &mut p, &mut val_buf);
                 continue;
             }
         }
 
         // 2. Inline `{ ... }` script block in `LoadText` (merging directly adjacent `{...}\r\n{...}`
-        //    to match `index.rs::inline`).
-        if is_load_text && !literal_pre && raw[p] == b'{' {
-            let body_off = file_base_offset + p + 1;
-            let mut open = p;
+        //    to match `index.rs::inline`, and consuming all trailing CR/LF per `0x46B070`).
+        if is_load_text && !in_buf && !literal_pre && cur_raw[cur_p] == b'{' {
+            let body_off = file_base_offset + cur_p + 1;
+            let mut open = cur_p;
             let close = loop {
-                let c = closing_brace(raw, open).unwrap_or(raw.len().saturating_sub(1));
+                let c = closing_brace(cur_raw, open).unwrap_or(cur_raw.len().saturating_sub(1));
                 let mut next = c + 1;
-                while matches!(raw.get(next), Some(b'\r' | b'\n')) {
+                while matches!(cur_raw.get(next), Some(b'\r' | b'\n')) {
                     next += 1;
                 }
-                if raw.get(next) == Some(&b'{') {
+                if cur_raw.get(next) == Some(&b'{') {
                     open = next;
                 } else {
                     break c;
                 }
             };
-            let next_p = skip_one_newline(raw, (close + 1).min(raw.len()));
+            let mut next_p = (close + 1).min(cur_raw.len());
+            while matches!(cur_raw.get(next_p), Some(b'\r' | b'\n')) {
+                next_p += 1;
+            }
             if current.inline_body.is_some() || current.input_wait_kind != 0 {
                 push_slot(&mut slots, &mut current);
             }
@@ -586,16 +719,18 @@ pub(crate) fn layout_text(
             current.read_offset = Some(file_base_offset + close);
             push_slot(&mut slots, &mut current);
             just_ended_line = false;
-            p = next_p;
+            just_pushed_k = false;
+            advance(next_p, &mut p, &mut val_buf);
             continue;
         }
 
         // 3. Newlines (CR / LF).
-        if raw[p] == b'\r' || raw[p] == b'\n' {
-            let next_p = skip_one_newline(raw, p);
+        if cur_raw[cur_p] == b'\r' || cur_raw[cur_p] == b'\n' {
+            let next_p = skip_one_newline(cur_raw, cur_p);
             if suppress_next_newline {
                 suppress_next_newline = false;
-                p = next_p;
+                just_pushed_k = false;
+                advance(next_p, &mut p, &mut val_buf);
                 continue;
             }
             if !is_load_text {
@@ -608,13 +743,15 @@ pub(crate) fn layout_text(
                 line_h = y_spacing.max(engine.line_height(&style));
                 line_start_slot = slots.len();
                 overflowed_kinsoku = false;
-                p = next_p;
+                just_pushed_k = false;
+                advance(next_p, &mut p, &mut val_buf);
                 continue;
             }
 
             if just_ended_line {
                 // Blank line -> paragraph / page break prompt (`0x46B070`!).
                 just_ended_line = false;
+                just_pushed_k = false;
                 overflowed_kinsoku = false;
                 if middle_mode {
                     middle_page(&mut slots, page_start_slot, box_h, pen_y);
@@ -625,7 +762,7 @@ pub(crate) fn layout_text(
                     }
                     current.input_wait_kind = 2; // page icon
                     current.page_clear = !suppress_page_clear;
-                    current.read_offset = Some(file_base_offset + p);
+                    current.read_offset = (!in_buf).then_some(file_base_offset + cur_p);
                     current.backlog_newline = true;
                     push_slot(&mut slots, &mut current);
                 }
@@ -638,10 +775,11 @@ pub(crate) fn layout_text(
                 line_start_slot = slots.len();
                 line_h = y_spacing.max(engine.line_height(&style));
                 // Consume consecutive blank lines.
-                p = next_p;
-                while p < raw.len() && matches!(raw[p], b'\r' | b'\n') {
-                    p += 1;
+                let mut skip_p = next_p;
+                while skip_p < cur_raw.len() && matches!(cur_raw[skip_p], b'\r' | b'\n') {
+                    skip_p += 1;
                 }
+                advance(skip_p, &mut p, &mut val_buf);
                 continue;
             }
 
@@ -657,10 +795,13 @@ pub(crate) fn layout_text(
             just_ended_line = true;
             overflowed_kinsoku = false;
             line_start_slot = slots.len();
-            if current.backlog_newline {
-                push_slot(&mut slots, &mut current);
+            if !just_pushed_k {
+                if current.backlog_newline {
+                    push_slot(&mut slots, &mut current);
+                }
+                current.backlog_newline = true;
             }
-            current.backlog_newline = true;
+            just_pushed_k = false;
             if box_h > 0 && pen_y >= box_h {
                 // Native `0x46B070` line 321: box height overflow sets page_clear ONLY (no input wait)
                 // and wraps `pen_y` back to the top of the box.
@@ -670,291 +811,332 @@ pub(crate) fn layout_text(
                 line_start_slot = slots.len();
                 suppress_page_clear = false;
             }
-            p = next_p;
+            advance(next_p, &mut p, &mut val_buf);
             continue;
         }
 
         // 4. Tags (`<...>`).
-        if raw[p] == b'<' {
+        if cur_raw[cur_p] == b'<' {
             // Check literal `<PRE>` exit first.
             if literal_pre {
-                if let Some(close_rel) = raw[p..].iter().position(|&b| b == b'>') {
-                    let tag = raw[p + 1..p + close_rel].trim_ascii();
+                if let Some(close_rel) = cur_raw[cur_p..].iter().position(|&b| b == b'>') {
+                    let tag = cur_raw[cur_p + 1..cur_p + close_rel].trim_ascii();
                     if tag.eq_ignore_ascii_case(b"/PRE") {
                         literal_pre = false;
-                        p += close_rel + 1;
+                        advance(cur_p + close_rel + 1, &mut p, &mut val_buf);
                         continue;
                     }
                 }
             } else {
-                // Handle `<<voice ...>` typo (seen in `ch07_146`): treat the first `<` as literal
-                // and let the next iteration parse `<voice ...>`.
-                let double_lt_voice = raw
-                    .get(p + 1..p + 7)
-                    .is_some_and(|s| s.eq_ignore_ascii_case(b"<voice"));
-                if !double_lt_voice {
-                    if let Some(close_rel) = raw[p..].iter().position(|&b| b == b'>') {
-                        let tag = raw[p + 1..p + close_rel].trim_ascii();
-                        let after_tag = p + close_rel + 1;
+                // Native `0x46D880` skips extra `<` in `<<voice ...>` typos (seen in `ch07_146`)
+                // without rendering a bogus `<` glyph.
+                if cur_raw
+                    .get(cur_p + 1..cur_p + 7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"<voice"))
+                {
+                    advance(cur_p + 1, &mut p, &mut val_buf);
+                    continue;
+                }
+                if let Some(close_rel) = cur_raw[cur_p..].iter().position(|&b| b == b'>') {
+                    let tag = cur_raw[cur_p + 1..cur_p + close_rel].trim_ascii();
+                    let after_tag = cur_p + close_rel + 1;
 
-                        if tag == b"!" {
-                            let skipped = skip_one_newline(raw, after_tag);
-                            if skipped == after_tag {
-                                suppress_next_newline = true;
-                            }
-                            p = skipped;
-                            continue;
+                    if !in_buf && tag.len() >= 5 && tag[..5].eq_ignore_ascii_case(b"VALUE") {
+                        let expanded = value_expansions
+                            .iter()
+                            .find(|(off, _)| *off == cur_p)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        p = after_tag;
+                        if !expanded.is_empty() {
+                            val_buf = Some((expanded, 0));
                         }
-                        if tag == b"?" {
-                            suppress_page_clear = true;
-                            // If followed by a single newline (not a blank line), stay on same line.
-                            let n1 = skip_one_newline(raw, after_tag);
-                            if n1 > after_tag
-                                && !raw.get(n1).is_some_and(|&b| b == b'\r' || b == b'\n')
-                            {
-                                p = n1;
-                            } else {
-                                p = after_tag;
-                            }
-                            continue;
+                        continue;
+                    }
+                    if tag == b"!" {
+                        let skipped = skip_one_newline(cur_raw, after_tag);
+                        if skipped == after_tag {
+                            suppress_next_newline = true;
                         }
-                        if tag.eq_ignore_ascii_case(b"BR") {
-                            if center_mode {
-                                center_line(&mut slots, line_start_slot, box_w);
+                        advance(skipped, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag == b"?" {
+                        suppress_page_clear = true;
+                        // If followed by a single newline (not a blank line), stay on same line.
+                        let n1 = skip_one_newline(cur_raw, after_tag);
+                        let next_p = if n1 > after_tag
+                            && !cur_raw.get(n1).is_some_and(|&b| b == b'\r' || b == b'\n')
+                        {
+                            n1
+                        } else {
+                            after_tag
+                        };
+                        advance(next_p, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"BR") {
+                        if center_mode {
+                            center_line(&mut slots, line_start_slot, box_w);
+                        }
+                        pen_x = 0;
+                        pen_y = pen_y.saturating_add(line_h.max(y_spacing).max(style.size));
+                        max_y = max_y.max(pen_y);
+                        line_h = y_spacing.max(engine.line_height(&style));
+                        overflowed_kinsoku = false;
+                        just_pushed_k = false;
+                        line_start_slot = slots.len();
+                        if is_load_text {
+                            current.backlog_newline = true;
+                            if box_h > 0 && pen_y >= box_h {
+                                current.page_clear = !suppress_page_clear;
+                                pen_y = ruby_height_for(style.size);
+                                page_start_slot = slots.len();
+                                line_start_slot = slots.len();
+                                suppress_page_clear = false;
                             }
-                            pen_x = 0;
-                            pen_y = pen_y.saturating_add(line_h.max(y_spacing).max(style.size));
-                            max_y = max_y.max(pen_y);
-                            line_h = y_spacing.max(engine.line_height(&style));
-                            overflowed_kinsoku = false;
-                            line_start_slot = slots.len();
-                            if is_load_text {
-                                current.backlog_newline = true;
-                                if box_h > 0 && pen_y >= box_h {
-                                    current.page_clear = !suppress_page_clear;
-                                    pen_y = ruby_height_for(style.size);
-                                    page_start_slot = slots.len();
-                                    line_start_slot = slots.len();
-                                    suppress_page_clear = false;
+                        }
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"K") {
+                        if current.input_wait_kind != 0 || current.inline_body.is_some() {
+                            push_slot(&mut slots, &mut current);
+                        }
+                        current.input_wait_kind = 1; // line icon
+                        current.page_clear = false;
+                        current.backlog_newline = true; // Native `0x46D880:787`.
+                        current.read_offset = (!in_buf).then_some(file_base_offset + cur_p);
+                        push_slot(&mut slots, &mut current);
+                        just_pushed_k = true;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"PRE") {
+                        literal_pre = true;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"CENTER") {
+                        center_mode = true;
+                        used_center = true;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"/CENTER") {
+                        center_line(&mut slots, line_start_slot, box_w);
+                        center_mode = false;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"MIDDLE") {
+                        middle_mode = true;
+                        used_middle = true;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"/MIDDLE") {
+                        middle_page(&mut slots, page_start_slot, box_h, pen_y + line_h);
+                        middle_mode = false;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"I") {
+                        style.italic = true;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"/I") {
+                        style.italic = false;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"U") {
+                        style.underline = true;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"/U") {
+                        style.underline = false;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"S") {
+                        style.strikeout = true;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"/S") {
+                        style.strikeout = false;
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.len() >= 4 && tag[..4].eq_ignore_ascii_case(b"FONT") {
+                        font_stack.push(style.clone());
+                        // Native 0x46D880 matches `<FONT` without requiring whitespace,
+                        // supporting `<FONTincolor="#88abda">`.
+                        let attr_slice = &tag[4..];
+                        if let Some(face) = parse_tag_attr(attr_slice, b"face") {
+                            if !face.is_empty() {
+                                style.face = face;
+                            }
+                        }
+                        if let Some(sz) = parse_tag_attr(attr_slice, b"size") {
+                            let n = decimal(&sz);
+                            if n > 0 {
+                                style.size = n;
+                            }
+                        }
+                        if let Some(incolor) = parse_tag_attr(attr_slice, b"incolor") {
+                            if let Some(rgb) = parse_tag_color(&incolor) {
+                                style.fill_rgb = rgb;
+                            }
+                        }
+                        if let Some(outcolor) = parse_tag_attr(attr_slice, b"outcolor") {
+                            if let Some(rgb) = parse_tag_color(&outcolor) {
+                                style.outline_rgb = rgb;
+                            }
+                        }
+                        line_h = line_h.max(engine.line_height(&style));
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"/FONT") {
+                        if let Some(prev) = font_stack.pop() {
+                            style = prev;
+                        }
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.len() >= 4 && tag[..4].eq_ignore_ascii_case(b"WAIT") {
+                        if let Some(t) = parse_tag_attr(&tag[4..], b"time") {
+                            let ms = decimal(&t).max(0);
+                            current.wait_ms = current.wait_ms.saturating_add(ms);
+                        }
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.len() >= 8 && tag[..8].eq_ignore_ascii_case(b"INTERVAL") {
+                        if let Some(t) = parse_tag_attr(&tag[8..], b"time") {
+                            let ms = decimal(&t).max(0);
+                            current.interval_override = Some(ms);
+                        }
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"/INTERVAL") {
+                        current.interval_override = Some(0);
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.len() >= 4 && tag[..4].eq_ignore_ascii_case(b"RUBY") {
+                        if let Some(text) = parse_tag_attr(&tag[4..], b"text") {
+                            ruby_text = Some(text);
+                            ruby_span_start_slot = slots.len();
+                            ruby_span_x0 = pen_x;
+                            ruby_span_y = pen_y;
+                        }
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.eq_ignore_ascii_case(b"/RUBY") {
+                        if let Some(rbytes) = ruby_text.take() {
+                            attach_ruby_run(
+                                &mut slots,
+                                ruby_span_start_slot,
+                                ruby_span_x0,
+                                pen_x,
+                                ruby_span_y,
+                                &rbytes,
+                                &style,
+                                ruby_height_for(style.size),
+                                engine,
+                            );
+                            if let Some(anchor) = slots.get(ruby_span_start_slot) {
+                                for r in &anchor.ruby {
+                                    max_x = max_x.max(
+                                        r.x.saturating_add(r.glyph.origin_x.max(0))
+                                            .saturating_add(r.glyph.width),
+                                    );
                                 }
                             }
-                            p = after_tag;
-                            continue;
                         }
-                        if tag.eq_ignore_ascii_case(b"K") {
-                            if current.input_wait_kind != 0 || current.inline_body.is_some() {
+                        advance(after_tag, &mut p, &mut val_buf);
+                        continue;
+                    }
+                    if tag.len() >= 5 && tag[..5].eq_ignore_ascii_case(b"VOICE") {
+                        let attrs = &tag[5..];
+                        let name = parse_tag_attr(attrs, b"name").unwrap_or_default();
+                        let class = parse_tag_attr(attrs, b"class").unwrap_or_default();
+                        let raw_src = parse_tag_attr(attrs, b"src").unwrap_or_default();
+                        let mode = parse_tag_attr(attrs, b"mode").unwrap_or_default();
+                        let should_play = !mode.eq_ignore_ascii_case(b"off");
+                        if !raw_src.is_empty() {
+                            let mut full_src =
+                                Vec::with_capacity(cfg.voice_path.len() + raw_src.len());
+                            full_src.extend_from_slice(&cfg.voice_path);
+                            full_src.extend_from_slice(&raw_src);
+                            if current.voice.is_some()
+                                || current.input_wait_kind != 0
+                                || current.inline_body.is_some()
+                            {
                                 push_slot(&mut slots, &mut current);
                             }
-                            current.input_wait_kind = 1; // line icon
-                            current.page_clear = false;
-                            current.read_offset = Some(file_base_offset + p);
-                            push_slot(&mut slots, &mut current);
-                            p = after_tag;
-                            continue;
+                            current.voice = Some(TextVoice {
+                                name,
+                                class,
+                                src: full_src,
+                                should_play,
+                            });
                         }
-                        if tag.eq_ignore_ascii_case(b"PRE") {
-                            literal_pre = true;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"CENTER") {
-                            center_mode = true;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"/CENTER") {
-                            center_line(&mut slots, line_start_slot, box_w);
-                            center_mode = false;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"MIDDLE") {
-                            middle_mode = true;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"/MIDDLE") {
-                            middle_page(&mut slots, page_start_slot, box_h, pen_y + line_h);
-                            middle_mode = false;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"I") {
-                            style.italic = true;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"/I") {
-                            style.italic = false;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"U") {
-                            style.underline = true;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"/U") {
-                            style.underline = false;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"S") {
-                            style.strikeout = true;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"/S") {
-                            style.strikeout = false;
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.len() >= 4 && tag[..4].eq_ignore_ascii_case(b"FONT") {
-                            font_stack.push(style.clone());
-                            // Native 0x46D880 matches `<FONT` without requiring whitespace,
-                            // supporting `<FONTincolor="#88abda">`.
-                            let attr_slice = &tag[4..];
-                            if let Some(face) = parse_tag_attr(attr_slice, b"face") {
-                                if !face.is_empty() {
-                                    style.face = face;
-                                }
-                            }
-                            if let Some(sz) = parse_tag_attr(attr_slice, b"size") {
-                                let n = decimal(&sz);
-                                if n > 0 {
-                                    style.size = n;
-                                }
-                            }
-                            if let Some(incolor) = parse_tag_attr(attr_slice, b"incolor") {
-                                if let Some(rgb) = parse_tag_color(&incolor) {
-                                    style.fill_rgb = rgb;
-                                }
-                            }
-                            if let Some(outcolor) = parse_tag_attr(attr_slice, b"outcolor") {
-                                if let Some(rgb) = parse_tag_color(&outcolor) {
-                                    style.outline_rgb = rgb;
-                                }
-                            }
-                            line_h = line_h.max(engine.line_height(&style));
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"/FONT") {
-                            if let Some(prev) = font_stack.pop() {
-                                style = prev;
-                            }
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.len() >= 4 && tag[..4].eq_ignore_ascii_case(b"WAIT") {
-                            if let Some(t) = parse_tag_attr(&tag[4..], b"time") {
-                                let ms = decimal(&t).max(0);
-                                current.wait_ms = current.wait_ms.saturating_add(ms);
-                            }
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.len() >= 8 && tag[..8].eq_ignore_ascii_case(b"INTERVAL") {
-                            if let Some(t) = parse_tag_attr(&tag[8..], b"time") {
-                                let ms = decimal(&t).max(0);
-                                current.interval_override = Some(ms);
-                            }
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"/INTERVAL") {
-                            current.interval_override = Some(0);
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.len() >= 4 && tag[..4].eq_ignore_ascii_case(b"RUBY") {
-                            if let Some(text) = parse_tag_attr(&tag[4..], b"text") {
-                                ruby_text = Some(text);
-                                ruby_span_start_slot = slots.len();
-                                ruby_span_x0 = pen_x;
-                                ruby_span_y = pen_y;
-                            }
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.eq_ignore_ascii_case(b"/RUBY") {
-                            if let Some(rbytes) = ruby_text.take() {
-                                attach_ruby_run(
-                                    &mut slots,
-                                    ruby_span_start_slot,
-                                    ruby_span_x0,
-                                    pen_x,
-                                    ruby_span_y,
-                                    &rbytes,
-                                    &style,
-                                    ruby_height_for(style.size),
-                                    engine,
-                                );
-                            }
-                            p = after_tag;
-                            continue;
-                        }
-                        if tag.len() >= 5 && tag[..5].eq_ignore_ascii_case(b"VOICE") {
-                            let attrs = &tag[5..];
-                            let name = parse_tag_attr(attrs, b"name").unwrap_or_default();
-                            let class = parse_tag_attr(attrs, b"class").unwrap_or_default();
-                            let raw_src = parse_tag_attr(attrs, b"src").unwrap_or_default();
-                            let mode = parse_tag_attr(attrs, b"mode").unwrap_or_default();
-                            let should_play = !mode.eq_ignore_ascii_case(b"off");
-                            if !raw_src.is_empty() {
-                                let mut full_src =
-                                    Vec::with_capacity(cfg.voice_path.len() + raw_src.len());
-                                full_src.extend_from_slice(&cfg.voice_path);
-                                full_src.extend_from_slice(&raw_src);
-                                if current.voice.is_some()
-                                    || current.input_wait_kind != 0
-                                    || current.inline_body.is_some()
-                                {
-                                    push_slot(&mut slots, &mut current);
-                                }
-                                current.voice = Some(TextVoice {
-                                    name,
-                                    class,
-                                    src: full_src,
-                                    should_play,
-                                });
-                            }
-                            // `<voice ...>` on its own line consumes its trailing newline.
-                            p = skip_one_newline(raw, after_tag);
-                            continue;
-                        }
+                        // `<voice ...>` on its own line consumes its trailing newline.
+                        let next_p = skip_one_newline(cur_raw, after_tag);
+                        advance(next_p, &mut p, &mut val_buf);
+                        continue;
                     }
                 }
             }
         }
 
-        // 5. Escapes (`&.`, `&,`, `\x`) and normal CP932 characters.
-        just_ended_line = false;
-        let mut post_wait_ms = 0i32;
-        let code: u16;
-        if !literal_pre && raw[p] == b'&' && matches!(raw.get(p + 1), Some(b'.' | b',')) {
-            code = u16::from(raw[p + 1]);
-            p += 2;
-        } else if !literal_pre && raw[p] == b'\\' && p + 1 < raw.len() {
-            p += 1;
-            let len = guest_char_width(raw, p);
-            code = bytes_to_code(&raw[p..p + len]);
-            p += len;
-        } else {
-            let len = guest_char_width(raw, p);
-            code = bytes_to_code(&raw[p..p + len]);
-            if !literal_pre {
-                if code == u16::from(b'.') {
-                    post_wait_ms = 100;
-                } else if code == u16::from(b',') {
-                    post_wait_ms = 500;
-                }
-            }
-            p += len;
+        // 5. Invisible punctuation pauses (`.` = +100 ms, `,` = +500 ms outside `<PRE>` literal
+        //    mode, native `0x46B070` / `0x46CAB0` — emits NO glyph, NO `Strlen`, NO backlog char).
+        if !literal_pre && cur_raw[cur_p] == b'.' {
+            current.wait_ms = current.wait_ms.saturating_add(100);
+            just_ended_line = false;
+            advance(cur_p + 1, &mut p, &mut val_buf);
+            continue;
+        }
+        if !literal_pre && cur_raw[cur_p] == b',' {
+            current.wait_ms = current.wait_ms.saturating_add(500);
+            just_ended_line = false;
+            advance(cur_p + 1, &mut p, &mut val_buf);
+            continue;
         }
 
+        // 6. Escapes (`&.`, `&,`, `\x`) and normal CP932 characters.
+        just_ended_line = false;
+        just_pushed_k = false;
+        let code: u16;
+        let next_p: usize;
+        if !literal_pre
+            && cur_raw[cur_p] == b'&'
+            && matches!(cur_raw.get(cur_p + 1), Some(b'.' | b','))
+        {
+            code = u16::from(cur_raw[cur_p + 1]);
+            next_p = cur_p + 2;
+        } else if !literal_pre && cur_raw[cur_p] == b'\\' && cur_p + 1 < cur_raw.len() {
+            let len = guest_char_width(cur_raw, cur_p + 1);
+            code = bytes_to_code(&cur_raw[cur_p + 1..cur_p + 1 + len]);
+            next_p = cur_p + 1 + len;
+        } else {
+            let len = guest_char_width(cur_raw, cur_p);
+            code = bytes_to_code(&cur_raw[cur_p..cur_p + len]);
+            next_p = cur_p + len;
+        }
+        advance(next_p, &mut p, &mut val_buf);
+
         let glyph = engine.rasterize(&style, code);
-        let advance = glyph.cell_inc_x.saturating_add(x_spacing);
+        let advance_x = glyph.cell_inc_x.saturating_add(x_spacing);
 
         // Line wrap + kinsoku (`bad_start` / `bad_end`, `0x46B070`).
         if box_w > 0 && pen_x > 0 && pen_x.saturating_add(glyph.cell_inc_x) > box_w {
@@ -1008,14 +1190,26 @@ pub(crate) fn layout_text(
                     if let Some(pg) = &prev.glyph {
                         pen_x = pg.cell_inc_x.saturating_add(x_spacing);
                         line_h = line_h.max(pg.line_height);
-                        max_x = max_x.max(pen_x);
-                        max_y = max_y.max(pen_y.saturating_add(line_h));
+                        max_x = max_x
+                            .max(pen_x)
+                            .max(pg.origin_x.max(0).saturating_add(pg.width));
+                        max_y = max_y.max(pen_y.saturating_add(line_h)).max(
+                            pen_y
+                                .saturating_add(pg.top_offset.max(0))
+                                .saturating_add(pg.height),
+                        );
                     }
                 }
             }
         }
 
         line_h = line_h.max(glyph.line_height);
+        let glyph_right = pen_x
+            .saturating_add(glyph.origin_x.max(0))
+            .saturating_add(glyph.width);
+        let glyph_bottom = pen_y
+            .saturating_add(glyph.top_offset.max(0))
+            .saturating_add(glyph.height);
         current.code = Some(code);
         current.style = Some(style.clone());
         current.x = pen_x;
@@ -1024,13 +1218,9 @@ pub(crate) fn layout_text(
         push_slot(&mut slots, &mut current);
         glyph_count += 1;
 
-        pen_x = pen_x.saturating_add(advance);
-        max_x = max_x.max(pen_x);
-        max_y = max_y.max(pen_y.saturating_add(line_h));
-
-        if post_wait_ms > 0 {
-            current.wait_ms = current.wait_ms.saturating_add(post_wait_ms);
-        }
+        pen_x = pen_x.saturating_add(advance_x);
+        max_x = max_x.max(pen_x).max(glyph_right);
+        max_y = max_y.max(pen_y.saturating_add(line_h)).max(glyph_bottom);
     }
 
     // Flush any remaining trailing wait/voice/newline/inline slot.
@@ -1056,6 +1246,8 @@ pub(crate) fn layout_text(
         glyph_count,
         measured_width: max_x,
         measured_height: max_y,
+        used_center,
+        used_middle,
     }
 }
 
@@ -1332,8 +1524,12 @@ impl Scene {
         if name.is_empty() {
             return Ok(());
         }
-        exact_target(name)?;
-        if !self.can_create(scope.manager, name) {
+        let Some((target_manager, canonical_name)) =
+            self.resolve_creation_target(scope.manager, name)?
+        else {
+            return Ok(());
+        };
+        if !self.can_create(target_manager, &canonical_name) {
             return Ok(());
         }
 
@@ -1345,66 +1541,27 @@ impl Scene {
             return Ok(());
         }
 
-        let expanded = expand_value_tags(raw_text, resolve_var);
+        let value_expansions = resolve_value_tags(raw_text, false, resolve_var);
         let initial_style = self.active_font.clone();
-        let x_sp = self.config.margin_line;
-        let y_sp = self.config.margin_row;
-
-        // First layout pass measures bounds when `Auto` is requested (`0x46CAB0`).
-        let layout_w = if auto_w { 0 } else { req_w };
-        let layout_h = if auto_h { 0 } else { req_h };
-        let layout = layout_text(
-            &expanded,
-            0,
-            layout_w,
-            layout_h,
-            x_sp,
-            y_sp,
+        let (layout, surf_w, surf_h) = layout_create_text(
+            raw_text,
+            &value_expansions,
+            req_w,
+            req_h,
+            auto_w,
+            auto_h,
             &initial_style,
-            false,
             &self.config,
             &mut self.font_engine,
         );
 
-        // Native `0x409830` adds +32 px padding to auto-sized dimensions.
-        let surf_w = if auto_w {
-            layout.measured_width.saturating_add(32).max(1)
-        } else {
-            req_w
-        };
-        let surf_h = if auto_h {
-            layout.measured_height.saturating_add(32).max(1)
-        } else {
-            req_h
-        };
-
-        // Re-layout if `<CENTER>`/`<MIDDLE>` needs final box dimensions.
-        let layout = if (auto_w || auto_h)
-            && (contains_ascii_ci(&expanded, b"<center")
-                || contains_ascii_ci(&expanded, b"<middle"))
-        {
-            layout_text(
-                &expanded,
-                0,
-                surf_w,
-                surf_h,
-                x_sp,
-                y_sp,
-                &initial_style,
-                false,
-                &self.config,
-                &mut self.font_engine,
-            )
-        } else {
-            layout
-        };
-
-        let parent_origin = super::node::parent(name)
-            .and_then(|p| self.node_at(scope.manager, p))
-            .map(|n| (n.x, n.y));
+        let parent_origin = super::node::parent(&canonical_name).map(|p| {
+            let (_, px, py) = self.parent_inheritance(target_manager, p);
+            (px, py)
+        });
         let Some((x, y)) = self.resolve_position(x_tok, y_tok, surf_w, surf_h, parent_origin)?
         else {
-            self.remove_at(scope.manager, name, audio);
+            self.remove_at(target_manager, &canonical_name, audio);
             return Ok(());
         };
         let surface = allocate_text_surface(surf_w, surf_h)?;
@@ -1412,7 +1569,8 @@ impl Scene {
         let finished = layout.slots.is_empty();
         let priority = decimal(priority_tok);
         let source = TextSource::CreateText {
-            raw_bytes: expanded,
+            raw_bytes: raw_text.to_vec(),
+            value_expansions,
             box_w: surf_w,
             box_h: surf_h,
             auto_w,
@@ -1421,8 +1579,8 @@ impl Scene {
         };
 
         self.insert_object(
-            scope.manager,
-            name,
+            target_manager,
+            &canonical_name,
             Kind::Text,
             priority,
             x,
@@ -1432,6 +1590,7 @@ impl Scene {
                 Object::Text(Box::new(Text {
                     node,
                     source,
+                    source_slot: None,
                     surface,
                     slots: layout.slots,
                     slot_index: 0,
@@ -1443,6 +1602,8 @@ impl Scene {
                     reveal_accum_ms: 0.0,
                     last_tick_ms: now,
                     revealed_chars: 0,
+                    prompt_revealed_chars: 0,
+                    auto_timer_armed: false,
                     last_glyph_pos: (0, 0),
                     log_enabled: true,
                     icon_enabled: true,
@@ -1470,6 +1631,8 @@ impl Scene {
         frame_name: &[u8],
         box_name: &[u8],
         text_id: &[u8],
+        source_file: &[u8],
+        source_slot: usize,
         raw_bytes: &[u8],
         file_base_offset: usize,
         box_w: i32,
@@ -1480,21 +1643,26 @@ impl Scene {
         audio: &mut dyn AudioBackend,
     ) -> Result<()> {
         let qualified_box = super::qualify(scope, box_name);
-        let full_name = super::node::join(&qualified_box, text_id);
-        exact_target(&full_name)?;
-        if !self.can_create(scope.manager, &full_name) {
+        let requested_name = super::node::join(&qualified_box, text_id);
+        let Some((target_manager, full_name)) =
+            self.resolve_creation_target(scope.manager, &requested_name)?
+        else {
+            return Ok(());
+        };
+        if !self.can_create(target_manager, &full_name) {
             return Ok(());
         }
 
-        // Inherit parent window's priority and initial `(x, y)` (`0x434580` + `0x447830` "@0").
-        let (parent_priority, parent_x, parent_y) = self
-            .node_at(scope.manager, &qualified_box)
-            .map_or((0, 0, 0), |p| (p.priority, p.x, p.y));
+        // Inherit parent window's priority and (when `inherit_transform` is true, `0x43CF90`)
+        // initial `(x, y)` (`0x434580` + `0x447830` "@0").
+        let (parent_priority, parent_x, parent_y) = super::node::parent(&full_name)
+            .map_or((0, 0, 0), |p| self.parent_inheritance(target_manager, p));
 
-        let expanded = expand_value_tags(raw_bytes, resolve_var);
+        let value_expansions = resolve_value_tags(raw_bytes, true, resolve_var);
         let initial_style = self.active_font.clone();
         let layout = layout_text(
-            &expanded,
+            raw_bytes,
+            &value_expansions,
             file_base_offset,
             box_w,
             box_h,
@@ -1506,8 +1674,7 @@ impl Scene {
             &mut self.font_engine,
         );
 
-        let surf_w = box_w.max(layout.measured_width).max(1);
-        let surf_h = box_h.max(layout.measured_height).max(1);
+        let (surf_w, surf_h) = load_text_surface_size(&layout, box_w, box_h);
         let surface = allocate_text_surface(surf_w, surf_h)?;
         let now = self.now;
         let finished = layout.slots.is_empty();
@@ -1515,7 +1682,9 @@ impl Scene {
             frame_name: frame_name.to_vec(),
             box_name: box_name.to_vec(),
             text_id: text_id.to_vec(),
-            raw_bytes: expanded,
+            source_file: source_file.to_vec(),
+            raw_bytes: raw_bytes.to_vec(),
+            value_expansions,
             file_base_offset,
             box_w,
             box_h,
@@ -1525,7 +1694,7 @@ impl Scene {
         };
 
         self.insert_object(
-            scope.manager,
+            target_manager,
             &full_name,
             Kind::Text,
             parent_priority,
@@ -1536,6 +1705,7 @@ impl Scene {
                 Object::Text(Box::new(Text {
                     node,
                     source,
+                    source_slot: Some(source_slot),
                     surface,
                     slots: layout.slots,
                     slot_index: 0,
@@ -1547,6 +1717,8 @@ impl Scene {
                     reveal_accum_ms: 0.0,
                     last_tick_ms: now,
                     revealed_chars: 0,
+                    prompt_revealed_chars: 0,
+                    auto_timer_armed: false,
                     last_glyph_pos: (0, 0),
                     log_enabled: true,
                     icon_enabled: true,
@@ -1564,7 +1736,11 @@ impl Scene {
             },
         );
         // Native `0x40B9C0` automatically binds alias `<text_id>` so `@text001` targets it.
-        self.set_alias(scope, &full_name, Some(text_id))?;
+        self.set_alias(
+            SceneScope::new(target_manager, None),
+            &full_name,
+            Some(text_id),
+        )?;
         Ok(())
     }
 
@@ -1657,7 +1833,7 @@ impl Scene {
         &mut self,
         mut params: TextTickParams<'_>,
         audio: &mut dyn AudioBackend,
-        check_read: &mut dyn FnMut(usize) -> bool,
+        check_read: &mut dyn FnMut(Option<&[u8]>, usize) -> bool,
     ) -> Result<Vec<TextEvent>> {
         let now = self.now;
         let ids: Vec<ObjectId> = self
@@ -1683,13 +1859,26 @@ impl Scene {
                     continue;
                 }
 
+                // Native `0x46BEB0:243`: skip mode stops any currently playing dialogue voice.
+                if params.skip != 0 && text.voice_audio_active && audio.is_playing(text.sound_id())
+                {
+                    audio.set_playback(text.sound_id(), Playback::Stopped);
+                }
+
                 let dt_raw = now.saturating_sub(text.last_tick_ms);
                 let dt_scaled = (dt_raw as f64) * params.play_speed_mult.max(0.1);
                 text.last_tick_ms = now;
 
-                // Drain pending wait delay (`<wait>`, `.`, `,`, or auto-mode delay).
+                let auto_active = params.text_auto && !params.text_auto_lock;
+                let mut run_slots = true;
+
+                // Drain pending wait delay (`<wait>`, `.`, `,`, or auto-mode character delay).
                 if text.pending_wait_ms > 0 {
-                    if params.skip != 0
+                    if text.waiting_state == 2 && !auto_active {
+                        // Auto mode was toggled OFF during its countdown -> disarm and show icon.
+                        text.pending_wait_ms = 0;
+                        text.auto_timer_armed = false;
+                    } else if params.skip != 0
                         || text.flush_requested
                         || (text.waiting_state != 0 && text.advance_requested)
                     {
@@ -1702,7 +1891,10 @@ impl Scene {
                             text.pending_wait_ms = 0;
                         } else {
                             text.pending_wait_ms -= sub;
-                            continue;
+                            if text.waiting_state == 2 {
+                                clear_icon = true;
+                            }
+                            run_slots = false;
                         }
                     }
                 } else {
@@ -1711,10 +1903,14 @@ impl Scene {
 
                 // Step through slots until we pause (interval / wait / input / inline) or finish.
                 for _ in 0..=MAX_TEXT_SLOTS {
+                    if !run_slots {
+                        break;
+                    }
                     if text.slot_index >= text.slots.len() {
                         text.finished = true;
                         text.flush_requested = false;
                         text.advance_requested = false;
+                        text.auto_timer_armed = false;
                         clear_icon = true;
                         break;
                     }
@@ -1723,48 +1919,85 @@ impl Scene {
                     if !text.slot_read_checked {
                         text.slot_read_checked = true;
                         if let Some(off) = text.slots[text.slot_index].read_offset {
-                            let still_skip = check_read(off);
+                            let still_skip = check_read(text.source_file(), off);
                             if !still_skip && params.skip != 0 {
                                 params.skip = 0;
                             }
                         }
                     }
 
-                    // 2. If paused in input-wait state 2 (waiting for click/confirm):
+                    // 2. If paused in input-wait state 2 (waiting for click/confirm/auto):
                     if text.waiting_state == 2 {
-                        let auto_ready = params.text_auto
-                            && !params.text_auto_lock
-                            && (params.auto_text_break_voice
-                                || !text.voice_audio_active
-                                || !audio.is_playing(text.sound_id()));
-                        let advance_now = text.advance_requested || params.skip != 0 || auto_ready;
-                        if !advance_now {
-                            if text.icon_enabled {
-                                let kind = text.slots[text.slot_index].input_wait_kind;
-                                let (ix, iy) = compute_icon_pos(
-                                    text.node.x,
-                                    text.node.y,
-                                    text.last_glyph_pos,
-                                    params.icon_pos_x,
-                                    params.icon_pos_y,
-                                );
-                                set_icon = Some(ActiveTextIcon {
-                                    owner: id,
-                                    kind,
-                                    x: ix,
-                                    y: iy,
-                                    started_at: now,
-                                });
+                        let skip_advance = params.skip != 0;
+                        let click_advance = text.advance_requested;
+                        let mut auto_advance = false;
+
+                        if !skip_advance && !click_advance {
+                            if auto_active {
+                                // Native `0x46BEB0:146-152`: enabling auto while already sitting at
+                                // `<k>` hides the icon and starts the character countdown timer
+                                // instead of advancing in 0 ms.
+                                if !text.auto_timer_armed {
+                                    let per_char = params.auto_wait_per_character.max(1) as u64;
+                                    let delay = per_char.saturating_mul(u64::from(
+                                        text.prompt_revealed_chars.max(1),
+                                    ));
+                                    text.auto_timer_armed = true;
+                                    text.pending_wait_ms = delay;
+                                    text.reveal_accum_ms = 0.0;
+                                    clear_icon = true;
+                                    break;
+                                }
+                                // Countdown finished (`pending_wait_ms == 0`): also wait for voice
+                                // EOF if `!auto_text_break_voice` (`max(char_delay, voice_rem)`).
+                                let voice_still_playing = !params.auto_text_break_voice
+                                    && text.voice_audio_active
+                                    && audio.is_playing(text.sound_id());
+                                if voice_still_playing {
+                                    clear_icon = true;
+                                    break;
+                                }
+                                auto_advance = true;
+                            } else {
+                                text.auto_timer_armed = false;
+                                if text.icon_enabled {
+                                    let kind = text.slots[text.slot_index].input_wait_kind;
+                                    let (ix, iy) = compute_icon_pos(
+                                        text.node.x,
+                                        text.node.y,
+                                        text.last_glyph_pos,
+                                        params.icon_pos_x,
+                                        params.icon_pos_y,
+                                    );
+                                    set_icon = Some(ActiveTextIcon {
+                                        owner: id,
+                                        kind,
+                                        x: ix,
+                                        y: iy,
+                                        started_at: now,
+                                    });
+                                }
+                                break;
                             }
-                            break;
                         }
 
                         // Advance past the prompt!
                         text.waiting_state = 0;
                         text.advance_requested = false;
                         text.flush_requested = false;
+                        text.auto_timer_armed = false;
+                        text.prompt_revealed_chars = 0;
                         clear_icon = true;
-                        if params.click_break_voice && text.voice_audio_active {
+                        let break_voice = if skip_advance {
+                            true
+                        } else if click_advance {
+                            params.click_break_voice
+                        } else if auto_advance {
+                            params.auto_text_break_voice
+                        } else {
+                            false
+                        };
+                        if break_voice && text.voice_audio_active {
                             audio.set_playback(text.sound_id(), Playback::Stopped);
                         }
                         events.push(TextEvent::ClearTextErase);
@@ -1789,6 +2022,7 @@ impl Scene {
                             text.surface.pixels.fill(0);
                             text.surface.mark_dirty();
                             text.revealed_chars = 0;
+                            text.prompt_revealed_chars = 0;
                             text.last_glyph_pos = (0, 0);
                         }
                         if slot.backlog_newline && text.log_enabled {
@@ -1846,10 +2080,13 @@ impl Scene {
                     if input_wait_kind != 0 {
                         text.flush_requested = false;
                         if params.skip != 0 || text.advance_requested {
+                            let break_voice = params.skip != 0 || params.click_break_voice;
                             text.waiting_state = 0;
                             text.advance_requested = false;
+                            text.auto_timer_armed = false;
+                            text.prompt_revealed_chars = 0;
                             clear_icon = true;
-                            if params.click_break_voice && text.voice_audio_active {
+                            if break_voice && text.voice_audio_active {
                                 audio.set_playback(text.sound_id(), Playback::Stopped);
                             }
                             events.push(TextEvent::ClearTextErase);
@@ -1865,26 +2102,23 @@ impl Scene {
                             text.reveal_accum_ms = 0.0;
                             continue;
                         }
-                        if params.text_auto && !params.text_auto_lock {
-                            // Auto mode: wait for active voice if `!auto_text_break_voice`, then
-                            // wait `max(1, auto_wait_per_character) * revealed_chars` ms!
-                            if !params.auto_text_break_voice
-                                && text.voice_audio_active
-                                && audio.is_playing(text.sound_id())
-                            {
-                                text.waiting_state = 1;
-                                break;
-                            }
+                        if auto_active {
+                            // Native `0x46BEB0:88-128`: start `max(1, auto_wait_per_character) *
+                            // prompt_revealed_chars` timer immediately in parallel with any playing
+                            // voice, then wait for voice EOF if `!auto_text_break_voice`.
                             let per_char = params.auto_wait_per_character.max(1) as u64;
-                            let delay =
-                                per_char.saturating_mul(u64::from(text.revealed_chars.max(1)));
+                            let delay = per_char
+                                .saturating_mul(u64::from(text.prompt_revealed_chars.max(1)));
                             text.waiting_state = 2;
+                            text.auto_timer_armed = true;
                             text.pending_wait_ms = delay;
                             text.reveal_accum_ms = 0.0;
+                            clear_icon = true;
                             break;
                         }
                         // Normal interactive mode: enter state 2 and show line/page icon.
                         text.waiting_state = 2;
+                        text.auto_timer_armed = false;
                         if text.icon_enabled {
                             let (ix, iy) = compute_icon_pos(
                                 text.node.x,
@@ -1910,6 +2144,8 @@ impl Scene {
                         text.flush_requested = false;
                         events.push(TextEvent::SpawnInline {
                             text_id: id,
+                            source_slot: text.source_slot,
+                            source_file: text.source_file().map(Vec::from),
                             body_offset,
                         });
                         break;
@@ -1944,6 +2180,7 @@ impl Scene {
                             }
                         }
                         text.revealed_chars = text.revealed_chars.saturating_add(1);
+                        text.prompt_revealed_chars = text.prompt_revealed_chars.saturating_add(1);
                     }
 
                     text.slot_index += 1;

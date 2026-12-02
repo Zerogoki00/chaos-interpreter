@@ -15,7 +15,8 @@ use crate::image::{decode_image, ImageSurface};
 use crate::movie::MovieDecoder;
 use crate::render::BlendMode;
 use crate::scene::{
-    text::layout_text, ActionMask, ActiveTextIcon, ColorRect, Ease, Font, FontGlyph,
+    text::{layout_create_text, layout_text, load_text_surface_size},
+    ActionMask, ActiveTextIcon, ColorRect, Ease, Font, FontGlyph, ForegroundMovie,
     Kind as SceneKind, LoadedImage, ManagerIndex, Movie, MovieClock, Node, Object, ObjectId, Scene,
     SolidSurface, Text, TextSource, TextVoice, Texture, TextureSource, Transition, Tween, Window,
     CHOICE_STATES,
@@ -246,6 +247,8 @@ pub struct SavedBacklog {
     pub enabled: bool,
     pub dirty: bool,
     pub entries: Vec<SavedBacklogEntry>,
+    #[serde(default)]
+    pub streaming_entry_open: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,7 +670,11 @@ pub enum SavedTextSource {
         frame_name: GuestBytes,
         box_name: GuestBytes,
         text_id: GuestBytes,
+        #[serde(default)]
+        source_file: GuestBytes,
         raw_bytes: GuestBytes,
+        #[serde(default)]
+        value_expansions: Vec<(usize, GuestBytes)>,
         file_base_offset: usize,
         box_w: i32,
         box_h: i32,
@@ -677,12 +684,25 @@ pub enum SavedTextSource {
     },
     CreateText {
         raw_bytes: GuestBytes,
+        #[serde(default)]
+        value_expansions: Vec<(usize, GuestBytes)>,
         box_w: i32,
         box_h: i32,
         auto_w: bool,
         auto_h: bool,
         initial_style: SavedFontStyle,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedForegroundMovie {
+    pub path: GuestBytes,
+    pub allow_interrupt: bool,
+    pub saved_skip: i32,
+    pub started_at: u64,
+    pub last_copy: u64,
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -749,7 +769,7 @@ pub enum SavedObjectPayload {
         glyphs: Vec<SavedFontGlyph>,
     },
     Text {
-        source: SavedTextSource,
+        source: Box<SavedTextSource>,
         slot_index: usize,
         waiting_state: u8,
         active_inline: Option<usize>,
@@ -757,6 +777,10 @@ pub enum SavedObjectPayload {
         interval_override_ms: i32,
         last_tick_ms: u64,
         revealed_chars: u32,
+        #[serde(default)]
+        prompt_revealed_chars: Option<u32>,
+        #[serde(default)]
+        auto_timer_armed: bool,
         log_enabled: bool,
         icon_enabled: bool,
         push_text: bool,
@@ -829,6 +853,8 @@ pub struct SavedScene {
     pub active_font: Option<SavedFontStyle>,
     #[serde(default)]
     pub text_icon: Option<SavedTextIcon>,
+    #[serde(default)]
+    pub foreground_movie: Option<SavedForegroundMovie>,
 }
 
 impl Snapshot {
@@ -975,6 +1001,7 @@ impl Snapshot {
                     voice_class: e.voice_class.clone().map(GuestBytes),
                 })
                 .collect(),
+            streaming_entry_open: vm.backlog.streaming_entry_open(),
         };
 
         let scene = vm
@@ -1348,6 +1375,7 @@ impl Snapshot {
                     voice_class: e.voice_class.as_ref().map(|v| v.0.clone()),
                 })
                 .collect(),
+            self.backlog.streaming_entry_open,
         );
 
         // 7. Transactionally sync audio BEFORE mutating any VM fields: if syncing the restored
@@ -1741,7 +1769,9 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                         frame_name,
                         box_name,
                         text_id,
+                        source_file,
                         raw_bytes,
+                        value_expansions,
                         file_base_offset,
                         box_w,
                         box_h,
@@ -1752,7 +1782,12 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                         frame_name: GuestBytes(frame_name.clone()),
                         box_name: GuestBytes(box_name.clone()),
                         text_id: GuestBytes(text_id.clone()),
+                        source_file: GuestBytes(source_file.clone()),
                         raw_bytes: GuestBytes(raw_bytes.clone()),
+                        value_expansions: value_expansions
+                            .iter()
+                            .map(|(off, v)| (*off, GuestBytes(v.clone())))
+                            .collect(),
                         file_base_offset: *file_base_offset,
                         box_w: *box_w,
                         box_h: *box_h,
@@ -1762,6 +1797,7 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                     },
                     TextSource::CreateText {
                         raw_bytes,
+                        value_expansions,
                         box_w,
                         box_h,
                         auto_w,
@@ -1769,6 +1805,10 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                         initial_style,
                     } => SavedTextSource::CreateText {
                         raw_bytes: GuestBytes(raw_bytes.clone()),
+                        value_expansions: value_expansions
+                            .iter()
+                            .map(|(off, v)| (*off, GuestBytes(v.clone())))
+                            .collect(),
                         box_w: *box_w,
                         box_h: *box_h,
                         auto_w: *auto_w,
@@ -1777,7 +1817,7 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                     },
                 };
                 SavedObjectPayload::Text {
-                    source,
+                    source: Box::new(source),
                     slot_index: t.slot_index,
                     waiting_state: t.waiting_state,
                     active_inline: t.active_inline,
@@ -1785,6 +1825,8 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                     interval_override_ms: t.interval_override_ms,
                     last_tick_ms: t.last_tick_ms,
                     revealed_chars: t.revealed_chars,
+                    prompt_revealed_chars: Some(t.prompt_revealed_chars),
+                    auto_timer_armed: t.auto_timer_armed,
                     log_enabled: t.log_enabled,
                     icon_enabled: t.icon_enabled,
                     push_text: t.push_text,
@@ -1879,6 +1921,17 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
             y: ic.y,
             started_at: ic.started_at,
         }),
+        foreground_movie: scene
+            .foreground_movie
+            .as_ref()
+            .map(|fg| SavedForegroundMovie {
+                path: GuestBytes(fg.guest_path.clone()),
+                allow_interrupt: fg.allow_interrupt,
+                saved_skip: fg.saved_skip,
+                started_at: fg.started_at(),
+                last_copy: fg.last_copy(),
+                finished: fg.is_finished(),
+            }),
     })
 }
 
@@ -2054,6 +2107,8 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 interval_override_ms,
                 last_tick_ms,
                 revealed_chars,
+                prompt_revealed_chars,
+                auto_timer_armed,
                 log_enabled,
                 icon_enabled,
                 push_text,
@@ -2064,12 +2119,14 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 slot_read_checked,
                 slot_header_applied,
             } => {
-                let (restored_source, layout, surf_w, surf_h) = match source {
+                let (restored_source, layout, surf_w, surf_h) = match source.as_ref() {
                     SavedTextSource::LoadText {
                         frame_name,
                         box_name,
                         text_id,
+                        source_file,
                         raw_bytes,
+                        value_expansions,
                         file_base_offset,
                         box_w,
                         box_h,
@@ -2078,8 +2135,13 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                         initial_style,
                     } => {
                         let style = FontStyle::from(initial_style);
+                        let exps: Vec<(usize, Vec<u8>)> = value_expansions
+                            .iter()
+                            .map(|(off, v)| (*off, v.0.clone()))
+                            .collect();
                         let layout = layout_text(
                             &raw_bytes.0,
+                            &exps,
                             *file_base_offset,
                             *box_w,
                             *box_h,
@@ -2090,14 +2152,15 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                             &scene.config,
                             &mut scene.font_engine,
                         );
-                        let sw = (*box_w).max(layout.measured_width).max(1);
-                        let sh = (*box_h).max(layout.measured_height).max(1);
+                        let (sw, sh) = load_text_surface_size(&layout, *box_w, *box_h);
                         (
                             TextSource::LoadText {
                                 frame_name: frame_name.0.clone(),
                                 box_name: box_name.0.clone(),
                                 text_id: text_id.0.clone(),
+                                source_file: source_file.0.clone(),
                                 raw_bytes: raw_bytes.0.clone(),
+                                value_expansions: exps,
                                 file_base_offset: *file_base_offset,
                                 box_w: *box_w,
                                 box_h: *box_h,
@@ -2112,6 +2175,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     }
                     SavedTextSource::CreateText {
                         raw_bytes,
+                        value_expansions,
                         box_w,
                         box_h,
                         auto_w,
@@ -2119,30 +2183,34 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                         initial_style,
                     } => {
                         let style = FontStyle::from(initial_style);
-                        let layout = layout_text(
+                        let exps: Vec<(usize, Vec<u8>)> = value_expansions
+                            .iter()
+                            .map(|(off, v)| (*off, v.0.clone()))
+                            .collect();
+                        let (layout, sw, sh) = layout_create_text(
                             &raw_bytes.0,
-                            0,
-                            if *auto_w { 0 } else { *box_w },
-                            if *auto_h { 0 } else { *box_h },
-                            scene.config.margin_line,
-                            scene.config.margin_row,
+                            &exps,
+                            *box_w,
+                            *box_h,
+                            *auto_w,
+                            *auto_h,
                             &style,
-                            false,
                             &scene.config,
                             &mut scene.font_engine,
                         );
                         (
                             TextSource::CreateText {
                                 raw_bytes: raw_bytes.0.clone(),
-                                box_w: *box_w,
-                                box_h: *box_h,
+                                value_expansions: exps,
+                                box_w: sw,
+                                box_h: sh,
                                 auto_w: *auto_w,
                                 auto_h: *auto_h,
                                 initial_style: style,
                             },
                             layout,
-                            (*box_w).max(1),
-                            (*box_h).max(1),
+                            sw,
+                            sh,
                         )
                     }
                 };
@@ -2150,6 +2218,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 let mut text = Text {
                     node: restore_node(&entry.node, SceneKind::Text, saved.now)?,
                     source: restored_source,
+                    source_slot: None,
                     surface,
                     slots: layout.slots,
                     slot_index: (*slot_index).min(crate::scene::text::MAX_TEXT_SLOTS),
@@ -2161,6 +2230,8 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     reveal_accum_ms: 0.0,
                     last_tick_ms: (*last_tick_ms).min(saved.now),
                     revealed_chars: *revealed_chars,
+                    prompt_revealed_chars: prompt_revealed_chars.unwrap_or(*revealed_chars),
+                    auto_timer_armed: *auto_timer_armed,
                     last_glyph_pos: (0, 0),
                     log_enabled: *log_enabled,
                     icon_enabled: *icon_enabled,
@@ -2400,6 +2471,29 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 started_at: ic.started_at,
             });
         }
+    }
+    if let Some(fg) = &saved.foreground_movie {
+        ensure!(
+            fg.started_at <= saved.now && fg.last_copy <= saved.now,
+            "snapshot foreground movie timestamps exceed scene time {}",
+            saved.now
+        );
+        let file = vfs.find_loose(&fg.path.0)?.with_context(|| {
+            format!(
+                "missing foreground movie asset {:?}",
+                display_bytes(&fg.path.0)
+            )
+        })?;
+        scene.foreground_movie = Some(ForegroundMovie::from_restored(
+            &file,
+            fg.path.0.clone(),
+            fg.allow_interrupt,
+            fg.saved_skip,
+            fg.started_at,
+            fg.last_copy,
+            fg.finished,
+            saved.now,
+        )?);
     }
     Ok(scene)
 }

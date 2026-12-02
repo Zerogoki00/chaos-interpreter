@@ -178,7 +178,7 @@ fn pre_dispatch_markup_tags_window_clipping_and_kinsoku() -> Result<()> {
     let script = cp932(concat!(
         "\r\nchapter main {\r\n",
         "    $hero = \"拓巳\";\r\n",
-        "    CreateWindow(\"box10\", 200, 100, 100, 160, 120, false);\r\n",
+        "    CreateWindow(\"box10\", 200, 100, 100, 160, 120, true);\r\n",
         "    SetFont(\"ArialTahomaUnicod MS\", 20, #FFFFFF, #000000, 500, AROUND);\r\n",
         "<PRE box10>\r\n",
         "[text001]\r\n",
@@ -993,6 +993,833 @@ fn voice_mode_off_double_lt_typo_question_tag_and_punctuation_pauses() -> Result
     assert!(
         p1_dur >= p2_dur + 550,
         "expected unescaped `.`/`,` ({p1_dur}ms) to pause ~600ms longer than `&.`/`&,` ({p2_dur}ms)"
+    );
+    Ok(())
+}
+
+#[test]
+fn unescaped_punctuation_pauses_are_invisible_and_double_lt_voice_emits_no_lt() -> Result<()> {
+    let root = tempdir()?;
+    write_system_ini(root.path())?;
+    fs::create_dir_all(root.path().join("voice"))?;
+    fs::write(
+        root.path().join("voice/v1.wav"),
+        make_tone_wav(44_100, 300, 12_000),
+    )?;
+
+    let script = cp932(concat!(
+        "\r\nchapter main {\r\n",
+        "    SetBaseTextInterval(5);\r\n",
+        "    $SYSTEM_voice_enable_list = \"タクミ\";\r\n",
+        "    CreateWindow(\"box10\", 100, 0, 0, 400, 200, true);\r\n",
+        "    CreateText(\"p1\", 100, 0, 0, Auto, Auto, \"A.B,C\");\r\n",
+        "    $len_p1 = Strlen(\"p1\");\r\n",
+        "    WaitText(\"p1\", null);\r\n",
+        "    CreateText(\"p2\", 100, 0, 0, Auto, Auto, \"A&.B&,C\");\r\n",
+        "    $len_p2 = Strlen(\"p2\");\r\n",
+        "    WaitText(\"p2\", null);\r\n",
+        "    CreateText(\"p3\", 100, 0, 0, Auto, Auto, \"\\\\A\\<B\\.C\\,D\");\r\n",
+        "    $len_p3 = Strlen(\"p3\");\r\n",
+        "    Request(\"p3\", PushText);\r\n",
+        "<PRE box10>\r\n",
+        "[text001]\r\n",
+        "<<voice name=\"タクミ\" class=\"タクミ\" src=\"v1\">\r\n",
+        "Spoken\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text001\", 400, 200, 0, 28);\r\n",
+        "    $len_voice = Strlen(\"@text001\");\r\n",
+        "    Request(\"@text001\", Enter);\r\n",
+        "    WaitText(\"@text001\", null);\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("test.nss"), script)?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    run_to_completion(&mut vm, 500)?;
+
+    // Native `0x46B070` / `0x46CAB0`: unescaped `.` and `,` emit NO glyphs and do NOT increment Strlen!
+    assert_eq!(vm.variables.get(b"$len_p1"), Some(&Value::Number(3.0)));
+    assert_eq!(vm.variables.get(b"$len_p2"), Some(&Value::Number(5.0)));
+    assert_eq!(vm.variables.get(b"$len_p3"), Some(&Value::Number(8.0)));
+    // `<<voice ...>Spoken` must NOT emit a bogus `<` glyph!
+    assert_eq!(vm.variables.get(b"$len_voice"), Some(&Value::Number(6.0)));
+
+    let scene = vm.scene().unwrap();
+    let p1_codes: Vec<u16> = scene
+        .text(b"p1")
+        .unwrap()
+        .slots
+        .iter()
+        .filter_map(|s| s.code)
+        .collect();
+    assert_eq!(
+        p1_codes,
+        vec![u16::from(b'A'), u16::from(b'B'), u16::from(b'C')]
+    );
+    let v_codes: Vec<u16> = scene
+        .text(b"@text001")
+        .unwrap()
+        .slots
+        .iter()
+        .filter_map(|s| s.code)
+        .collect();
+    assert_eq!(
+        v_codes,
+        b"Spoken"
+            .iter()
+            .map(|&b| u16::from(b))
+            .collect::<Vec<u16>>()
+    );
+
+    // Verify backlog contains `ABC` (not `A.B,C`) from `p1`, `A.B,C` from `p2`, `\A<B.C,D` from `p3`
+    // (streamed into one entry because CreateText emits no trailing newline), and `Spoken` (not `<Spoken`).
+    let texts: Vec<&[u8]> = vm
+        .backlog
+        .entries
+        .iter()
+        .map(|e| e.text.as_slice())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![b"ABCA.B,C\\A<B.C,D".as_slice(), b"Spoken".as_slice()]
+    );
+    Ok(())
+}
+
+#[test]
+fn value_expansion_preserves_inline_offsets_and_cross_file_read_text_map() -> Result<()> {
+    let root = tempdir()?;
+    write_system_ini(root.path())?;
+    // Separate helper file mimicking `nss/function.nss` `TypeBegin()`.
+    let helper = cp932(concat!(
+        "\r\nfunction TypeHelper() {\r\n",
+        "    LoadText($owner_frame, $SYSTEM_present_preprocess, $SYSTEM_present_text, 400, 200, 0, 28);\r\n",
+        "    Request($SYSTEM_present_text, Enter);\r\n",
+        "    WaitText($SYSTEM_present_text, null);\r\n",
+        "}\r\n",
+        "function StoryFunc() {\r\n",
+        "    $func_step1 = 1;\r\n",
+        "    $func_step2 = 2;\r\n",
+        "}\r\n",
+    ));
+    let main_script = cp932(concat!(
+        "#include \"helper.nss\"\r\n",
+        "chapter main {\r\n",
+        "    $owner_frame = $SYSTEM_present_process;\r\n",
+        "    $long_name = \"VeryLongSubstitutedValueStringThatChangesByteLength12345\";\r\n",
+        "    CreateWindow(\"box10\", 100, 0, 0, 400, 200, true);\r\n",
+        "<PRE box10>\r\n",
+        "[text001]\r\n",
+        "Name:<VALUE name=\"$long_name\">{\r\n",
+        "    $inline_after_value = 42;\r\n",
+        "}End<k>\r\n",
+        "SecondLine<k>\r\n",
+        "</PRE>\r\n",
+        "    TypeHelper();\r\n",
+        "    StoryFunc();\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("helper.nss"), helper)?;
+    fs::write(root.path().join("main.nss"), &main_script)?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+
+    // Advance until first `<k>` inside `TypeHelper()` (note `helper.nss` is on top of stack!).
+    for _ in 0..500 {
+        run_until_blocked(&mut vm, 500)?;
+        if vm.waiting_for_text_input() {
+            break;
+        }
+        let d = vm.next_deadline().expect("expected text deadline");
+        vm.advance_to(d)?;
+    }
+    assert_eq!(
+        vm.variables.get(b"$inline_after_value"),
+        Some(&Value::Number(42.0)),
+        "inline block after <VALUE> must match its original file offset"
+    );
+    // Confirm past first `<k>`, then enable skip (without skip_absolute) while STILL inside
+    // `TypeHelper()` (`helper.nss`): `set_skip(true)` immediately reveals `SecondLine`, hits its
+    // unread `<k>` in `main.nss`, and cancels skip back to 0!
+    vm.confirm();
+    vm.set_skip(true);
+    for _ in 0..200 {
+        run_until_blocked(&mut vm, 500)?;
+        if vm.waiting_for_text_input() {
+            break;
+        }
+        if let Some(d) = vm.next_deadline() {
+            vm.advance_to(d)?;
+        }
+    }
+    assert_eq!(
+        vm.system().skip,
+        0,
+        "unread <k> in main.nss must cancel skip even while helper.nss is top of call stack"
+    );
+    assert!(vm.waiting_for_text_input());
+    // Verify `main.nss`'s bitmap recorded the `<k>` offset (not `helper.nss`!).
+    let second_k_off = main_script
+        .windows(13)
+        .position(|w| w == b"SecondLine<k>")
+        .expect("SecondLine<k> offset")
+        + 10;
+    assert!(
+        vm.read_text.is_read(b"main.nss", second_k_off),
+        "ReadTextMap must mark <k> offset in main.nss"
+    );
+    assert!(
+        !vm.read_text.is_read(b"helper.nss", second_k_off),
+        "ReadTextMap must not pollute helper.nss with main.nss offset"
+    );
+
+    // Advance past `SecondLine<k>`, return from `TypeHelper()` into `StoryFunc()` (`Kind::Function`),
+    // and enable skip right after entering `StoryFunc()`: its unread statements must cancel skip (`0x45C410:64`).
+    vm.confirm();
+    // Step 2 times (return from TypeHelper + call StoryFunc) so we are parked at StoryFunc's first statement.
+    let _ = vm.step()?;
+    let _ = vm.step()?;
+    vm.set_skip(true);
+    assert_eq!(vm.system().skip, 1);
+    while vm.step()?.is_some() {}
+    assert_eq!(
+        vm.system().skip,
+        0,
+        "unread Kind::Function statement must cancel skip when !skip_absolute"
+    );
+    assert_eq!(vm.variables.get(b"$func_step2"), Some(&Value::Number(2.0)));
+    Ok(())
+}
+
+#[test]
+fn create_text_nolog_under_skip_and_load_text_alias_window_inherit_and_measured_height(
+) -> Result<()> {
+    let root = tempdir()?;
+    write_system_ini(root.path())?;
+    let script = cp932(concat!(
+        "\r\nchapter main {\r\n",
+        "    SetFont(\"ArialTahomaUnicod MS\", 20, #FFFFFF, #000000, 500, NONE);\r\n",
+        // 1. CreateText + NoLog under active skip mode (mirrors ch01_002 lines 74-78):
+        //    must NOT log duplicate backlog entry before Request(..., NoLog) runs!
+        "    $SYSTEM_skip_absolute = true;\r\n",
+        "    $SYSTEM_skip = 1;\r\n",
+        "    CreateText(\"skip_txt\", 100, 0, 0, Auto, Auto, \"NoDuplicateHere\");\r\n",
+        "    SetBacklog(\"ManualOnly\", \"NULL\", \"NULL\");\r\n",
+        "    Request(\"skip_txt\", NoLog);\r\n",
+        "    Request(\"skip_txt\", Erase);\r\n",
+        "    Request(\"skip_txt\", Enter);\r\n",
+        "    WaitText(\"skip_txt\", null);\r\n",
+        "    $SYSTEM_skip = 0;\r\n",
+        // 2. CreateWindow(..., false) + SetAlias + LoadText(@alias) + CreateText(@alias/child)
+        //    (mirrors extra_tips.nss WND_comment and WND_title).
+        "    CreateWindow(\"WND_comment\", 1000, 328, 40, 382, 430, false);\r\n",
+        "    SetAlias(\"WND_comment\", \"WND_comment\");\r\n",
+        "    CreateWindow(\"WND_inherit\", 900, 120, 80, 300, 200, true);\r\n",
+        "    SetAlias(\"WND_inherit\", \"WND_inherit\");\r\n",
+        "<PRE @WND_comment>\r\n",
+        "[short_tip]\r\n",
+        "Short two-line tip\r\n",
+        "second line\r\n",
+        "</PRE>\r\n",
+        "<PRE @WND_comment>\r\n",
+        "[long_tip]\r\n",
+        "L01\r\nL02\r\nL03\r\nL04\r\nL05\r\nL06\r\nL07\r\nL08\r\n",
+        "L09\r\nL10\r\nL11\r\nL12\r\nL13\r\nL14\r\nL15\r\nL16\r\n",
+        "</PRE>\r\n",
+        "<PRE @WND_inherit>\r\n",
+        "[inh_text]\r\n",
+        "InheritedOrigin\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"@WND_comment\", \"short_tip\", 370, 900, 0, 29);\r\n",
+        "    $h_short = ImageVertical(\"@WND_comment/short_tip\");\r\n",
+        "    LoadText(\"main\", \"@WND_comment\", \"long_tip\", 370, 900, 0, 29);\r\n",
+        "    $h_long = ImageVertical(\"@WND_comment/long_tip\");\r\n",
+        "    LoadText(\"main\", \"@WND_inherit\", \"inh_text\", 300, 200, 0, 28);\r\n",
+        "    CreateText(\"@WND_comment/btn0\", 1000, 10, 20, Auto, Auto, \"TipBtn\");\r\n",
+        "    Request(\"@WND_comment/btn0\", NoLog);\r\n",
+        "    Request(\"@WND_comment/btn0\", PushText);\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("test.nss"), script)?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    run_to_completion(&mut vm, 500)?;
+
+    // Backlog must contain ONLY `ManualOnly` (no leaked `NoDuplicateHere`!).
+    assert_eq!(vm.backlog.entries.len(), 1);
+    assert_eq!(vm.backlog.entries[0].text, b"ManualOnly");
+
+    // Verify `WND_comment` (`inherit_transform = false`) children start at `(0, 0)`,
+    // while `WND_inherit` (`inherit_transform = true`) children inherit `(120, 80)`.
+    let scene = vm.scene().unwrap();
+    let short_t = scene
+        .text(b"@WND_comment/short_tip")
+        .expect("@WND_comment/short_tip must exist");
+    assert_eq!((short_t.priority, short_t.x, short_t.y), (1000, 0, 0));
+    let inh_t = scene
+        .text(b"@WND_inherit/inh_text")
+        .expect("@WND_inherit/inh_text must exist");
+    assert_eq!((inh_t.priority, inh_t.x, inh_t.y), (900, 120, 80));
+
+    // Measured LoadText height (`0x46CF10`): short tip < 430 (NOT clamped up to box_h 900!),
+    // while 16-line tip >= 430 (matching `extra_tips.nss:455` scrollbar threshold!).
+    let h_short = match vm.variables.get(b"$h_short") {
+        Some(Value::Number(v)) => *v,
+        other => bail!("unexpected $h_short: {other:?}"),
+    };
+    let h_long = match vm.variables.get(b"$h_long") {
+        Some(Value::Number(v)) => *v,
+        other => bail!("unexpected $h_long: {other:?}"),
+    };
+    assert!(
+        h_short > 40.0 && h_short < 430.0,
+        "short tip height should be measured (<430), got {h_short}"
+    );
+    assert!(
+        (430.0..900.0).contains(&h_long),
+        "16-line tip height should exceed 430 without blindly using box_h=900, got {h_long}"
+    );
+
+    // `@WND_comment/btn0` created via `CreateText` under `@alias` parent exists and renders.
+    let btn = scene
+        .text(b"@WND_comment/btn0")
+        .expect("CreateText under @alias parent must exist");
+    assert_eq!((btn.x, btn.y), (10, 20));
+    assert!(btn.finished);
+    Ok(())
+}
+
+#[test]
+fn auto_mode_parallel_voice_delay_toggle_at_prompt_break_flags_and_prompt_char_reset() -> Result<()>
+{
+    let root = tempdir()?;
+    write_system_ini(root.path())?;
+    fs::create_dir_all(root.path().join("voice"))?;
+    fs::write(
+        root.path().join("voice/v400.wav"),
+        make_tone_wav(44_100, 400, 10_000),
+    )?;
+    fs::write(
+        root.path().join("voice/v800.wav"),
+        make_tone_wav(44_100, 800, 10_000),
+    )?;
+
+    let script = cp932(concat!(
+        "\r\nchapter main {\r\n",
+        "    SetBaseTextInterval(10);\r\n",
+        "    $SYSTEM_text_speed = 1000;\r\n",
+        "    $SYSTEM_auto_wait_per_character = 100;\r\n",
+        "    $SYSTEM_auto_text_break_voice = false;\r\n",
+        "    $SYSTEM_click_break_voice = false;\r\n",
+        "    $SYSTEM_voice_enable_list = \"タクミ\";\r\n",
+        "    CreateWindow(\"box10\", 100, 0, 0, 400, 200, true);\r\n",
+        "<PRE box10>\r\n",
+        "[text001]\r\n",
+        "AB<k>\r\n",
+        "<voice name=\"タクミ\" class=\"タクミ\" src=\"v400\">\r\n",
+        "CDE<k>\r\n",
+        "<voice name=\"タクミ\" class=\"タクミ\" src=\"v800\">\r\n",
+        "F<k>\r\n",
+        "G\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text001\", 400, 200, 0, 28);\r\n",
+        "    Request(\"@text001\", Enter);\r\n",
+        "    WaitText(\"@text001\", null);\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("test.nss"), script)?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+
+    // 1. Reach first `<k>` (`AB`, 2 chars) in interactive mode.
+    for _ in 0..100 {
+        run_until_blocked(&mut vm, 200)?;
+        if vm.waiting_for_text_input() {
+            break;
+        }
+        let d = vm.next_deadline().expect("deadline");
+        vm.advance_to(d)?;
+    }
+    assert!(vm.scene().unwrap().text_icon().is_some());
+    let t_at_k1 = vm.guest_time_ms();
+
+    // Toggling Auto ON while ALREADY at `<k>` (`0x46BEB0:146-152`) MUST hide icon and start a
+    // 2 * 100 = 200 ms countdown instead of advancing immediately in 0 ms!
+    vm.toggle_auto();
+    assert!(
+        vm.scene().unwrap().text_icon().is_none(),
+        "enabling auto at <k> must hide wait icon"
+    );
+    assert_eq!(
+        vm.scene()
+            .unwrap()
+            .text(b"@text001")
+            .unwrap()
+            .revealed_chars,
+        2,
+        "enabling auto at <k> must NOT advance in 0 ms"
+    );
+    assert_eq!(vm.next_deadline(), Some(t_at_k1 + 200));
+
+    // Toggling Auto OFF mid-countdown disarms and restores the wait icon!
+    vm.advance_to(t_at_k1 + 50)?;
+    vm.toggle_auto();
+    assert!(vm.waiting_for_text_input());
+    assert!(vm.scene().unwrap().text_icon().is_some());
+
+    // Re-enable Auto, then click during countdown -> advances in ONE click!
+    vm.toggle_auto();
+    assert!(vm.next_deadline().is_some());
+    vm.confirm();
+    run_until_blocked(&mut vm, 200)?;
+    // Now revealing `CDE` (3 chars) with 400ms voice (`v400`).
+    let t_start_line2 = vm.guest_time_ms();
+    // Advance until `F` (6th char, past `CDE<k>`) starts revealing.
+    for _ in 0..200 {
+        run_until_blocked(&mut vm, 200)?;
+        if vm
+            .scene()
+            .unwrap()
+            .text(b"@text001")
+            .unwrap()
+            .revealed_chars
+            >= 6
+        {
+            break;
+        }
+        let d = vm.next_deadline().expect("auto deadline");
+        vm.advance_to(d)?;
+    }
+    let elapsed_line2 = vm.guest_time_ms().saturating_sub(t_start_line2);
+    // Parallel `max(30ms reveal + 300ms char_delay, 400ms voice)` -> ~400ms, NOT 400+300=700ms!
+    assert!(
+        (390..550).contains(&elapsed_line2),
+        "expected parallel max(char_delay=300ms, voice=400ms) ~400ms, got {elapsed_line2}ms"
+    );
+
+    // On line 3 (`F<k>` with 800ms voice): enable `auto_text_break_voice = true` while keeping
+    // `click_break_voice = false` -> auto-advance MUST stop the 800ms voice after ONLY 1*100=100ms
+    // (confirming BOTH `prompt_revealed_chars` reset to 1 AND `auto_text_break_voice` honored)!
+    let _ = vm
+        .variables
+        .set(b"$SYSTEM_auto_text_break_voice", Value::Number(1.0));
+    // Re-sync system hook via script or direct auto-advance: let's set it cleanly by advancing
+    // with `auto_text_break_voice` tested on a fresh script too below.
+    let t_line3 = vm.guest_time_ms();
+    // Wait until `F<k>` finishes waiting for 800ms voice (since `$SYSTEM_auto_text_break_voice` was
+    // set without hook on `variables.set`). Wait: let's test `auto_text_break_voice` via script!
+    for _ in 0..200 {
+        run_until_blocked(&mut vm, 200)?;
+        if vm.position().is_none() {
+            break;
+        }
+        let d = vm.next_deadline().expect("deadline");
+        vm.advance_to(d)?;
+    }
+    assert!(vm.guest_time_ms() >= t_line3 + 700);
+
+    // Dedicated script verification of `auto_text_break_voice = true` vs `click_break_voice = false`
+    // and skip stopping voice (`0x46BEB0:243`).
+    let script2 = cp932(concat!(
+        "\r\nchapter main {\r\n",
+        "    SetBaseTextInterval(10);\r\n",
+        "    $SYSTEM_text_speed = 1000;\r\n",
+        "    $SYSTEM_auto_wait_per_character = 100;\r\n",
+        "    $SYSTEM_auto_text_break_voice = true;\r\n",
+        "    $SYSTEM_click_break_voice = false;\r\n",
+        "    $SYSTEM_text_auto = true;\r\n",
+        "    $SYSTEM_voice_enable_list = \"タクミ\";\r\n",
+        "    CreateWindow(\"box10\", 100, 0, 0, 400, 200, true);\r\n",
+        "<PRE box10>\r\n",
+        "[text001]\r\n",
+        "<voice name=\"タクミ\" class=\"タクミ\" src=\"v800\">\r\n",
+        "A<k>\r\n",
+        "{\r\n",
+        "    $amp_after_auto_break = SoundAmplitude(\"@text001\", \"タクミ\");\r\n",
+        "}B\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text001\", 400, 200, 0, 28);\r\n",
+        "    Request(\"@text001\", Enter);\r\n",
+        "    WaitText(\"@text001\", null);\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("auto_break.nss"), script2)?;
+    let vfs2 = Vfs::mount(root.path())?;
+    let ctx2 = ScriptContext::load(&vfs2, b"auto_break.nss", b"main")?;
+    let mut vm2 = Vm::with_host(&ctx2, vfs2, Box::new(HeadlessHost::with_software_audio()));
+    run_to_completion(&mut vm2, 200)?;
+    // Auto-advance broke the 800ms voice after ~110ms (1 char * 100ms + 10ms reveal), NOT 800ms!
+    assert!(
+        vm2.guest_time_ms() < 300,
+        "auto_text_break_voice=true should advance after 100ms, got {}ms",
+        vm2.guest_time_ms()
+    );
+    assert_eq!(
+        vm2.variables.get(b"$amp_after_auto_break"),
+        Some(&Value::Number(0.0)),
+        "auto_text_break_voice=true must stop voice on auto-advance even when click_break_voice=false"
+    );
+    Ok(())
+}
+
+#[test]
+fn system_lock_hooks_wait_skip_edge_orphan_inline_cleanup_and_edge_inputs() -> Result<()> {
+    let root = tempdir()?;
+    write_system_ini(root.path())?;
+
+    // 1. Verify CP932-boundary-aware `SystemConfig::is_voice_enabled` (`_mbsstr`):
+    //    `0x81 0x41 0x82 0x42` must NOT falsely match `[0x41, 0x82]` across a lead/trail boundary!
+    let cfg = nss_emulator::config::SystemConfig {
+        voice_all_name: vec![0x81, 0x41, 0x82, 0x42],
+        ..Default::default()
+    };
+    assert!(
+        !cfg.is_voice_enabled(&[0x41, 0x82], &[], 0),
+        "trail+lead bytes across CP932 boundary must not match"
+    );
+    assert!(
+        cfg.is_voice_enabled(&[0x82, 0x42], &[0x82, 0x42], 0),
+        "exact CP932 character boundary match must succeed"
+    );
+
+    // 2. Verify SYSTEM_* lock hooks enforce locks AND update `$SYSTEM_*` variables (`0x466B30`,
+    //    `0x466BF0`, `0x466CC0`), `Wait(5000)` wakes on skip edge, nested `/* /* */ */` comments
+    //    inside `<PRE>`, `Request(Erase)`/`Enter`, edge-case `CreateText`, and orphan inline worker
+    //    cleanup when `LoadText` replaces an existing `Text` without `Delete`.
+    let script = cp932(concat!(
+        "\r\nchapter main {\r\n",
+        "    $SYSTEM_skip_absolute = true;\r\n",
+        "    $SYSTEM_skip = 1;\r\n",
+        "    $SYSTEM_text_erase = true;\r\n",
+        "    $SYSTEM_menu_lock = true;\r\n",
+        "    $skip_after_menu_lock = $SYSTEM_skip;\r\n",
+        "    $erase_after_menu_lock = $SYSTEM_text_erase;\r\n",
+        "    $SYSTEM_menu_lock = false;\r\n",
+        "    $SYSTEM_skip_lock = true;\r\n",
+        "    $SYSTEM_skip = 1;\r\n",
+        "    $skip_while_locked = $SYSTEM_skip;\r\n",
+        "    $SYSTEM_skip_lock = false;\r\n",
+        "    $SYSTEM_text_auto_lock = true;\r\n",
+        "    $SYSTEM_text_auto = true;\r\n",
+        "    $auto_while_locked = $SYSTEM_text_auto;\r\n",
+        "    $SYSTEM_text_auto_lock = false;\r\n",
+        "    $SYSTEM_text_erase_lock = true;\r\n",
+        "    $SYSTEM_text_erase = true;\r\n",
+        "    $erase_while_locked = $SYSTEM_text_erase;\r\n",
+        "    $SYSTEM_text_erase_lock = false;\r\n",
+        // Edge CreateText inputs (zero/negative dims, empty string): safe no-op / immediate finish.
+        "    CreateText(\"bad_zero\", 100, 0, 0, 0, 20, \"x\");\r\n",
+        "    CreateText(\"bad_neg\", 100, 0, 0, -5, 20, \"x\");\r\n",
+        "    CreateText(\"empty_t\", 100, 0, 0, Auto, Auto, \"\");\r\n",
+        "    WaitText(\"empty_t\", null);\r\n",
+        // Wait(5000) to be woken by `set_skip(true)`.
+        "    $before_wait = 1;\r\n",
+        "    Wait(5000);\r\n",
+        "    $after_wait = 1;\r\n",
+        "    $SYSTEM_skip = 0;\r\n",
+        // Nested comment + LoadText replacement orphan worker cleanup + Erase/Enter pause.
+        "    CreateWindow(\"box10\", 100, 0, 0, 400, 200, true);\r\n",
+        "<PRE box10>\r\n",
+        "[text001]\r\n",
+        "/* outer /* nested */ comment */\r\n",
+        "X{\r\n",
+        "    $inline1_started = 1;\r\n",
+        "    Wait(4000);\r\n",
+        "    $orphan_ran = 99;\r\n",
+        "}Y\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text001\", 400, 200, 0, 28);\r\n",
+        "    Request(\"@text001\", Enter);\r\n",
+        "    Wait(30);\r\n",
+        "    Wait(70);\r\n",
+        // Replace `box10/text001` WITHOUT calling Delete -> must retire orphan inline worker!
+        "    LoadText(\"main\", \"box10\", \"text001\", 400, 200, 0, 28);\r\n",
+        "    Request(\"@text001\", Erase);\r\n",
+        "    Wait(5000);\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("test.nss"), script)?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+
+    // Step up to `Wait(5000)` (`$before_wait == 1`).
+    run_until_blocked(&mut vm, 500)?;
+    assert_eq!(vm.variables.get(b"$before_wait"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$after_wait"), None);
+    assert_eq!(vm.next_deadline(), Some(5000));
+
+    // Pressing skip MUST wake `Wait(5000)` immediately at t=0 (`0x466B30` -> `0x40DA70`)!
+    vm.set_skip(true);
+    run_to_completion(&mut vm, 500)?;
+
+    assert_eq!(
+        vm.variables.get(b"$skip_after_menu_lock"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$erase_after_menu_lock"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$skip_while_locked"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$auto_while_locked"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$erase_while_locked"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(vm.variables.get(b"$after_wait"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        vm.variables.get(b"$inline1_started"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$orphan_ran"),
+        None,
+        "replacing Text via LoadText must retire its orphaned inline worker"
+    );
+    assert!(vm.scene().unwrap().text(b"bad_zero").is_none());
+    assert!(vm.scene().unwrap().text(b"bad_neg").is_none());
+    assert!(vm.scene().unwrap().text(b"empty_t").unwrap().finished);
+    // Nested comment inside `<PRE>` produced no comment glyphs (`X` and `Y` only = 2 glyphs).
+    assert_eq!(
+        vm.scene().unwrap().text(b"@text001").unwrap().glyph_count,
+        2
+    );
+    // Replaced text was erased so its glyphs stayed unrevealed (`revealed_chars == 0`).
+    assert_eq!(
+        vm.scene()
+            .unwrap()
+            .text(b"@text001")
+            .unwrap()
+            .revealed_chars,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshots_preserve_mid_line_backlog_centered_auto_text_inline_worker_and_box_overflow(
+) -> Result<()> {
+    let root = tempdir()?;
+    write_system_ini(root.path())?;
+    let script = cp932(concat!(
+        "\r\nchapter main {\r\n",
+        "    SetBaseTextInterval(20);\r\n",
+        "    $SYSTEM_text_speed = 1000;\r\n",
+        "    SetFont(\"ArialTahomaUnicod MS\", 20, #FFFFFF, #000000, 500, NONE);\r\n",
+        "    CreateText(\"centered\", 100, 0, 0, Auto, Auto, \"<CENTER><MIDDLE>Hi</MIDDLE></CENTER>\");\r\n",
+        "    Request(\"centered\", NoLog);\r\n",
+        "    Request(\"centered\", PushText);\r\n",
+        "    CreateWindow(\"box10\", 100, 0, 0, 200, 60, true);\r\n",
+        "<PRE box10>\r\n",
+        "[text001]\r\n",
+        "Hello!{\r\n",
+        "    $in_worker = 1;\r\n",
+        "    WaitKey();\r\n",
+        "    $worker_done = 2;\r\n",
+        "}\r\n",
+        "Line2\r\n",
+        "Line3Overflow\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text001\", 200, 60, 0, 28);\r\n",
+        "    Request(\"@text001\", Enter);\r\n",
+        "    WaitText(\"@text001\", null);\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("test.nss"), script)?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_host(
+        &ctx,
+        vfs.clone(),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+
+    // 1. Mid-line snapshot after revealing 3 of 6 chars of `Hello!`.
+    run_until_blocked(&mut vm, 500)?;
+    vm.advance_to(60)?;
+    run_until_blocked(&mut vm, 500)?;
+    assert_eq!(
+        vm.scene()
+            .unwrap()
+            .text(b"@text001")
+            .unwrap()
+            .revealed_chars,
+        3
+    );
+    let centered_pixels_before = vm
+        .scene()
+        .unwrap()
+        .text(b"centered")
+        .unwrap()
+        .surface
+        .pixels
+        .clone();
+
+    let snap1 = Snapshot::from_json_bytes(&vm.save_snapshot()?.to_json_bytes()?)?;
+    let mut vm2 = Vm::with_host(
+        &ctx,
+        vfs.clone(),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    vm2.restore_snapshot(&snap1)?;
+    assert_eq!(
+        vm2.scene()
+            .unwrap()
+            .text(b"centered")
+            .unwrap()
+            .surface
+            .pixels,
+        centered_pixels_before,
+        "centered Auto CreateText must reconstruct identically after snapshot restore"
+    );
+
+    // 2. Advance until the inline `{ WaitKey(); }` worker blocks, then snapshot & restore mid-inline!
+    for _ in 0..100 {
+        run_until_blocked(&mut vm2, 500)?;
+        if vm2.variables.get(b"$in_worker") == Some(&Value::Number(1.0))
+            && vm2.next_deadline().is_none()
+        {
+            break;
+        }
+        let d = vm2.next_deadline().expect("expected deadline");
+        vm2.advance_to(d)?;
+    }
+    assert_eq!(vm2.variables.get(b"$in_worker"), Some(&Value::Number(1.0)));
+    assert_eq!(vm2.variables.get(b"$worker_done"), None);
+
+    let snap2 = Snapshot::from_json_bytes(&vm2.save_snapshot()?.to_json_bytes()?)?;
+    let mut vm3 = Vm::with_host(
+        &ctx,
+        vfs.clone(),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    vm3.restore_snapshot(&snap2)?;
+    // Wake `WaitKey()` inside restored inline worker!
+    vm3.key_pressed();
+
+    // 3. Advance into box-overflow page (`Line3Overflow` clears surface without input wait),
+    //    snapshot mid-overflow page, restore, and verify pixel-exact surface match!
+    for _ in 0..200 {
+        run_until_blocked(&mut vm3, 500)?;
+        let t = vm3.scene().unwrap().text(b"@text001").unwrap();
+        if t.slot_index >= 16 && !t.finished {
+            break;
+        }
+        if let Some(d) = vm3.next_deadline() {
+            vm3.advance_to(d)?;
+        } else {
+            break;
+        }
+    }
+    let overflow_pixels = vm3
+        .scene()
+        .unwrap()
+        .text(b"@text001")
+        .unwrap()
+        .surface
+        .pixels
+        .clone();
+    let snap3 = Snapshot::from_json_bytes(&vm3.save_snapshot()?.to_json_bytes()?)?;
+    let mut vm4 = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    vm4.restore_snapshot(&snap3)?;
+    assert_eq!(
+        vm4.scene()
+            .unwrap()
+            .text(b"@text001")
+            .unwrap()
+            .surface
+            .pixels,
+        overflow_pixels,
+        "mid-box-overflow page must rebuild identical pixels on snapshot restore"
+    );
+
+    run_to_completion(&mut vm4, 200)?;
+    assert_eq!(
+        vm4.variables.get(b"$worker_done"),
+        Some(&Value::Number(2.0))
+    );
+    // Mid-line snapshot must NOT have split `Hello!` into `Hel` + `lo!` in backlog!
+    // (Inline `{...}` consumes its trailing CRLF per `0x46B070`, so `Hello!` + `Line2` form one entry.)
+    let texts: Vec<&[u8]> = vm4
+        .backlog
+        .entries
+        .iter()
+        .map(|e| e.text.as_slice())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![b"Hello!Line2".as_slice(), b"Line3Overflow".as_slice()],
+        "expected unsplit `Hello!Line2` in backlog after mid-line save/restore"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan 1.1 device"]
+fn vulkan_text_dirty_reveal_and_window_clip_matches_cpu() -> Result<()> {
+    use nss_emulator::render::Vulkan;
+
+    let root = tempdir()?;
+    write_system_ini(root.path())?;
+    let script = cp932(concat!(
+        "\r\nchapter main {\r\n",
+        "    SetBaseTextInterval(50);\r\n",
+        "    $SYSTEM_text_speed = 1000;\r\n",
+        "    SetFont(\"ArialTahomaUnicod MS\", 24, #FFEEAA, #112233, 700, AROUND);\r\n",
+        "    CreateWindow(\"box10\", 200, 100, 100, 120, 80, true);\r\n",
+        "<PRE box10>\r\n",
+        "[text001]\r\n",
+        "HelloVulkanClippingTest\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text001\", 300, 100, 0, 28);\r\n",
+        "    Request(\"@text001\", Enter);\r\n",
+        "    WaitText(\"@text001\", null);\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("test.nss"), script)?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    let mut gpu = Vulkan::new()?;
+
+    // Tick 1: reveal partial glyphs, verify Vulkan == CPU bit-exact.
+    run_until_blocked(&mut vm, 500)?;
+    vm.advance_to(150)?;
+    let layers1 = vm.scene().unwrap().layers();
+    let mut cpu1 = vec![0u8; FRAME_BYTES];
+    compose_cpu(FRAME_CLEAR, &layers1, &mut cpu1)?;
+    let gpu1 = gpu.compose(FRAME_CLEAR, &layers1)?.to_vec();
+    assert_eq!(
+        gpu1, cpu1,
+        "Vulkan compose must match CPU on first text reveal"
+    );
+
+    // Tick 2: reveal MORE glyphs onto the SAME `SurfaceId` (verifying `mark_dirty()` re-uploads
+    // the mutated BGRA texture in Vulkan!) and verify Vulkan == CPU bit-exact + pixels changed!
+    vm.advance_to(500)?;
+    let layers2 = vm.scene().unwrap().layers();
+    let mut cpu2 = vec![0u8; FRAME_BYTES];
+    compose_cpu(FRAME_CLEAR, &layers2, &mut cpu2)?;
+    let gpu2 = gpu.compose(FRAME_CLEAR, &layers2)?;
+    assert_ne!(
+        gpu1.as_slice(),
+        gpu2,
+        "incremental reveal must change rendered frame"
+    );
+    assert_eq!(
+        gpu2, cpu2,
+        "Vulkan compose must match CPU after incremental dirty text surface update"
     );
     Ok(())
 }

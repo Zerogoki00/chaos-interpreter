@@ -227,9 +227,17 @@ impl GameWindow {
                 } if window_id == id => InputEvent::Quit,
                 Event::Window {
                     window_id,
-                    win_event: WindowEvent::MouseLeave | WindowEvent::FocusLost,
+                    win_event: WindowEvent::MouseLeave,
                     ..
                 } if window_id == id => InputEvent::PointerMoved(None),
+                Event::Window {
+                    window_id,
+                    win_event: WindowEvent::FocusLost,
+                    ..
+                } if window_id == id => {
+                    events.push(InputEvent::PointerMoved(None));
+                    InputEvent::SkipHold(false)
+                }
                 Event::MouseMotion {
                     window_id, x, y, ..
                 } if window_id == id => InputEvent::PointerMoved(self.native_point(x, y)?),

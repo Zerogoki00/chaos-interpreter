@@ -343,11 +343,21 @@ impl Vm {
             let audio = self.host.audio_mut();
             let read_text = &mut self.read_text;
             let sources = &self.sources;
-            let mut check_read = |file_offset: usize| -> bool {
-                let Some((_, slot)) = active_chapter else {
+            let mut check_read = |source_file: Option<&[u8]>, file_offset: usize| -> bool {
+                // Native `0x40B9C0:247` + `0x46BEB0:53`: check read-text bitmap in the `Text`
+                // object's own owning script file (not `nss/function.nss` when `TypeBegin` is on
+                // top of the call stack!).
+                let file = source_file
+                    .and_then(|wanted| {
+                        sources
+                            .files
+                            .iter()
+                            .find(|f| script_basename(&f.path) == wanted)
+                    })
+                    .or_else(|| active_chapter.map(|(_, slot)| &sources.files[slot]));
+                let Some(file) = file else {
                     return true;
                 };
-                let file = &sources.files[slot];
                 let base = script_basename(&file.path);
                 let was_read = read_text.visit(base, &file.bytes, file_offset);
                 if !was_read && !skip_absolute && params.skip != 0 {
@@ -370,9 +380,16 @@ impl Vm {
             match event {
                 TextEvent::SpawnInline {
                     text_id,
+                    source_slot,
+                    source_file,
                     body_offset,
                 } => {
-                    self.spawn_inline_worker(text_id, body_offset)?;
+                    self.spawn_inline_worker(
+                        text_id,
+                        source_slot,
+                        source_file.as_deref(),
+                        body_offset,
+                    )?;
                 }
                 TextEvent::BacklogVoice { path, class } => {
                     self.backlog.push_voice(&path, &class);
@@ -399,7 +416,13 @@ impl Vm {
         Ok(())
     }
 
-    fn spawn_inline_worker(&mut self, text_id: ObjectId, body_offset: usize) -> Result<()> {
+    fn spawn_inline_worker(
+        &mut self,
+        text_id: ObjectId,
+        source_slot: Option<usize>,
+        source_file: Option<&[u8]>,
+        body_offset: usize,
+    ) -> Result<()> {
         let fg = self.processes.first();
         let Some((chapter, prefix)) = fg
             .and_then(|p| p.stack.last())
@@ -410,9 +433,12 @@ impl Vm {
             }
             return Ok(());
         };
-        // Find matching Kind::Inline frame at `body_offset` in the active chapter (`0x46F720`).
-        let found = chapter.slots().find_map(|slot| {
-            self.sources.files[slot]
+        // Find matching Kind::Inline frame at `body_offset` in the Text's own source file first
+        // (`0x46F720`), falling back to `chapter.slots()` for legacy snapshots.
+        let find_in_slot = |slot: usize| -> Option<FrameId> {
+            self.sources
+                .files
+                .get(slot)?
                 .frames
                 .iter()
                 .enumerate()
@@ -422,7 +448,27 @@ impl Vm {
                         frame: frame_idx,
                     })
                 })
-        });
+        };
+        let found = source_slot
+            .and_then(find_in_slot)
+            .or_else(|| {
+                let wanted = source_file?;
+                chapter
+                    .slots()
+                    .find(|&slot| script_basename(&self.sources.files[slot].path) == wanted)
+                    .and_then(find_in_slot)
+                    .or_else(|| {
+                        self.sources
+                            .files
+                            .iter()
+                            .enumerate()
+                            .find_map(|(slot, f)| {
+                                (script_basename(&f.path) == wanted).then_some(slot)
+                            })
+                            .and_then(find_in_slot)
+                    })
+            })
+            .or_else(|| chapter.slots().find_map(find_in_slot));
         let Some(entry) = found else {
             if let Some(scene) = &mut self.scene {
                 scene.complete_text_inline(text_id, self.now_ms);
@@ -446,6 +492,39 @@ impl Vm {
             self.processes.push(worker);
         }
         Ok(())
+    }
+
+    /// Retire any inline `{...}` workers whose owning `Text` object no longer exists in the scene
+    /// (deleted, replaced by a new `LoadText`/`CreateText`, or disused-pruned).
+    pub(super) fn reconcile_inline_workers(&mut self) {
+        let Some(scene) = &self.scene else {
+            return;
+        };
+        for i in 1..self.processes.len() {
+            if let Some(owner) = self.processes[i].inline_owner {
+                if scene.node(owner).is_none() {
+                    self.processes[i].stop();
+                    self.processes[i].inline_owner = None;
+                    self.processes[i].prefix = None;
+                }
+            }
+        }
+    }
+
+    /// Wake active `Wait(ms)` (`Wake::Time`) processes on skip press edge, matching native
+    /// `0x466B30:20` (`SetEvent(dword_566BEC)`) -> `0x40DA70:94-96`.
+    pub(super) fn wake_time_waits_for_skip(&mut self) {
+        for process in self.processes.iter_mut().filter(|p| !p.paused) {
+            if matches!(
+                process.wait,
+                Some(Wait::Call {
+                    on: Wake::Time(_),
+                    ..
+                })
+            ) {
+                process.resume();
+            }
+        }
     }
 
     fn finish_foreground_movie(&mut self) {
@@ -480,6 +559,7 @@ impl Vm {
             scene.text_erase = self.system.text_erase;
             scene.advance_to_with(ms, self.host.audio_mut())?;
         }
+        self.reconcile_inline_workers();
         if self
             .scene
             .as_ref()
@@ -631,9 +711,10 @@ impl Vm {
         self.key_pressed();
     }
 
-    /// Hold/release fast-skip (`Ctrl`), respecting `$SYSTEM_skip_lock` and `$SYSTEM_menu_lock`.
+    /// Hold/release fast-skip (`Ctrl`), respecting `$SYSTEM_skip_lock`, `$SYSTEM_menu_lock`,
+    /// and active fullscreen `MoviePlay`.
     pub fn set_skip(&mut self, active: bool) {
-        if active && (self.system.skip_lock || self.system.menu_lock) {
+        if active && (self.system.skip_lock || self.system.menu_lock || self.waiting_for_movie()) {
             return;
         }
         let val = i32::from(active);
@@ -645,6 +726,7 @@ impl Vm {
                     .set(b"$SYSTEM_skip", super::Value::Number(f64::from(val)));
             }
             if active {
+                self.wake_time_waits_for_skip();
                 let _ = self.tick_texts();
                 self.wake_ready();
             }

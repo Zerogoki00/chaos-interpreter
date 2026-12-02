@@ -40,7 +40,7 @@ fn line_end(s: &[u8], p: usize) -> usize {
         .unwrap_or(s.len() - p)
 }
 
-pub(super) fn comment(s: &[u8], p: usize) -> Option<usize> {
+pub(crate) fn comment(s: &[u8], p: usize) -> Option<usize> {
     let rest = &s[p..];
     if rest.starts_with(b"//")
         || (rest.starts_with(b".") && p > 0 && matches!(s[p - 1], b'\r' | b'\n'))

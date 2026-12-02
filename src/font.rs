@@ -74,6 +74,7 @@ pub struct FontEngine {
     vfs: std::sync::Arc<Vfs>,
     faces: HashMap<Vec<u8>, usize>,
     loaded: Vec<LoadedFont>,
+    fallback_face: Option<usize>,
     glyphs: HashMap<GlyphKey, Rc<RasterizedGlyph>>,
 }
 
@@ -85,6 +86,7 @@ impl FontEngine {
             vfs,
             faces: HashMap::new(),
             loaded: Vec::new(),
+            fallback_face: None,
             glyphs: HashMap::new(),
         }
     }
@@ -119,7 +121,28 @@ impl FontEngine {
         }
 
         let face_idx = self.resolve_face_index(&style.face);
-        let glyph = match &mut self.loaded[face_idx] {
+        let ch = Self::decode_cp932(code);
+        let missing_in_primary = !ch.is_whitespace()
+            && matches!(
+                &self.loaded[face_idx],
+                LoadedFont::FreeType(face) if face.get_char_index(ch as usize).unwrap_or(0) == 0
+            );
+        let effective_idx = if missing_in_primary {
+            let fb_idx = self.resolve_fallback_face_index();
+            if fb_idx != face_idx
+                && matches!(
+                    &self.loaded[fb_idx],
+                    LoadedFont::FreeType(face) if face.get_char_index(ch as usize).unwrap_or(0) != 0
+                )
+            {
+                fb_idx
+            } else {
+                face_idx
+            }
+        } else {
+            face_idx
+        };
+        let glyph = match &mut self.loaded[effective_idx] {
             LoadedFont::FreeType(face) => rasterize_freetype(face, style, code),
             LoadedFont::Fallback => rasterize_fallback(style, code),
         };
@@ -146,12 +169,23 @@ impl FontEngine {
         idx
     }
 
+    fn resolve_fallback_face_index(&mut self) -> usize {
+        if let Some(idx) = self.fallback_face {
+            return idx;
+        }
+        let loaded = self.load_face(b"");
+        let idx = self.loaded.len();
+        self.loaded.push(loaded);
+        self.fallback_face = Some(idx);
+        idx
+    }
+
     fn load_face(&self, face_name: &[u8]) -> LoadedFont {
         let Some(lib) = &self.library else {
             return LoadedFont::Fallback;
         };
 
-        // 1. Try matching a font file inside the mounted VFS `system/` directory.
+        // 1. Try matching a font file inside the mounted VFS `system/` (and root) directory.
         let mut candidates: Vec<Vec<u8>> = Vec::new();
         if !face_name.is_empty() {
             for ext in [b".ttf".as_slice(), b".otf", b".ttc"] {
@@ -160,11 +194,16 @@ impl FontEngine {
                 p.extend_from_slice(face_name);
                 p.extend_from_slice(ext);
                 candidates.push(p);
+                let mut root_p = Vec::with_capacity(face_name.len() + ext.len());
+                root_p.extend_from_slice(face_name);
+                root_p.extend_from_slice(ext);
+                candidates.push(root_p);
             }
         }
         // Installed game defaults: ArialTahomaUnicod MS (covers Cyrillic, Japanese, Latin),
         // then As-NovaRegular.
         candidates.push(b"system/ArialTahomaUnicod MS.ttf".to_vec());
+        candidates.push(b"ArialTahomaUnicod MS.ttf".to_vec());
         candidates.push(b"system/As-NovaRegular.ttf".to_vec());
 
         for candidate in &candidates {

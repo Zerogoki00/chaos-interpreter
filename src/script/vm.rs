@@ -620,9 +620,9 @@ impl Vm {
             }
             break p;
         };
-        // Track foreground read progress per script file (`0x45DB10`) and cancel skip on unread
-        // Chapter/Scene lines unless `$SYSTEM_skip_absolute` is set.
-        if self.running == 0 && matches!(frame.kind, Kind::Chapter | Kind::Scene) {
+        // Track foreground read progress per script file (`0x45C410:64` -> `0x45DB10`) and cancel
+        // skip on unread lines unless `$SYSTEM_skip_absolute` is set.
+        if self.running == 0 && matches!(frame.kind, Kind::Chapter | Kind::Scene | Kind::Function) {
             let base = script_basename(&file.path);
             let was_read = self.read_text.visit(base, &file.bytes, pc);
             if !was_read && self.system.skip != 0 && !self.system.skip_absolute {
@@ -990,6 +990,7 @@ impl Vm {
                     bound.get(6),
                     self.host.audio_mut(),
                 )?;
+                self.reconcile_inline_workers();
                 Ok(CommandOutcome::Continue)
             }
             CommandId::CreateSound => {
@@ -1033,7 +1034,7 @@ impl Vm {
                     &resolve_var,
                     self.host.audio_mut(),
                 )?;
-                self.tick_texts()?;
+                self.reconcile_inline_workers();
                 Ok(CommandOutcome::Continue)
             }
             CommandId::LoadText => {
@@ -1100,6 +1101,7 @@ impl Vm {
                                 }
                         })
                         .collect();
+                    let source_file = script_basename(&file.path);
                     let vars = &self.variables;
                     let resolve_var = |var_name: &[u8]| vars.get(var_name).map(Value::token);
                     let scene = self.scene.as_mut().unwrap();
@@ -1123,6 +1125,8 @@ impl Vm {
                             frame_name,
                             box_name,
                             &label.text_id,
+                            source_file,
+                            fid.slot,
                             raw_bytes,
                             label.start,
                             box_w,
@@ -1133,6 +1137,7 @@ impl Vm {
                             audio,
                         )?;
                     }
+                    self.reconcile_inline_workers();
                 }
                 Ok(CommandOutcome::Continue)
             }
@@ -1419,15 +1424,7 @@ impl Vm {
                 };
                 let scene = self.scene.as_mut().unwrap();
                 scene.execute_command_in(scope, name, args, self.host.audio_mut())?;
-                for i in 1..self.processes.len() {
-                    if let Some(owner) = self.processes[i].inline_owner {
-                        if self.scene.as_ref().unwrap().node(owner).is_none() {
-                            self.processes[i].stop();
-                            self.processes[i].inline_owner = None;
-                            self.processes[i].prefix = None;
-                        }
-                    }
-                }
+                self.reconcile_inline_workers();
                 Ok(CommandOutcome::Continue)
             }
             CommandId::CreateChoice
@@ -1592,9 +1589,18 @@ impl Vm {
                     self.system.menu_lock = value_as_bool(value);
                     if self.system.menu_lock {
                         self.system.skip = 0;
+                        if emit_side_effects && self.variables.get(b"$SYSTEM_skip").is_some() {
+                            let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
+                        }
                         self.system.text_erase = false;
                         if let Some(scene) = &mut self.scene {
                             scene.text_erase = false;
+                        }
+                        if emit_side_effects && self.variables.get(b"$SYSTEM_text_erase").is_some()
+                        {
+                            let _ = self
+                                .variables
+                                .set(b"$SYSTEM_text_erase", Value::Number(0.0));
                         }
                     }
                 }
@@ -1602,16 +1608,39 @@ impl Vm {
                     self.system.backlog_lock = value_as_bool(value);
                 }
                 b"SYSTEM_text_auto" => {
-                    self.system.text_auto = value_as_bool(value);
+                    if self.system.text_auto_lock {
+                        self.system.text_auto = false;
+                        if emit_side_effects && self.variables.get(b"$SYSTEM_text_auto").is_some() {
+                            let _ = self.variables.set(b"$SYSTEM_text_auto", Value::Number(0.0));
+                        }
+                    } else {
+                        self.system.text_auto = value_as_bool(value);
+                    }
                 }
                 b"SYSTEM_text_auto_lock" => {
                     self.system.text_auto_lock = value_as_bool(value);
+                    if self.system.text_auto_lock {
+                        self.system.text_auto = false;
+                        if emit_side_effects && self.variables.get(b"$SYSTEM_text_auto").is_some() {
+                            let _ = self.variables.set(b"$SYSTEM_text_auto", Value::Number(0.0));
+                        }
+                    }
                 }
                 b"SYSTEM_text_speed" => {
                     self.system.text_speed = value_as_f64(value) / 1000.0;
                 }
                 b"SYSTEM_text_erase" => {
-                    self.system.text_erase = value_as_bool(value);
+                    if self.system.text_erase_lock || self.system.menu_lock {
+                        self.system.text_erase = false;
+                        if emit_side_effects && self.variables.get(b"$SYSTEM_text_erase").is_some()
+                        {
+                            let _ = self
+                                .variables
+                                .set(b"$SYSTEM_text_erase", Value::Number(0.0));
+                        }
+                    } else {
+                        self.system.text_erase = value_as_bool(value);
+                    }
                     if let Some(scene) = &mut self.scene {
                         scene.text_erase = self.system.text_erase;
                     }
@@ -1623,13 +1652,30 @@ impl Vm {
                         if let Some(scene) = &mut self.scene {
                             scene.text_erase = false;
                         }
+                        if emit_side_effects && self.variables.get(b"$SYSTEM_text_erase").is_some()
+                        {
+                            let _ = self
+                                .variables
+                                .set(b"$SYSTEM_text_erase", Value::Number(0.0));
+                        }
                     }
                 }
                 b"SYSTEM_text_interval" => {
                     self.system.text_interval = value_as_i32(value);
                 }
                 b"SYSTEM_skip" => {
-                    self.system.skip = value_as_i32(value);
+                    let prev_skip = self.system.skip;
+                    if self.system.skip_lock || self.system.menu_lock {
+                        self.system.skip = 0;
+                        if emit_side_effects && self.variables.get(b"$SYSTEM_skip").is_some() {
+                            let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
+                        }
+                    } else {
+                        self.system.skip = value_as_i32(value);
+                        if emit_side_effects && prev_skip == 0 && self.system.skip != 0 {
+                            self.wake_time_waits_for_skip();
+                        }
+                    }
                 }
                 b"SYSTEM_keep_skip" => {
                     self.system.keep_skip = value_as_bool(value);
@@ -1641,6 +1687,9 @@ impl Vm {
                     self.system.skip_lock = value_as_bool(value);
                     if self.system.skip_lock {
                         self.system.skip = 0;
+                        if emit_side_effects && self.variables.get(b"$SYSTEM_skip").is_some() {
+                            let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
+                        }
                     }
                 }
                 b"SYSTEM_voice_enable_list" => {

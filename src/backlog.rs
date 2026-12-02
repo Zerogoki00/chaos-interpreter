@@ -166,6 +166,10 @@ impl Backlog {
         self.streaming_entry_open = false;
     }
 
+    pub(crate) fn streaming_entry_open(&self) -> bool {
+        self.streaming_entry_open
+    }
+
     /// Reconstruct a backlog from saved fields (snapshot restore).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_restored(
@@ -177,6 +181,7 @@ impl Backlog {
         enabled: bool,
         dirty: bool,
         entries: Vec<BacklogEntry>,
+        streaming_entry_open: bool,
     ) -> Self {
         Self {
             word_in_row: clamp_word_in_row(word_in_row),
@@ -187,7 +192,7 @@ impl Backlog {
             enabled,
             dirty,
             entries,
-            streaming_entry_open: false,
+            streaming_entry_open,
         }
     }
 

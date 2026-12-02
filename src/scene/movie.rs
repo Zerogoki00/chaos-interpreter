@@ -70,8 +70,51 @@ impl ForegroundMovie {
         self.has_audio
     }
 
+    pub(crate) fn set_has_audio(&mut self, has_audio: bool) {
+        self.has_audio = has_audio;
+    }
+
+    pub(crate) fn started_at(&self) -> u64 {
+        self.started_at
+    }
+
+    pub(crate) fn last_copy(&self) -> u64 {
+        self.last_copy
+    }
+
     pub fn elapsed_ms(&self, now: u64) -> u64 {
         now.saturating_sub(self.started_at)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_restored(
+        file: &Path,
+        guest_path: Vec<u8>,
+        allow_interrupt: bool,
+        saved_skip: i32,
+        started_at: u64,
+        last_copy: u64,
+        finished: bool,
+        now: u64,
+    ) -> Result<Self> {
+        let mut decoder = MovieDecoder::open(file, false)
+            .with_context(|| format!("restoring foreground movie {}", file.display()))?
+            .with_context(|| format!("unrecognized foreground movie {}", file.display()))?;
+        if finished {
+            decoder.sample_foreground(u64::MAX)?;
+        } else {
+            let elapsed = now.saturating_sub(started_at);
+            decoder.sample_foreground(elapsed)?;
+        }
+        Ok(Self {
+            guest_path,
+            allow_interrupt,
+            saved_skip,
+            decoder,
+            started_at,
+            last_copy,
+            has_audio: false,
+        })
     }
 
     pub fn next_deadline(&self, now: u64) -> Option<u64> {
@@ -118,20 +161,6 @@ impl ForegroundMovie {
             audio.remove(FOREGROUND_MOVIE_SOUND_ID);
             self.has_audio = false;
         }
-    }
-
-    pub(crate) fn sync_audio(&mut self, now: u64, audio: &mut dyn AudioBackend) -> Result<()> {
-        let has_audio = audio.create_movie_audio(FOREGROUND_MOVIE_SOUND_ID, self.path())?;
-        self.has_audio = has_audio;
-        if has_audio && !self.decoder.finished() {
-            let elapsed = now.saturating_sub(self.started_at);
-            audio.set_loop(FOREGROUND_MOVIE_SOUND_ID, false);
-            if elapsed > 0 {
-                audio.seek_ms(FOREGROUND_MOVIE_SOUND_ID, elapsed);
-            }
-            audio.set_playback(FOREGROUND_MOVIE_SOUND_ID, Playback::Playing);
-        }
-        Ok(())
     }
 }
 

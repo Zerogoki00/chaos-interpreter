@@ -425,6 +425,10 @@ pub struct MovieAudioDecoder {
     input: format::context::Input,
     audio: decoder::Audio,
     stream: usize,
+    time_base: Rational,
+    start_time_us: i64,
+    origin_pts: Option<i64>,
+    last_frame_pts: Option<i64>,
     sample_rate: u32,
     channels: u16,
     total_frames: u64,
@@ -468,8 +472,22 @@ impl MovieAudioDecoder {
             .ok_or(ffmpeg::Error::StreamNotFound)?;
         let stream_index = stream.index();
         let time_base = stream.time_base();
+        let stream_start = stream.start_time();
         let stream_dur = stream.duration();
         let container_dur = input.duration();
+        let container_start_us = unsafe { (*input.as_ptr()).start_time };
+        let origin_pts = (stream_start != ffmpeg::ffi::AV_NOPTS_VALUE).then_some(stream_start);
+        let start_time_us = if let Some(st) = origin_pts {
+            if time_base.0 > 0 && time_base.1 > 0 {
+                st.rescale(time_base, ffmpeg::rescale::TIME_BASE)
+            } else {
+                0
+            }
+        } else if container_start_us != ffmpeg::ffi::AV_NOPTS_VALUE {
+            container_start_us
+        } else {
+            0
+        };
         let mut codec =
             ffmpeg::codec::context::Context::from_parameters(stream.parameters())?.decoder();
         if time_base.0 > 0 && time_base.1 > 0 {
@@ -498,6 +516,10 @@ impl MovieAudioDecoder {
             input,
             audio,
             stream: stream_index,
+            time_base,
+            start_time_us,
+            origin_pts,
+            last_frame_pts: None,
             sample_rate,
             channels,
             total_frames,
@@ -521,18 +543,92 @@ impl MovieAudioDecoder {
     }
 
     pub fn seek_frame(&mut self, frame: u64) -> Result<()> {
-        let target_us = if self.sample_rate > 0 {
+        // Ensure `origin_pts` is established before any non-zero seek so relative PTS math is exact
+        // even for containers without a header `stream.start_time`.
+        if frame > 0 && self.origin_pts.is_none() {
+            let _ = self.decode_next_frame()?;
+            if let Some(pts) = self.origin_pts {
+                if self.time_base.0 > 0 && self.time_base.1 > 0 {
+                    self.start_time_us = pts.rescale(self.time_base, ffmpeg::rescale::TIME_BASE);
+                }
+            }
+        }
+
+        let rel_us = if self.sample_rate > 0 {
             ((u128::from(frame) * u128::from(ffmpeg::ffi::AV_TIME_BASE as u64))
                 / u128::from(self.sample_rate)) as i64
         } else {
             0
         };
-        let _ = self.input.seek(target_us, ..);
-        self.audio.flush();
-        self.pending.clear();
-        self.pending_pos = 0;
-        self.draining = false;
-        self.eof = false;
+        let seek_us = self.start_time_us.saturating_add(rel_us);
+        // Back off by 250 ms before the target so compressed MPEG-PS MP2 frames re-sync cleanly
+        // and warm up their synthesis filterbank before reaching `frame`.
+        let backoff_us = if frame == 0 {
+            self.start_time_us.min(0)
+        } else {
+            seek_us
+                .saturating_sub(250_000)
+                .max(self.start_time_us.min(0))
+        };
+
+        let reset_and_seek = |this: &mut Self, ts: i64, full_rewind: bool| {
+            if full_rewind {
+                let _ = this.input.seek(this.start_time_us.min(0), ..);
+            } else if this.input.seek(ts, ..ts).is_err() {
+                let _ = this.input.seek(ts, ..);
+            }
+            this.audio.flush();
+            this.pending.clear();
+            this.pending_pos = 0;
+            this.draining = false;
+            this.eof = false;
+            this.last_frame_pts = None;
+        };
+
+        reset_and_seek(self, backoff_us, frame == 0);
+
+        // Pre-roll from the landed packet to the exact target sample (critical for MPEG-PS
+        // streams with non-zero start_time and coarse packet granularity).
+        if frame > 0 && self.time_base.0 > 0 && self.time_base.1 > 0 {
+            let tb_num = i128::from(self.time_base.0);
+            let tb_den = i128::from(self.time_base.1);
+            let sr = i128::from(self.sample_rate);
+            let mut retried_from_start = false;
+            loop {
+                if !self.decode_next_frame()? {
+                    self.eof = true;
+                    break;
+                }
+                let Some(pts) = self.last_frame_pts else {
+                    break;
+                };
+                let origin = *self.origin_pts.get_or_insert(pts);
+                let delta_pts = i128::from(pts.saturating_sub(origin));
+                let scaled = delta_pts * tb_num * sr;
+                let frame_start = if scaled <= 0 {
+                    0
+                } else {
+                    ((scaled + tb_den / 2) / tb_den) as u64
+                };
+                if frame_start > frame && !retried_from_start {
+                    // Demuxer overshot `frame` (e.g. unindexed MPEG-PS); rewind to start and
+                    // decode cleanly up to `frame`.
+                    retried_from_start = true;
+                    reset_and_seek(self, self.start_time_us.min(0), true);
+                    continue;
+                }
+                let decoded_len = self.pending.len() as u64;
+                if frame_start.saturating_add(decoded_len) <= frame {
+                    self.pending.clear();
+                    self.pending_pos = 0;
+                    continue;
+                }
+                if frame_start < frame {
+                    self.pending_pos = (frame - frame_start) as usize;
+                }
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -566,6 +662,10 @@ impl MovieAudioDecoder {
                 Ok(()) => {
                     self.pending.clear();
                     self.pending_pos = 0;
+                    self.last_frame_pts = frame.timestamp().or(frame.pts());
+                    if let Some(pts) = self.last_frame_pts {
+                        self.origin_pts.get_or_insert(pts);
+                    }
                     convert_audio_frame_to_i16(&frame, &mut self.pending);
                     if !self.pending.is_empty() {
                         return Ok(true);

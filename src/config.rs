@@ -309,7 +309,7 @@ impl SystemConfig {
         cfg
     }
 
-    /// Native voice enable check (`0x42B750`):
+    /// Native voice enable check (`0x42B750`, using CP932-boundary-aware `_mbsstr`):
     /// - If `speaker` appears as a substring of `[ボイス] all_name`, returns whether `speaker`
     ///   appears in `voice_enable_list`.
     /// - Otherwise returns `voice_enable_another != 0`.
@@ -322,16 +322,27 @@ impl SystemConfig {
         if speaker.is_empty() {
             return voice_enable_another != 0;
         }
-        if contains_subslice(&self.voice_all_name, speaker) {
-            contains_subslice(voice_enable_list, speaker)
+        if contains_cp932_subslice(&self.voice_all_name, speaker) {
+            contains_cp932_subslice(voice_enable_list, speaker)
         } else {
             voice_enable_another != 0
         }
     }
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+/// Shift-JIS / CP932 character-boundary-aware substring check matching Win32 `_mbsstr`.
+pub(crate) fn contains_cp932_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let mut p = 0;
+    while p + needle.len() <= haystack.len() {
+        if &haystack[p..p + needle.len()] == needle {
+            return true;
+        }
+        p += guest_char_width(haystack, p);
+    }
+    false
 }
 
 fn trim_ini_value(raw: &[u8]) -> &[u8] {

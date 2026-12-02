@@ -1241,3 +1241,159 @@ fn native_prologue_skip_mode_interruptible_movies_and_movie_audio_mixing() -> Re
     assert!(saw_ch01, "skip-mode prologue must reach ch01_002");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn installed_movie_audio_seek_alignment_foreground_stepping_and_snapshot() -> Result<()> {
+    use nss_emulator::movie::MovieAudioDecoder;
+    use tempfile::tempdir;
+
+    let root = game_dir();
+
+    // 1. Verify `MovieAudioDecoder::seek_frame` aligns accurately on AVI PCM (`start_time = 0`)
+    //    and MPEG-PS MP2 with non-zero `start_time` (`dx/mvin.ngs` 48 kHz ~0.405s,
+    //    `dx/mv砂嵐.ngs` 44.1 kHz ~0.340s).
+    for (rel, exact_pcm) in [
+        ("dx/mvINTER01.ngs", true),
+        ("dx/mvin.ngs", false),
+        ("dx/mv砂嵐.ngs", false),
+    ] {
+        let path = root.join(rel);
+        let mut seq = MovieAudioDecoder::open(&path)?.expect("audio stream");
+        let sr = seq.sample_rate() as usize;
+        let target_frame = sr; // 1.0 second
+        let mut seq_prefix = vec![[0i16; 2]; target_frame];
+        let mut read = 0;
+        while read < target_frame {
+            let n = seq.read_frames(&mut seq_prefix[read..])?;
+            assert!(n > 0, "unexpected EOF reading prefix of {rel}");
+            read += n;
+        }
+        let mut seq_window = vec![[0i16; 2]; 2048];
+        let n_seq = seq.read_frames(&mut seq_window)?;
+        assert_eq!(n_seq, 2048);
+
+        let mut seeked = MovieAudioDecoder::open(&path)?.expect("audio stream");
+        seeked.seek_frame(target_frame as u64)?;
+        let mut seek_window = vec![[0i16; 2]; 2048];
+        let n_seek = seeked.read_frames(&mut seek_window)?;
+        assert_eq!(n_seek, 2048);
+
+        if exact_pcm {
+            assert_eq!(
+                seek_window, seq_window,
+                "AVI PCM seek_frame({target_frame}) must match sequential decode bit-for-bit"
+            );
+        } else {
+            // For MP2 after seek, decoder filterbank warm-up settles within ~512 samples; compare
+            // tail half `[1024..2048]` against sequential decode (if `start_time_us` were ignored,
+            // it would be ~405ms off and uncorrelated!).
+            let max_diff = seq_window[1024..]
+                .iter()
+                .zip(&seek_window[1024..])
+                .map(|(a, b)| {
+                    (i32::from(a[0]) - i32::from(b[0]))
+                        .abs()
+                        .max((i32::from(a[1]) - i32::from(b[1])).abs())
+                })
+                .max()
+                .unwrap_or(i32::MAX);
+            assert!(
+                max_diff <= 16,
+                "MPEG-PS MP2 seek_frame({target_frame}) on {rel} diverged from sequential decode (max_diff={max_diff})"
+            );
+        }
+    }
+
+    // 2. Verify real-time 32ms `ForegroundMovie` stepping changes video frames, `set_skip(true)`
+    //    is suppressed during `MoviePlay`, and mid-`MoviePlay` `Snapshot` save/restore preserves
+    //    the active foreground movie, its audio, and `$SYSTEM_skip` restoration.
+    let tmp = tempdir()?;
+    std::os::unix::fs::symlink(root.join("dx"), tmp.path().join("dx"))?;
+    std::fs::write(
+        tmp.path().join("fg_snap.nss"),
+        b"\r\nchapter main {\r\n\
+            $SYSTEM_skip_absolute = true;\r\n\
+            $SYSTEM_skip = 1;\r\n\
+            MoviePlay(\"dx/mvout.ngs\", false);\r\n\
+            $skip_restored = $SYSTEM_skip;\r\n\
+            CreateMovie(\"bg_mv\", 100, 0, 0, false, false, \"dx/mvin.ngs\");\r\n\
+            Wait(100);\r\n\
+            SetStream(\"bg_mv\", 1000);\r\n\
+            Request(\"bg_mv\", Pause);\r\n\
+            Wait(100);\r\n\
+            Request(\"bg_mv\", Resume);\r\n\
+            Wait(100);\r\n\
+            Delete(\"bg_mv\");\r\n\
+            $done = 1;\r\n\
+        }\r\n",
+    )?;
+    let vfs = Vfs::mount(tmp.path())?;
+    let ctx = ScriptContext::load(&vfs, b"fg_snap.nss", b"main")?;
+    let mut vm = Vm::with_host(
+        &ctx,
+        vfs.clone(),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    while vm.step()?.is_some() {}
+    assert!(vm.waiting_for_movie());
+    // Pressing Ctrl-skip during `MoviePlay` must NOT re-enable `$SYSTEM_skip`.
+    vm.set_skip(true);
+    assert_eq!(vm.system().skip, 0);
+
+    let frame0 = vm
+        .scene()
+        .unwrap()
+        .foreground_movie()
+        .unwrap()
+        .surface()
+        .pixels
+        .clone();
+    // Step in 32 ms real-time increments until video pixels change.
+    let mut t = 0u64;
+    let mut frame_changed = false;
+    for _ in 0..25 {
+        t += 32;
+        vm.advance_to(t)?;
+        if vm
+            .scene()
+            .unwrap()
+            .foreground_movie()
+            .is_some_and(|fg| fg.surface().pixels != frame0)
+        {
+            frame_changed = true;
+            break;
+        }
+    }
+    assert!(
+        frame_changed,
+        "real-time 32ms ForegroundMovie stepping must decode updated video frames"
+    );
+
+    // Save & restore mid-`MoviePlay` snapshot into a fresh VM + SoftwareAudio!
+    let snap = Snapshot::from_json_bytes(&vm.save_snapshot()?.to_json_bytes()?)?;
+    let mut vm2 = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    vm2.restore_snapshot(&snap)?;
+    assert!(vm2.waiting_for_movie());
+    assert!(
+        vm2.scene().unwrap().foreground_movie().unwrap().has_audio(),
+        "restored ForegroundMovie must re-attach embedded audio track"
+    );
+
+    // Finish foreground movie and scene `CreateMovie` SetStream/Pause/Resume/Delete lifecycle.
+    for _ in 0..200 {
+        while vm2.step()?.is_some() {}
+        if vm2.position().is_none() {
+            break;
+        }
+        let d = vm2.next_deadline().expect("expected deadline");
+        vm2.advance_to(d)?;
+    }
+    assert_eq!(
+        vm2.variables.get(b"$skip_restored"),
+        Some(&Value::Number(1.0)),
+        "restored ForegroundMovie must still restore $SYSTEM_skip after finishing"
+    );
+    assert_eq!(vm2.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    Ok(())
+}
