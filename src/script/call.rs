@@ -134,7 +134,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::BezierMove,
         name: b"BezierMove",
         args: &[T, O, P, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::ClearBacklog,
@@ -164,7 +164,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateCamera,
         name: b"CreateCamera",
         args: &[T, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateChoice,
@@ -176,7 +176,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateClipTexture,
         name: b"CreateClipTexture",
         args: &[T, O, O, O, O, O, O, O, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateColor,
@@ -188,13 +188,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateCube,
         name: b"CreateCube",
         args: &[T, O, S, S, S, S, S, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateEffect,
         name: b"CreateEffect",
         args: &[T, O, O, O, O, O, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateFrame,
@@ -290,19 +290,19 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Disable,
         name: b"Disable",
         args: &[T],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Draw,
         name: b"Draw",
         args: &[],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::DrawEffect,
         name: b"DrawEffect",
         args: &[T, O, S, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::DrawTransition,
@@ -332,13 +332,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::LoadClipImage,
         name: b"LoadClipImage",
         args: &[T, O, O, O, O, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::LoadColor,
         name: b"LoadColor",
         args: &[T, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::LoadFont,
@@ -374,13 +374,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::MoveCamera,
         name: b"MoveCamera",
         args: &[T, O, O, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::MoveCube,
         name: b"MoveCube",
         args: &[T, O, O, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::MoviePlay,
@@ -404,7 +404,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Rotate,
         name: b"Rotate",
         args: &[T, O, O, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Save,
@@ -434,13 +434,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetBlur,
         name: b"SetBlur",
         args: &[T, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetChip,
         name: b"SetChip",
         args: &[T, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetComposite,
@@ -458,7 +458,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetFov,
         name: b"SetFov",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetFrequency,
@@ -470,7 +470,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetImage,
         name: b"SetImage",
         args: &[T, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetLoop,
@@ -506,7 +506,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetShade,
         name: b"SetShade",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetStream,
@@ -518,7 +518,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetTone,
         name: b"SetTone",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetVertex,
@@ -536,7 +536,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::Shake,
         name: b"Shake",
         args: &[T, O, O, O, O, O, O, O, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::System,
@@ -954,7 +954,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.status == CommandStatus::Pending)
             .count();
-        assert_eq!((implemented, pending), (49, 32));
+        assert_eq!((implemented, pending), (69, 12));
     }
 
     #[test]

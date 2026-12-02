@@ -13,13 +13,15 @@ use crate::backlog::{Backlog, BacklogEntry, MAX_WORD_IN_ROW};
 use crate::font::{allocate_text_surface, FontStyle};
 use crate::image::{decode_image, ImageSurface};
 use crate::movie::MovieDecoder;
-use crate::render::BlendMode;
+use crate::render::{BlendMode, QuadCornersMode, Rect};
 use crate::scene::{
     text::{layout_create_text, layout_text, load_text_surface_size},
-    ActionMask, ActiveTextIcon, ColorRect, Ease, Font, FontGlyph, ForegroundMovie,
-    Kind as SceneKind, LoadedImage, ManagerIndex, Movie, MovieClock, Node, Object, ObjectId, Scene,
-    SolidSurface, Text, TextSource, TextVoice, Texture, TextureSource, Transition, Tween, Window,
-    CHOICE_STATES,
+    ActionMask, ActiveTextIcon, BezierMove, BezierSegment, BlurState, Camera, ColorRect, Cube,
+    DrawEffectState, Ease, FilterOp, Font, FontGlyph, ForegroundMovie, Kind as SceneKind,
+    LensEffect, LoadedImage, ManagerIndex, Movie, MovieClock, Node, Object, ObjectId, Scene,
+    ShadeLevel, ShakeState, SolidSurface, SplitKind, SplitShard, SplitState, SurfaceFilter, Text,
+    TextSource, TextVoice, Texture, TextureSource, ToneKind, Transition, Tween, WaveKind,
+    WaveState, Window, CHOICE_STATES,
 };
 use crate::script::vm::{
     Activation, Chapter, Process, ReadTextMap, Selection, Value, Variables, Vm, Wait, Wake,
@@ -404,6 +406,394 @@ pub struct SavedTween2 {
     pub ease: SavedEase,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTween3 {
+    pub start: u64,
+    pub end: u64,
+    pub from: [i32; 3],
+    pub to: [i32; 3],
+    pub ease: SavedEase,
+}
+
+impl From<Tween<3>> for SavedTween3 {
+    fn from(t: Tween<3>) -> Self {
+        Self {
+            start: t.start,
+            end: t.end,
+            from: t.from,
+            to: t.to,
+            ease: t.ease.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedToneKind {
+    Monochrome,
+    NegaPosi,
+    Sepia,
+    KitanoBlue,
+}
+
+impl From<ToneKind> for SavedToneKind {
+    fn from(t: ToneKind) -> Self {
+        match t {
+            ToneKind::Monochrome => Self::Monochrome,
+            ToneKind::NegaPosi => Self::NegaPosi,
+            ToneKind::Sepia => Self::Sepia,
+            ToneKind::KitanoBlue => Self::KitanoBlue,
+        }
+    }
+}
+
+impl From<SavedToneKind> for ToneKind {
+    fn from(t: SavedToneKind) -> Self {
+        match t {
+            SavedToneKind::Monochrome => Self::Monochrome,
+            SavedToneKind::NegaPosi => Self::NegaPosi,
+            SavedToneKind::Sepia => Self::Sepia,
+            SavedToneKind::KitanoBlue => Self::KitanoBlue,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedShadeLevel {
+    ExtraLight,
+    Light,
+    Medium,
+    SemiHeavy,
+    Heavy,
+    ExtraHeavy,
+    NoMore,
+}
+
+impl From<ShadeLevel> for SavedShadeLevel {
+    fn from(s: ShadeLevel) -> Self {
+        match s {
+            ShadeLevel::ExtraLight => Self::ExtraLight,
+            ShadeLevel::Light => Self::Light,
+            ShadeLevel::Medium => Self::Medium,
+            ShadeLevel::SemiHeavy => Self::SemiHeavy,
+            ShadeLevel::Heavy => Self::Heavy,
+            ShadeLevel::ExtraHeavy => Self::ExtraHeavy,
+            ShadeLevel::NoMore => Self::NoMore,
+        }
+    }
+}
+
+impl From<SavedShadeLevel> for ShadeLevel {
+    fn from(s: SavedShadeLevel) -> Self {
+        match s {
+            SavedShadeLevel::ExtraLight => Self::ExtraLight,
+            SavedShadeLevel::Light => Self::Light,
+            SavedShadeLevel::Medium => Self::Medium,
+            SavedShadeLevel::SemiHeavy => Self::SemiHeavy,
+            SavedShadeLevel::Heavy => Self::Heavy,
+            SavedShadeLevel::ExtraHeavy => Self::ExtraHeavy,
+            SavedShadeLevel::NoMore => Self::NoMore,
+        }
+    }
+}
+
+/// Safety caps for stacked in-place `SetTone`/`SetShade` ops decoded from untrusted snapshot JSON.
+const MAX_FILTER_OPS: usize = 64;
+const MAX_FILTER_SHADE_PASSES: u32 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SavedFilterOp {
+    Tone(SavedToneKind),
+    Shade(SavedShadeLevel),
+}
+
+impl From<FilterOp> for SavedFilterOp {
+    fn from(op: FilterOp) -> Self {
+        match op {
+            FilterOp::Tone(t) => Self::Tone(t.into()),
+            FilterOp::Shade(s) => Self::Shade(s.into()),
+        }
+    }
+}
+
+impl From<SavedFilterOp> for FilterOp {
+    fn from(op: SavedFilterOp) -> Self {
+        match op {
+            SavedFilterOp::Tone(t) => Self::Tone(t.into()),
+            SavedFilterOp::Shade(s) => Self::Shade(s.into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSurfaceFilter {
+    #[serde(default)]
+    pub tone: Option<SavedToneKind>,
+    #[serde(default)]
+    pub shade: Option<SavedShadeLevel>,
+    #[serde(default)]
+    pub shade_first: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<SavedFilterOp>,
+}
+
+impl SavedSurfaceFilter {
+    fn from_filter(f: &SurfaceFilter) -> Self {
+        Self {
+            tone: f.tone.map(Into::into),
+            shade: f.shade.map(Into::into),
+            shade_first: f.shade_first,
+            ops: f.ops.iter().copied().map(Into::into).collect(),
+        }
+    }
+
+    fn to_surface_filter(&self) -> Result<SurfaceFilter> {
+        ensure!(
+            self.ops.len() <= MAX_FILTER_OPS,
+            "snapshot surface filter op count {} exceeds limit ({MAX_FILTER_OPS})",
+            self.ops.len()
+        );
+        if self.ops.is_empty() {
+            let tone = self.tone.map(Into::into);
+            let shade = self.shade.map(Into::into);
+            let shade_first = self.shade_first && tone.is_some() && shade.is_some();
+            let mut ops = Vec::with_capacity(2);
+            if shade_first {
+                if let Some(s) = shade {
+                    ops.push(FilterOp::Shade(s));
+                }
+                if let Some(t) = tone {
+                    ops.push(FilterOp::Tone(t));
+                }
+            } else {
+                if let Some(t) = tone {
+                    ops.push(FilterOp::Tone(t));
+                }
+                if let Some(s) = shade {
+                    ops.push(FilterOp::Shade(s));
+                }
+            }
+            return Ok(SurfaceFilter {
+                original: None,
+                tone,
+                shade,
+                shade_first,
+                ops,
+            });
+        }
+        let ops: Vec<FilterOp> = self.ops.iter().copied().map(Into::into).collect();
+        let mut derived_tone = None;
+        let mut derived_shade = None;
+        let mut total_shade_passes = 0u32;
+        for &op in &ops {
+            match op {
+                FilterOp::Tone(t) => derived_tone = Some(t),
+                FilterOp::Shade(s) => {
+                    derived_shade = Some(s);
+                    total_shade_passes = total_shade_passes.saturating_add(s.passes());
+                }
+            }
+        }
+        ensure!(
+            total_shade_passes <= MAX_FILTER_SHADE_PASSES,
+            "snapshot surface filter shade passes ({total_shade_passes}) exceed limit ({MAX_FILTER_SHADE_PASSES})"
+        );
+        if let Some(saved_tone) = self.tone {
+            ensure!(
+                derived_tone == Some(saved_tone.into()),
+                "snapshot surface filter tone does not match ops sequence"
+            );
+        }
+        if let Some(saved_shade) = self.shade {
+            ensure!(
+                derived_shade == Some(saved_shade.into()),
+                "snapshot surface filter shade does not match ops sequence"
+            );
+        }
+        let shade_first = derived_tone.is_some()
+            && derived_shade.is_some()
+            && matches!(ops.first(), Some(FilterOp::Shade(_)));
+        Ok(SurfaceFilter {
+            original: None,
+            tone: derived_tone,
+            shade: derived_shade,
+            shade_first,
+            ops,
+        })
+    }
+
+    fn apply_to_loaded(&self, image: &mut LoadedImage) -> Result<()> {
+        let filter = self.to_surface_filter()?;
+        if filter.is_empty() {
+            return Ok(());
+        }
+        image.filter = filter;
+        image.filter.rebuild(&mut image.surface);
+        Ok(())
+    }
+
+    fn apply_to_texture(&self, tex: &mut Texture) -> Result<()> {
+        let filter = self.to_surface_filter()?;
+        if filter.is_empty() {
+            return Ok(());
+        }
+        tex.filter = filter;
+        tex.filter.rebuild(&mut tex.surface);
+        Ok(())
+    }
+
+    fn apply_to_movie(&self, movie: &mut Movie) -> Result<()> {
+        let filter = self.to_surface_filter()?;
+        if filter.is_empty() {
+            return Ok(());
+        }
+        movie.restore_filter(filter);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBezierSegment {
+    pub p0: [i32; 2],
+    pub c1: [i32; 2],
+    pub c2: [i32; 2],
+    pub p3: [i32; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBezierMove {
+    pub start: u64,
+    pub end: u64,
+    pub ease: SavedEase,
+    pub segments: Vec<SavedBezierSegment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedShake {
+    pub start: u64,
+    pub end: u64,
+    pub from: [i32; 2],
+    pub to: [i32; 2],
+    pub period: i32,
+    pub ease: SavedEase,
+    pub interval_ms: i64,
+    pub last_flip_ms: u64,
+    pub sign: i32,
+    pub offset: [i32; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBlur {
+    pub samples: u8,
+    pub level: i32,
+    pub delay_ms: u64,
+    #[serde(default)]
+    pub last_move: Option<SavedTween3>,
+    #[serde(default)]
+    pub last_bezier: Option<SavedBezierMove>,
+    #[serde(default)]
+    pub last_rotate: Option<SavedTween3>,
+    #[serde(default)]
+    pub last_zoom: Option<SavedTween2>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedWaveKind {
+    LowWave,
+    MiddleWave,
+    HighWave,
+    SuperWave,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedSplitKind {
+    SoftSplit,
+    Split,
+    HardSplit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSplitShard {
+    pub local_xy: [[i32; 2]; 3],
+    pub uv: [[u16; 2]; 3],
+    pub offset: [i32; 2],
+    pub rot_deg: [i32; 2],
+    pub speed: i32,
+    pub alt_sign: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedDrawEffect {
+    Wave {
+        wave_kind: SavedWaveKind,
+        tween: SavedTween1,
+        from: i32,
+        to: i32,
+        current_amp: i32,
+        phase_offset: u8,
+        last_step_ms: u64,
+    },
+    Split {
+        split_kind: SavedSplitKind,
+        tween: SavedTween1,
+        from: i32,
+        to: i32,
+        start_y: i32,
+        last_step_ms: u64,
+        #[serde(default)]
+        settled: bool,
+        shards: Vec<SavedSplitShard>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedQuadCornersMode {
+    Default,
+    Vertex,
+    Chip,
+}
+
+impl From<QuadCornersMode> for SavedQuadCornersMode {
+    fn from(m: QuadCornersMode) -> Self {
+        match m {
+            QuadCornersMode::Default => Self::Default,
+            QuadCornersMode::Vertex => Self::Vertex,
+            QuadCornersMode::Chip => Self::Chip,
+        }
+    }
+}
+
+impl From<SavedQuadCornersMode> for QuadCornersMode {
+    fn from(m: SavedQuadCornersMode) -> Self {
+        match m {
+            SavedQuadCornersMode::Default => Self::Default,
+            SavedQuadCornersMode::Vertex => Self::Vertex,
+            SavedQuadCornersMode::Chip => Self::Chip,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCubeFace {
+    pub source: SavedImageSource,
+    #[serde(default)]
+    pub filter: SavedSurfaceFilter,
+}
+
 impl From<Tween<1>> for SavedTween1 {
     fn from(t: Tween<1>) -> Self {
         Self {
@@ -539,7 +929,7 @@ impl From<SavedPlayback> for Playback {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedNode {
     pub id: u64,
     pub manager: u64,
@@ -554,15 +944,43 @@ pub struct SavedNode {
     pub priority: i32,
     pub x: i32,
     pub y: i32,
+    #[serde(default)]
+    pub z: i32,
+    #[serde(default)]
+    pub camera_z_offset: i32,
+    #[serde(default)]
+    pub inherit_position: Option<bool>,
+    #[serde(default)]
+    pub parent_origin: [i32; 3],
     pub opacity: u8,
     pub pivot: Option<(i32, i32)>,
+    #[serde(default)]
+    pub corners_mode: Option<SavedQuadCornersMode>,
     pub smoothing: bool,
+    #[serde(default)]
+    pub rotation: [f64; 3],
+    #[serde(default)]
+    pub rot_int: [i32; 3],
     pub zoom: [i32; 2],
     pub mode: SavedBlendMode,
     pub erased: bool,
     pub fade: Option<SavedTween1>,
     pub movement: Option<SavedTween2>,
+    #[serde(default)]
+    pub movement_z: Option<(i32, i32)>,
     pub scaling: Option<SavedTween2>,
+    #[serde(default)]
+    pub rotation_tween: Option<SavedTween3>,
+    #[serde(default)]
+    pub bezier: Option<SavedBezierMove>,
+    #[serde(default)]
+    pub shake: Option<SavedShake>,
+    #[serde(default)]
+    pub chip: Option<SavedRect>,
+    #[serde(default)]
+    pub blur: Option<SavedBlur>,
+    #[serde(default)]
+    pub draw_effect: Option<SavedDrawEffect>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -576,6 +994,24 @@ pub enum SavedImageSource {
         height: i32,
         has_alpha: bool,
         pixels_zlib_b64: String,
+    },
+    Video {
+        width: i32,
+        height: i32,
+        has_alpha: bool,
+        pixels_zlib_b64: String,
+    },
+    Color {
+        width: i32,
+        height: i32,
+        argb: u32,
+    },
+    Clip {
+        origin: Box<SavedImageSource>,
+        src_x: i32,
+        src_y: i32,
+        width: i32,
+        height: i32,
     },
 }
 
@@ -720,16 +1156,22 @@ pub struct SavedFontGlyph {
     pub handle: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedObjectPayload {
     Rectangle {
         width: i32,
         height: i32,
         argb: u32,
+        #[serde(default)]
+        original_argb: Option<u32>,
+        #[serde(default)]
+        tone: Option<SavedToneKind>,
     },
     Texture {
         source: SavedImageSource,
+        #[serde(default)]
+        filter: SavedSurfaceFilter,
     },
     Movie {
         path: GuestBytes,
@@ -741,6 +1183,8 @@ pub enum SavedObjectPayload {
         seek_offset_ms: u64,
         #[serde(default)]
         finished: bool,
+        #[serde(default)]
+        filter: SavedSurfaceFilter,
     },
     Sound {
         category: SavedCategory,
@@ -794,13 +1238,19 @@ pub enum SavedObjectPayload {
         slot_read_checked: bool,
         #[serde(default)]
         slot_header_applied: bool,
+        #[serde(default)]
+        filter: SavedSurfaceFilter,
     },
     Image {
         source: SavedImageSource,
+        #[serde(default)]
+        filter: SavedSurfaceFilter,
     },
     Mask {
         source: SavedImageSource,
         inherit_position: bool,
+        #[serde(default)]
+        filter: SavedSurfaceFilter,
     },
     Choice {
         state: GuestBytes,
@@ -815,9 +1265,24 @@ pub enum SavedObjectPayload {
         function: GuestBytes,
         active: bool,
     },
+    Cube {
+        faces: Vec<SavedCubeFace>,
+        fov_deg: u32,
+        scale: [i32; 3],
+    },
+    Camera {
+        #[serde(default)]
+        orig_z: Option<i32>,
+    },
+    Effect {
+        width: u32,
+        height: u32,
+        curvature: f64,
+        distance: f64,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedObject {
     pub node: SavedNode,
     pub payload: SavedObjectPayload,
@@ -840,7 +1305,7 @@ pub struct SavedTransition {
     pub to: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedScene {
     pub now: u64,
     pub last_order: u64,
@@ -855,6 +1320,8 @@ pub struct SavedScene {
     pub text_icon: Option<SavedTextIcon>,
     #[serde(default)]
     pub foreground_movie: Option<SavedForegroundMovie>,
+    #[serde(default)]
+    pub video_capture: Option<SavedImageSource>,
 }
 
 impl Snapshot {
@@ -1545,7 +2012,281 @@ fn validate_tween2(tween: &SavedTween2, now: u64) -> Result<Tween<2>> {
     })
 }
 
+fn validate_tween3(tween: &SavedTween3, now: u64) -> Result<Tween<3>> {
+    ensure!(
+        tween.start <= tween.end && tween.start <= now,
+        "invalid snapshot tween bounds ({}..={}) at time {now}",
+        tween.start,
+        tween.end
+    );
+    Ok(Tween {
+        start: tween.start,
+        end: tween.end,
+        from: tween.from,
+        to: tween.to,
+        ease: validate_ease(tween.ease)?,
+    })
+}
+
+fn capture_bezier(b: &BezierMove) -> SavedBezierMove {
+    SavedBezierMove {
+        start: b.start,
+        end: b.end,
+        ease: b.ease.into(),
+        segments: b
+            .segments
+            .iter()
+            .map(|s| SavedBezierSegment {
+                p0: s.p0,
+                c1: s.c1,
+                c2: s.c2,
+                p3: s.p3,
+            })
+            .collect(),
+    }
+}
+
+fn restore_bezier(saved: &SavedBezierMove, now: u64) -> Result<BezierMove> {
+    ensure!(
+        saved.start <= saved.end && saved.start <= now && !saved.segments.is_empty(),
+        "invalid snapshot bezier bounds ({}..={}) at time {now}",
+        saved.start,
+        saved.end
+    );
+    Ok(BezierMove {
+        start: saved.start,
+        end: saved.end,
+        ease: validate_ease(saved.ease)?,
+        segments: saved
+            .segments
+            .iter()
+            .map(|s| BezierSegment {
+                p0: s.p0,
+                c1: s.c1,
+                c2: s.c2,
+                p3: s.p3,
+            })
+            .collect(),
+    })
+}
+
+fn capture_shake(s: &ShakeState) -> SavedShake {
+    SavedShake {
+        start: s.start,
+        end: s.end,
+        from: s.from,
+        to: s.to,
+        period: s.period,
+        ease: s.ease.into(),
+        interval_ms: s.interval_ms,
+        last_flip_ms: s.last_flip_ms,
+        sign: s.sign,
+        offset: s.offset,
+    }
+}
+
+fn restore_shake(saved: &SavedShake, now: u64) -> Result<ShakeState> {
+    ensure!(
+        saved.start <= saved.end
+            && saved.start <= now
+            && saved.last_flip_ms <= now
+            && (0..=1000).contains(&saved.period)
+            && matches!(saved.sign, -1 | 1),
+        "invalid snapshot shake state at time {now}"
+    );
+    Ok(ShakeState {
+        start: saved.start,
+        end: saved.end,
+        from: saved.from,
+        to: saved.to,
+        period: saved.period,
+        ease: validate_ease(saved.ease)?,
+        interval_ms: saved.interval_ms,
+        last_flip_ms: saved.last_flip_ms,
+        sign: saved.sign,
+        offset: saved.offset,
+    })
+}
+
+fn capture_blur(b: &BlurState) -> SavedBlur {
+    SavedBlur {
+        samples: b.samples,
+        level: b.level,
+        delay_ms: b.delay_ms,
+        last_move: b.last_move.map(Into::into),
+        last_bezier: b.last_bezier.as_ref().map(capture_bezier),
+        last_rotate: b.last_rotate.map(Into::into),
+        last_zoom: b.last_zoom.map(Into::into),
+    }
+}
+
+fn restore_blur(saved: &SavedBlur, now: u64) -> Result<BlurState> {
+    ensure!(
+        (1..=3).contains(&saved.samples) && (1..=1000).contains(&saved.level),
+        "invalid snapshot blur parameters (samples={}, level={})",
+        saved.samples,
+        saved.level
+    );
+    Ok(BlurState {
+        samples: saved.samples,
+        level: saved.level,
+        delay_ms: saved.delay_ms,
+        last_move: saved
+            .last_move
+            .as_ref()
+            .map(|t| validate_tween3(t, now))
+            .transpose()?,
+        last_bezier: saved
+            .last_bezier
+            .as_ref()
+            .map(|b| restore_bezier(b, now))
+            .transpose()?,
+        last_rotate: saved
+            .last_rotate
+            .as_ref()
+            .map(|t| validate_tween3(t, now))
+            .transpose()?,
+        last_zoom: saved
+            .last_zoom
+            .as_ref()
+            .map(|t| validate_tween2(t, now))
+            .transpose()?,
+    })
+}
+
+fn capture_draw_effect(e: &DrawEffectState) -> SavedDrawEffect {
+    match e {
+        DrawEffectState::Wave(w) => SavedDrawEffect::Wave {
+            wave_kind: match w.kind {
+                WaveKind::LowWave => SavedWaveKind::LowWave,
+                WaveKind::MiddleWave => SavedWaveKind::MiddleWave,
+                WaveKind::HighWave => SavedWaveKind::HighWave,
+                WaveKind::SuperWave => SavedWaveKind::SuperWave,
+            },
+            tween: w.tween.into(),
+            from: w.from,
+            to: w.to,
+            current_amp: w.current_amp,
+            phase_offset: w.phase_offset,
+            last_step_ms: w.last_step_ms,
+        },
+        DrawEffectState::Split(s) => SavedDrawEffect::Split {
+            split_kind: match s.kind {
+                SplitKind::SoftSplit => SavedSplitKind::SoftSplit,
+                SplitKind::Split => SavedSplitKind::Split,
+                SplitKind::HardSplit => SavedSplitKind::HardSplit,
+            },
+            tween: s.tween.into(),
+            from: s.from,
+            to: s.to,
+            start_y: s.start_y,
+            last_step_ms: s.last_step_ms,
+            settled: s.settled,
+            shards: s
+                .shards
+                .iter()
+                .map(|sh| SavedSplitShard {
+                    local_xy: sh.local_xy,
+                    uv: sh.uv,
+                    offset: sh.offset,
+                    rot_deg: sh.rot_deg,
+                    speed: sh.speed,
+                    alt_sign: sh.alt_sign,
+                })
+                .collect(),
+        },
+    }
+}
+
+fn restore_draw_effect(saved: &SavedDrawEffect, now: u64) -> Result<DrawEffectState> {
+    match saved {
+        SavedDrawEffect::Wave {
+            wave_kind,
+            tween,
+            from,
+            to,
+            current_amp,
+            phase_offset,
+            last_step_ms,
+        } => {
+            ensure!(
+                (0..=1000).contains(from) && (0..=1000).contains(to) && *last_step_ms <= now,
+                "invalid snapshot wave effect parameters"
+            );
+            Ok(DrawEffectState::Wave(WaveState {
+                kind: match wave_kind {
+                    SavedWaveKind::LowWave => WaveKind::LowWave,
+                    SavedWaveKind::MiddleWave => WaveKind::MiddleWave,
+                    SavedWaveKind::HighWave => WaveKind::HighWave,
+                    SavedWaveKind::SuperWave => WaveKind::SuperWave,
+                },
+                tween: validate_tween1(tween, now)?,
+                from: *from,
+                to: *to,
+                current_amp: *current_amp,
+                phase_offset: *phase_offset,
+                last_step_ms: *last_step_ms,
+            }))
+        }
+        SavedDrawEffect::Split {
+            split_kind,
+            tween,
+            from,
+            to,
+            start_y,
+            last_step_ms,
+            settled,
+            shards,
+        } => {
+            ensure!(
+                (0..=1000).contains(from)
+                    && (0..=1000).contains(to)
+                    && *last_step_ms <= now
+                    && shards.len() <= 300,
+                "invalid snapshot split effect parameters"
+            );
+            Ok(DrawEffectState::Split(SplitState {
+                kind: match split_kind {
+                    SavedSplitKind::SoftSplit => SplitKind::SoftSplit,
+                    SavedSplitKind::Split => SplitKind::Split,
+                    SavedSplitKind::HardSplit => SplitKind::HardSplit,
+                },
+                tween: validate_tween1(tween, now)?,
+                from: *from,
+                to: *to,
+                start_y: *start_y,
+                last_step_ms: *last_step_ms,
+                settled: *settled,
+                shards: shards
+                    .iter()
+                    .map(|sh| SplitShard {
+                        local_xy: sh.local_xy,
+                        uv: sh.uv,
+                        offset: sh.offset,
+                        rot_deg: sh.rot_deg,
+                        speed: sh.speed,
+                        alt_sign: sh.alt_sign,
+                    })
+                    .collect(),
+            }))
+        }
+    }
+}
+
 fn capture_node(node: &Node) -> SavedNode {
+    let (movement, movement_z) = match node.movement {
+        Some(m) => (
+            Some(SavedTween2 {
+                start: m.start,
+                end: m.end,
+                from: [m.from[0], m.from[1]],
+                to: [m.to[0], m.to[1]],
+                ease: m.ease.into(),
+            }),
+            (m.from[2] != 0 || m.to[2] != 0).then_some((m.from[2], m.to[2])),
+        ),
+        None => (None, None),
+    };
     SavedNode {
         id: node.id.0,
         manager: node.manager,
@@ -1559,19 +2300,82 @@ fn capture_node(node: &Node) -> SavedNode {
         priority: node.priority,
         x: node.x,
         y: node.y,
+        z: node.z,
+        camera_z_offset: node.camera_z_offset,
+        inherit_position: Some(node.inherit_position),
+        parent_origin: node.parent_origin,
         opacity: node.opacity,
         pivot: node.pivot,
+        corners_mode: Some(node.corners_mode.into()),
         smoothing: node.smoothing,
+        rotation: node.rotation,
+        rot_int: node.rot_int,
         zoom: node.zoom,
         mode: node.mode.into(),
         erased: node.erased,
         fade: node.fade.map(Into::into),
-        movement: node.movement.map(Into::into),
+        movement,
+        movement_z,
         scaling: node.scaling.map(Into::into),
+        rotation_tween: node.rotation_tween.map(Into::into),
+        bezier: node.bezier.as_ref().map(capture_bezier),
+        shake: node.shake.as_ref().map(capture_shake),
+        chip: node.chip.map(|c| SavedRect {
+            x: c.x,
+            y: c.y,
+            width: c.width,
+            height: c.height,
+        }),
+        blur: node.blur.as_ref().map(capture_blur),
+        draw_effect: node.draw_effect.as_ref().map(capture_draw_effect),
     }
 }
 
-fn restore_node(saved: &SavedNode, kind: SceneKind, now: u64) -> Result<Node> {
+fn restore_node(
+    saved: &SavedNode,
+    kind: SceneKind,
+    default_inherit_position: bool,
+    now: u64,
+) -> Result<Node> {
+    for &angle in &saved.rotation {
+        ensure!(angle.is_finite(), "snapshot node rotation is not finite");
+    }
+    let movement = saved
+        .movement
+        .as_ref()
+        .map(|t| {
+            let m2 = validate_tween2(t, now)?;
+            let (fz, tz) = saved.movement_z.unwrap_or((0, 0));
+            Ok::<_, anyhow::Error>(Tween {
+                start: m2.start,
+                end: m2.end,
+                from: [m2.from[0], m2.from[1], fz],
+                to: [m2.to[0], m2.to[1], tz],
+                ease: m2.ease,
+            })
+        })
+        .transpose()?;
+    let chip = saved
+        .chip
+        .map(|c| {
+            ensure!(
+                c.x >= 0 && c.y >= 0 && c.width > 0 && c.height > 0,
+                "invalid snapshot chip rect"
+            );
+            Ok::<_, anyhow::Error>(Rect {
+                x: c.x,
+                y: c.y,
+                width: c.width,
+                height: c.height,
+            })
+        })
+        .transpose()?;
+    let corners_mode = match saved.corners_mode {
+        Some(m) => m.into(),
+        None if chip.is_some() => QuadCornersMode::Chip,
+        None if saved.pivot.is_some() => QuadCornersMode::Vertex,
+        None => QuadCornersMode::Default,
+    };
     Ok(Node {
         id: ObjectId(saved.id),
         manager: saved.manager,
@@ -1585,9 +2389,16 @@ fn restore_node(saved: &SavedNode, kind: SceneKind, now: u64) -> Result<Node> {
         priority: saved.priority,
         x: saved.x,
         y: saved.y,
+        z: saved.z,
+        camera_z_offset: saved.camera_z_offset,
+        inherit_position: saved.inherit_position.unwrap_or(default_inherit_position),
+        parent_origin: saved.parent_origin,
         opacity: saved.opacity,
         pivot: saved.pivot,
+        corners_mode,
         smoothing: saved.smoothing,
+        rotation: saved.rotation,
+        rot_int: saved.rot_int,
         kind,
         zoom: saved.zoom,
         mode: saved.mode.into(),
@@ -1597,17 +2408,98 @@ fn restore_node(saved: &SavedNode, kind: SceneKind, now: u64) -> Result<Node> {
             .as_ref()
             .map(|t| validate_tween1(t, now))
             .transpose()?,
-        movement: saved
-            .movement
-            .as_ref()
-            .map(|t| validate_tween2(t, now))
-            .transpose()?,
+        movement,
         scaling: saved
             .scaling
             .as_ref()
             .map(|t| validate_tween2(t, now))
             .transpose()?,
+        rotation_tween: saved
+            .rotation_tween
+            .as_ref()
+            .map(|t| validate_tween3(t, now))
+            .transpose()?,
+        bezier: saved
+            .bezier
+            .as_ref()
+            .map(|b| restore_bezier(b, now))
+            .transpose()?,
+        shake: saved
+            .shake
+            .as_ref()
+            .map(|s| restore_shake(s, now))
+            .transpose()?,
+        chip,
+        blur: saved
+            .blur
+            .as_ref()
+            .map(|b| restore_blur(b, now))
+            .transpose()?,
+        draw_effect: saved
+            .draw_effect
+            .as_ref()
+            .map(|e| restore_draw_effect(e, now))
+            .transpose()?,
+        span_cache: Vec::new(),
+        trail_span_cache: Vec::new(),
     })
+}
+
+fn encode_inline_surface(surface: &ImageSurface) -> Result<String> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let row_bytes = (surface.width.max(0) as usize) * 4;
+    if surface.stride == row_bytes {
+        encoder
+            .write_all(&surface.pixels)
+            .context("compressing inline snapshot image")?;
+    } else {
+        // Pack rows tightly when `surface.stride` includes native 4-pixel alignment padding
+        // (e.g. odd-width `ImageSurface::crop` surfaces), matching `decode_inline_surface`.
+        for y in 0..surface.height.max(0) as usize {
+            let start = y * surface.stride;
+            encoder
+                .write_all(&surface.pixels[start..start + row_bytes])
+                .context("compressing inline snapshot image row")?;
+        }
+    }
+    let compressed = encoder
+        .finish()
+        .context("finalizing inline snapshot image")?;
+    Ok(base64_encode(&compressed))
+}
+
+fn decode_inline_surface(
+    width: i32,
+    height: i32,
+    has_alpha: bool,
+    pixels_zlib_b64: &str,
+) -> Result<ImageSurface> {
+    ensure!(
+        width > 0 && height > 0 && width <= MAX_INLINE_IMAGE_DIM && height <= MAX_INLINE_IMAGE_DIM,
+        "invalid inline image dimensions ({width}x{height})"
+    );
+    let byte_len = u64::from(width as u32)
+        .saturating_mul(u64::from(height as u32))
+        .saturating_mul(4);
+    ensure!(
+        byte_len <= MAX_INLINE_IMAGE_BYTES,
+        "inline image size ({width}x{height}) exceeds safety limit"
+    );
+    let mut surface = ImageSurface::allocate(width, height, i64::from(width), has_alpha)?;
+    let expected = surface.pixels.len();
+    let compressed = base64_decode(pixels_zlib_b64)?;
+    let mut decoder = ZlibDecoder::new(compressed.as_slice()).take(expected as u64 + 1);
+    let mut decoded = Vec::with_capacity(expected);
+    decoder
+        .read_to_end(&mut decoded)
+        .context("decompressing inline snapshot image")?;
+    ensure!(
+        decoded.len() == expected,
+        "inline snapshot image length mismatch: expected {expected}, got {}",
+        decoded.len()
+    );
+    surface.pixels = decoded;
+    Ok(surface)
 }
 
 fn capture_image_source(
@@ -1619,25 +2511,60 @@ fn capture_image_source(
         (TextureSource::Asset(_), Some(path)) => Ok(SavedImageSource::Asset {
             path: GuestBytes(path.to_vec()),
         }),
-        _ => {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-            encoder
-                .write_all(&surface.pixels)
-                .context("compressing inline snapshot image")?;
-            let compressed = encoder
-                .finish()
-                .context("finalizing inline snapshot image")?;
-            Ok(SavedImageSource::Screen {
-                width: surface.width,
-                height: surface.height,
-                has_alpha: surface.has_alpha,
-                pixels_zlib_b64: base64_encode(&compressed),
-            })
-        }
+        (TextureSource::Color(argb), _) => Ok(SavedImageSource::Color {
+            width: surface.width,
+            height: surface.height,
+            argb: *argb,
+        }),
+        (
+            TextureSource::Clip {
+                origin,
+                origin_path: Some(path),
+                src_x,
+                src_y,
+                width,
+                height,
+            },
+            _,
+        ) if matches!(origin.as_ref(), TextureSource::Asset(_)) => Ok(SavedImageSource::Clip {
+            origin: Box::new(SavedImageSource::Asset {
+                path: GuestBytes(path.clone()),
+            }),
+            src_x: *src_x,
+            src_y: *src_y,
+            width: *width,
+            height: *height,
+        }),
+        (TextureSource::Video, _) => Ok(SavedImageSource::Video {
+            width: surface.width,
+            height: surface.height,
+            has_alpha: surface.has_alpha,
+            pixels_zlib_b64: encode_inline_surface(surface)?,
+        }),
+        _ => Ok(SavedImageSource::Screen {
+            width: surface.width,
+            height: surface.height,
+            has_alpha: surface.has_alpha,
+            pixels_zlib_b64: encode_inline_surface(surface)?,
+        }),
     }
 }
 
+const MAX_CLIP_SOURCE_DEPTH: usize = 32;
+
 fn restore_image_source(saved: &SavedImageSource, vfs: &crate::vfs::Vfs) -> Result<LoadedImage> {
+    restore_image_source_inner(saved, vfs, 0)
+}
+
+fn restore_image_source_inner(
+    saved: &SavedImageSource,
+    vfs: &crate::vfs::Vfs,
+    depth: usize,
+) -> Result<LoadedImage> {
+    ensure!(
+        depth <= MAX_CLIP_SOURCE_DEPTH,
+        "snapshot nested clip source depth exceeds limit ({MAX_CLIP_SOURCE_DEPTH})"
+    );
     match saved {
         SavedImageSource::Asset { path } => {
             let asset = vfs.resolve(&path.0)?;
@@ -1648,6 +2575,7 @@ fn restore_image_source(saved: &SavedImageSource, vfs: &crate::vfs::Vfs) -> Resu
                 source: TextureSource::Asset(asset),
                 source_path: Some(path.0.clone()),
                 surface: Rc::new(surface),
+                filter: SurfaceFilter::default(),
             })
         }
         SavedImageSource::Screen {
@@ -1656,39 +2584,76 @@ fn restore_image_source(saved: &SavedImageSource, vfs: &crate::vfs::Vfs) -> Resu
             has_alpha,
             pixels_zlib_b64,
         } => {
+            let surface = decode_inline_surface(*width, *height, *has_alpha, pixels_zlib_b64)?;
+            Ok(LoadedImage {
+                source: TextureSource::Screen,
+                source_path: None,
+                surface: Rc::new(surface),
+                filter: SurfaceFilter::default(),
+            })
+        }
+        SavedImageSource::Video {
+            width,
+            height,
+            has_alpha,
+            pixels_zlib_b64,
+        } => {
+            let surface = decode_inline_surface(*width, *height, *has_alpha, pixels_zlib_b64)?;
+            Ok(LoadedImage {
+                source: TextureSource::Video,
+                source_path: None,
+                surface: Rc::new(surface),
+                filter: SurfaceFilter::default(),
+            })
+        }
+        SavedImageSource::Color {
+            width,
+            height,
+            argb,
+        } => {
             ensure!(
                 *width > 0
                     && *height > 0
                     && *width <= MAX_INLINE_IMAGE_DIM
                     && *height <= MAX_INLINE_IMAGE_DIM,
-                "invalid inline image dimensions ({width}x{height})"
+                "invalid saved LoadColor dimensions ({width}x{height})"
             );
-            let byte_len = u64::from(*width as u32)
-                .saturating_mul(u64::from(*height as u32))
-                .saturating_mul(4);
-            ensure!(
-                byte_len <= MAX_INLINE_IMAGE_BYTES,
-                "inline image size ({width}x{height}) exceeds safety limit"
-            );
-            let mut surface =
-                ImageSurface::allocate(*width, *height, i64::from(*width), *has_alpha)?;
-            let expected = surface.pixels.len();
-            let compressed = base64_decode(pixels_zlib_b64)?;
-            let mut decoder = ZlibDecoder::new(compressed.as_slice()).take(expected as u64 + 1);
-            let mut decoded = Vec::with_capacity(expected);
-            decoder
-                .read_to_end(&mut decoded)
-                .context("decompressing inline snapshot image")?;
-            ensure!(
-                decoded.len() == expected,
-                "inline snapshot image length mismatch: expected {expected}, got {}",
-                decoded.len()
-            );
-            surface.pixels = decoded;
+            let surface = ImageSurface::solid(*width, *height, *argb)?;
             Ok(LoadedImage {
-                source: TextureSource::Screen,
+                source: TextureSource::Color(*argb),
                 source_path: None,
                 surface: Rc::new(surface),
+                filter: SurfaceFilter::default(),
+            })
+        }
+        SavedImageSource::Clip {
+            origin,
+            src_x,
+            src_y,
+            width,
+            height,
+        } => {
+            let base = restore_image_source_inner(origin, vfs, depth + 1)?;
+            let cropped = base
+                .surface
+                .crop(*src_x, *src_y, *width, *height)?
+                .with_context(|| {
+                    format!(
+                        "snapshot clip rect ({src_x}, {src_y}, {width}, {height}) out of bounds"
+                    )
+                })?;
+            Ok(LoadedImage {
+                source: TextureSource::Clip {
+                    origin: Box::new(base.source),
+                    origin_path: base.source_path,
+                    src_x: *src_x,
+                    src_y: *src_y,
+                    width: *width,
+                    height: *height,
+                },
+                source_path: None,
+                surface: Rc::new(cropped),
+                filter: SurfaceFilter::default(),
             })
         }
     }
@@ -1703,9 +2668,16 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                 width: r.surface.width,
                 height: r.surface.height,
                 argb: r.surface.argb,
+                original_argb: r.original_argb,
+                tone: r.tone.map(Into::into),
             },
             Object::Texture(t) => SavedObjectPayload::Texture {
-                source: capture_image_source(&t.source, t.source_path.as_deref(), &t.surface)?,
+                source: capture_image_source(
+                    &t.source,
+                    t.source_path.as_deref(),
+                    t.filter.original.as_deref().unwrap_or(&t.surface),
+                )?,
+                filter: SavedSurfaceFilter::from_filter(&t.filter),
             },
             Object::Movie(m) => SavedObjectPayload::Movie {
                 path: GuestBytes(m.guest_path.clone()),
@@ -1715,6 +2687,7 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                 last_copy: m.last_copy,
                 seek_offset_ms: m.seek_offset_ms,
                 finished: m.is_finished(),
+                filter: SavedSurfaceFilter::from_filter(&m.filter),
             },
             Object::Sound(s) => {
                 let (playing, raw_pos) = audio.playback_state(s.sound_id());
@@ -1841,14 +2814,21 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                     voice_position_ms,
                     slot_read_checked: t.slot_read_checked,
                     slot_header_applied: t.slot_header_applied,
+                    filter: SavedSurfaceFilter {
+                        tone: t.tone.map(Into::into),
+                        shade: t.shade.map(Into::into),
+                        shade_first: t.shade_first,
+                        ops: t.filter_ops.iter().copied().map(Into::into).collect(),
+                    },
                 }
             }
             Object::Image { image, .. } => SavedObjectPayload::Image {
                 source: capture_image_source(
                     &image.source,
                     image.source_path.as_deref(),
-                    &image.surface,
+                    image.filter.original.as_deref().unwrap_or(&image.surface),
                 )?,
+                filter: SavedSurfaceFilter::from_filter(&image.filter),
             },
             Object::Mask {
                 image,
@@ -1858,9 +2838,10 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                 source: capture_image_source(
                     &image.source,
                     image.source_path.as_deref(),
-                    &image.surface,
+                    image.filter.original.as_deref().unwrap_or(&image.surface),
                 )?,
                 inherit_position: *inherit_position,
+                filter: SavedSurfaceFilter::from_filter(&image.filter),
             },
             Object::Choice { state, .. } => SavedObjectPayload::Choice {
                 state: GuestBytes(state.to_vec()),
@@ -1876,6 +2857,33 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
             } => SavedObjectPayload::Process {
                 function: GuestBytes(function.clone()),
                 active: *active,
+            },
+            Object::Cube(cube) => {
+                let mut faces = Vec::with_capacity(6);
+                for face in &cube.faces {
+                    faces.push(SavedCubeFace {
+                        source: capture_image_source(
+                            &face.source,
+                            face.source_path.as_deref(),
+                            face.filter.original.as_deref().unwrap_or(&face.surface),
+                        )?,
+                        filter: SavedSurfaceFilter::from_filter(&face.filter),
+                    });
+                }
+                SavedObjectPayload::Cube {
+                    faces,
+                    fov_deg: cube.fov_deg,
+                    scale: cube.scale,
+                }
+            }
+            Object::Camera(cam) => SavedObjectPayload::Camera {
+                orig_z: Some(cam.orig_z),
+            },
+            Object::Effect(lens) => SavedObjectPayload::Effect {
+                width: lens.width,
+                height: lens.height,
+                curvature: lens.curvature,
+                distance: lens.distance,
             },
         };
         objects.push(SavedObject { node, payload });
@@ -1932,6 +2940,11 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                 last_copy: fg.last_copy(),
                 finished: fg.is_finished(),
             }),
+        video_capture: scene
+            .video_capture
+            .as_ref()
+            .map(|v| capture_image_source(&TextureSource::Video, None, v))
+            .transpose()?,
     })
 }
 
@@ -1957,25 +2970,32 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 width,
                 height,
                 argb,
+                original_argb,
+                tone,
             } => {
                 ensure!(*width > 0 && *height > 0, "invalid saved rectangle size");
                 Object::Rectangle(ColorRect {
-                    node: restore_node(&entry.node, SceneKind::Rectangle, saved.now)?,
+                    node: restore_node(&entry.node, SceneKind::Rectangle, true, saved.now)?,
                     surface: SolidSurface {
                         width: *width,
                         height: *height,
                         argb: *argb,
                     },
+                    original_argb: *original_argb,
+                    tone: tone.map(Into::into),
                 })
             }
-            SavedObjectPayload::Texture { source } => {
+            SavedObjectPayload::Texture { source, filter } => {
                 let image = restore_image_source(source, &vfs)?;
-                Object::Texture(Texture {
-                    node: restore_node(&entry.node, SceneKind::Texture, saved.now)?,
+                let mut tex = Texture {
+                    node: restore_node(&entry.node, SceneKind::Texture, true, saved.now)?,
                     source: image.source,
                     source_path: image.source_path,
                     surface: image.surface,
-                })
+                    filter: SurfaceFilter::default(),
+                };
+                filter.apply_to_texture(&mut tex)?;
+                Object::Texture(tex)
             }
             SavedObjectPayload::Movie {
                 path,
@@ -1985,6 +3005,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 last_copy,
                 seek_offset_ms,
                 finished,
+                filter,
             } => {
                 ensure!(
                     *last_copy <= saved.now,
@@ -2003,8 +3024,8 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     .with_context(|| format!("missing movie asset {}", display_bytes(&path.0)))?;
                 let decoder = MovieDecoder::open(&file, *packed_alpha)?
                     .with_context(|| format!("unrecognized movie {}", file.display()))?;
-                let movie = Movie::from_restored(
-                    restore_node(&entry.node, SceneKind::Movie, saved.now)?,
+                let mut movie = Movie::from_restored(
+                    restore_node(&entry.node, SceneKind::Movie, true, saved.now)?,
                     path.0.clone(),
                     *packed_alpha,
                     decoder,
@@ -2015,6 +3036,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     *finished,
                     saved.now,
                 )?;
+                filter.apply_to_movie(&mut movie)?;
                 Object::Movie(Box::new(movie))
             }
             SavedObjectPayload::Sound {
@@ -2041,7 +3063,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     })?)
                 };
                 Object::Sound(crate::scene::Sound {
-                    node: restore_node(&entry.node, SceneKind::Sound, saved.now)?,
+                    node: restore_node(&entry.node, SceneKind::Sound, true, saved.now)?,
                     category: cat,
                     guest_path: path.0.clone(),
                     asset,
@@ -2088,7 +3110,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     })
                     .collect();
                 Object::Font(Font {
-                    node: restore_node(&entry.node, SceneKind::Font, saved.now)?,
+                    node: restore_node(&entry.node, SceneKind::Font, true, saved.now)?,
                     face: face.0.clone(),
                     size: *size,
                     fill_rgb: *fill_rgb,
@@ -2118,6 +3140,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 voice_position_ms,
                 slot_read_checked,
                 slot_header_applied,
+                filter,
             } => {
                 let (restored_source, layout, surf_w, surf_h) = match source.as_ref() {
                     SavedTextSource::LoadText {
@@ -2214,9 +3237,10 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                         )
                     }
                 };
+                let restored_filter = filter.to_surface_filter()?;
                 let surface = allocate_text_surface(surf_w, surf_h)?;
                 let mut text = Text {
-                    node: restore_node(&entry.node, SceneKind::Text, saved.now)?,
+                    node: restore_node(&entry.node, SceneKind::Text, true, saved.now)?,
                     source: restored_source,
                     source_slot: None,
                     surface,
@@ -2250,25 +3274,33 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     restored_voice_playing: *voice_playing,
                     slot_read_checked: *slot_read_checked,
                     slot_header_applied: *slot_header_applied,
+                    original_surface: None,
+                    tone: restored_filter.tone,
+                    shade: restored_filter.shade,
+                    shade_first: restored_filter.shade_first,
+                    filter_ops: restored_filter.ops,
                 };
                 text.slot_index = text.slot_index.min(text.slots.len());
                 text.rebuild_surface_up_to_slot();
                 Object::Text(Box::new(text))
             }
-            SavedObjectPayload::Image { source } => {
-                let image = restore_image_source(source, &vfs)?;
+            SavedObjectPayload::Image { source, filter } => {
+                let mut image = restore_image_source(source, &vfs)?;
+                filter.apply_to_loaded(&mut image)?;
                 Object::Image {
-                    node: restore_node(&entry.node, SceneKind::Image, saved.now)?,
+                    node: restore_node(&entry.node, SceneKind::Image, true, saved.now)?,
                     image,
                 }
             }
             SavedObjectPayload::Mask {
                 source,
                 inherit_position,
+                filter,
             } => {
-                let image = restore_image_source(source, &vfs)?;
+                let mut image = restore_image_source(source, &vfs)?;
+                filter.apply_to_loaded(&mut image)?;
                 Object::Mask {
-                    node: restore_node(&entry.node, SceneKind::Mask, saved.now)?,
+                    node: restore_node(&entry.node, SceneKind::Mask, *inherit_position, saved.now)?,
                     image,
                     inherit_position: *inherit_position,
                 }
@@ -2281,7 +3313,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                         format!("invalid saved choice state {:?}", display_bytes(&state.0))
                     })?;
                 Object::Choice {
-                    node: restore_node(&entry.node, SceneKind::Choice, saved.now)?,
+                    node: restore_node(&entry.node, SceneKind::Choice, false, saved.now)?,
                     state: static_state,
                 }
             }
@@ -2292,21 +3324,112 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
             } => {
                 ensure!(*width >= 0 && *height >= 0, "invalid saved window size");
                 Object::Window(Window {
-                    node: restore_node(&entry.node, SceneKind::Window, saved.now)?,
+                    node: restore_node(
+                        &entry.node,
+                        SceneKind::Window,
+                        *inherit_transform,
+                        saved.now,
+                    )?,
                     width: *width,
                     height: *height,
                     inherit_transform: *inherit_transform,
                 })
             }
-            SavedObjectPayload::Group => {
-                Object::Group(restore_node(&entry.node, SceneKind::Group, saved.now)?)
-            }
+            SavedObjectPayload::Group => Object::Group(restore_node(
+                &entry.node,
+                SceneKind::Group,
+                false,
+                saved.now,
+            )?),
             SavedObjectPayload::Process { function, active } => Object::Process {
-                node: restore_node(&entry.node, SceneKind::Process, saved.now)?,
+                node: restore_node(&entry.node, SceneKind::Process, true, saved.now)?,
                 function: function.0.clone(),
                 active: *active,
             },
+            SavedObjectPayload::Cube {
+                faces,
+                fov_deg,
+                scale,
+            } => {
+                ensure!(
+                    faces.len() == 6,
+                    "snapshot cube must have 6 faces, got {}",
+                    faces.len()
+                );
+                let mut restored_faces = Vec::with_capacity(6);
+                for f in faces {
+                    let mut img = restore_image_source(&f.source, &vfs)?;
+                    ensure!(
+                        img.surface.width > 0 && img.surface.width == img.surface.height,
+                        "snapshot cube face must be square"
+                    );
+                    if let Some(first) = restored_faces.first() {
+                        let first: &LoadedImage = first;
+                        ensure!(
+                            img.surface.width == first.surface.width,
+                            "snapshot cube faces must share dimensions"
+                        );
+                    }
+                    f.filter.apply_to_loaded(&mut img)?;
+                    restored_faces.push(img);
+                }
+                let arr: [LoadedImage; 6] = restored_faces.try_into().ok().expect("6 cube faces");
+                let mut cube = Cube::new(
+                    restore_node(&entry.node, SceneKind::Cube, true, saved.now)?,
+                    arr,
+                );
+                cube.fov_deg = *fov_deg;
+                cube.scale = *scale;
+                Object::Cube(Box::new(cube))
+            }
+            SavedObjectPayload::Camera { orig_z } => {
+                let node = restore_node(&entry.node, SceneKind::Camera, false, saved.now)?;
+                let orig_z = orig_z.unwrap_or(node.z);
+                Object::Camera(Camera::with_orig_z(node, orig_z))
+            }
+            SavedObjectPayload::Effect {
+                width,
+                height,
+                curvature,
+                distance,
+            } => {
+                ensure!(
+                    *width > 0
+                        && *width == *height
+                        && *width <= MAX_INLINE_IMAGE_DIM as u32
+                        && curvature.is_finite()
+                        && distance.is_finite(),
+                    "invalid snapshot lens effect parameters"
+                );
+                Object::Effect(Box::new(LensEffect::new(
+                    restore_node(&entry.node, SceneKind::Effect, true, saved.now)?,
+                    *width,
+                    *curvature,
+                    *distance,
+                )))
+            }
         };
+
+        if let Some(chip) = object.node().chip {
+            let dims = match &object {
+                Object::Texture(t) => Some((t.surface.width, t.surface.height)),
+                Object::Movie(m) => Some((m.surface().width, m.surface().height)),
+                Object::Text(t) => Some((t.surface.width, t.surface.height)),
+                Object::Rectangle(r) => Some((r.surface.width, r.surface.height)),
+                _ => None,
+            };
+            if let Some((sw, sh)) = dims {
+                ensure!(
+                    i64::from(chip.x) + i64::from(chip.width) <= i64::from(sw)
+                        && i64::from(chip.y) + i64::from(chip.height) <= i64::from(sh),
+                    "snapshot chip rect ({}, {}, {}, {}) exceeds surface bounds ({sw}x{sh})",
+                    chip.x,
+                    chip.y,
+                    chip.width,
+                    chip.height
+                );
+            }
+        }
 
         let index = managers.entry(entry.node.manager).or_default();
         if entry.node.parent.is_none() {
@@ -2495,6 +3618,11 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
             saved.now,
         )?);
     }
+    if let Some(video) = &saved.video_capture {
+        let loaded = restore_image_source(video, &vfs)?;
+        scene.video_capture = Some(loaded.surface);
+    }
+    scene.refresh_spans();
     Ok(scene)
 }
 

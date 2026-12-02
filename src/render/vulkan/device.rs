@@ -22,6 +22,7 @@ pub(super) struct VulkanDevice {
     pub(super) device: Device,
     pub(super) queue: vk::Queue,
     pub(super) queue_family: u32,
+    pub(super) has_graphics: bool,
     pub(super) name: String,
     pub(super) memory: vk::PhysicalDeviceMemoryProperties,
     pub(super) limits: vk::PhysicalDeviceLimits,
@@ -45,8 +46,11 @@ impl VulkanDevice {
                         let families =
                             instance.get_physical_device_queue_family_properties(physical);
                         let family = select_queue_family(&families)?;
+                        let has_graphics = families[family as usize]
+                            .queue_flags
+                            .contains(vk::QueueFlags::GRAPHICS);
                         let device_type = properties.device_type;
-                        Some(((physical, properties, family), device_type))
+                        Some(((physical, properties, family, has_graphics), device_type))
                     }),
             );
             ensure!(
@@ -54,7 +58,7 @@ impl VulkanDevice {
                 "no Vulkan 1.1 physical device with a compute queue"
             );
             let mut last_error = None;
-            for (physical, properties, queue_family) in candidates {
+            for (physical, properties, queue_family, has_graphics) in candidates {
                 let queues = [vk::DeviceQueueCreateInfo::default()
                     .queue_family_index(queue_family)
                     .queue_priorities(&[1.0])];
@@ -78,6 +82,7 @@ impl VulkanDevice {
                     device,
                     queue,
                     queue_family,
+                    has_graphics,
                     name,
                     memory,
                     limits: properties.limits,

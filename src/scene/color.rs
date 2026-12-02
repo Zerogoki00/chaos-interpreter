@@ -1,3 +1,4 @@
+use super::effects::ToneKind;
 use super::{decimal, integer_token};
 use anyhow::{bail, ensure, Result};
 
@@ -66,6 +67,8 @@ pub struct SolidSurface {
 pub struct ColorRect {
     pub(crate) node: crate::scene::Node,
     pub surface: SolidSurface,
+    pub(crate) original_argb: Option<u32>,
+    pub(crate) tone: Option<ToneKind>,
 }
 
 // LoadFont supplies only the RGB output pointer to the native color reader.

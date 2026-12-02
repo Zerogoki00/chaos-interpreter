@@ -1,4 +1,6 @@
 mod color;
+mod cube;
+mod effects;
 mod fade;
 mod font;
 mod hierarchy;
@@ -19,6 +21,14 @@ use crate::sound::{find_asset, AudioBackend, Category, NullAudio, Playback, Soun
 use crate::vfs::{display_bytes, Vfs};
 use anyhow::{ensure, Context, Result};
 pub use color::{ColorArgs, ColorRect, SolidSurface};
+pub use cube::{Camera, Cube};
+pub(crate) use effects::{
+    BezierMove, BlurState, DrawEffectState, FilterOp, ShakeState, SplitState, SurfaceFilter,
+    WaveState,
+};
+pub use effects::{
+    BezierSegment, LensEffect, ShadeLevel, SplitKind, SplitShard, ToneKind, WaveKind,
+};
 pub use fade::FadeArgs;
 pub use font::{Font, FontArgs, FontGlyph};
 pub(crate) use hierarchy::Transition;
@@ -29,10 +39,11 @@ pub use movie::{ForegroundMovie, Movie, FOREGROUND_MOVIE_SOUND_ID};
 pub(crate) use node::Kind;
 use node::{join, parent, path_matches, segment_matches};
 pub use node::{Node, ObjectId};
-use position::sprite_position;
+use position::{sprite_position, ParentPlacement};
 pub use sound::{Sound, Sounds};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 pub use text::{
     ActiveTextIcon, Text, TextEvent, TextSource, TextTickParams, TextVoice, ICON_FOLLOW_GLYPH,
@@ -143,6 +154,9 @@ pub(crate) enum Object {
         function: Vec<u8>,
         active: bool,
     },
+    Cube(Box<Cube>),
+    Camera(Camera),
+    Effect(Box<LensEffect>),
 }
 
 impl Object {
@@ -155,6 +169,9 @@ impl Object {
             Self::Font(f) => &f.node,
             Self::Text(t) => &t.node,
             Self::Window(w) => &w.node,
+            Self::Cube(c) => &c.node,
+            Self::Camera(c) => &c.node,
+            Self::Effect(e) => &e.node,
             Self::Image { node, .. }
             | Self::Mask { node, .. }
             | Self::Choice { node, .. }
@@ -172,6 +189,9 @@ impl Object {
             Self::Font(f) => &mut f.node,
             Self::Text(t) => &mut t.node,
             Self::Window(w) => &mut w.node,
+            Self::Cube(c) => &mut c.node,
+            Self::Camera(c) => &mut c.node,
+            Self::Effect(e) => &mut e.node,
             Self::Image { node, .. }
             | Self::Mask { node, .. }
             | Self::Choice { node, .. }
@@ -191,6 +211,7 @@ pub struct Scene {
     pub(crate) text_icon: Option<ActiveTextIcon>,
     pub(crate) text_erase: bool,
     pub(crate) foreground_movie: Option<ForegroundMovie>,
+    pub(crate) video_capture: Option<Rc<ImageSurface>>,
     pub(crate) objects: BTreeMap<ObjectId, Object>,
     pub(crate) managers: HashMap<u64, ManagerIndex>,
     pub(crate) last_order: u64,
@@ -223,6 +244,7 @@ impl Scene {
             text_icon: None,
             text_erase: false,
             foreground_movie: None,
+            video_capture: None,
             objects: BTreeMap::new(),
             managers: HashMap::new(),
             last_order: 0,
@@ -233,6 +255,21 @@ impl Scene {
             links: HashMap::new(),
             transitions: HashMap::new(),
         }
+    }
+
+    /// Capture the current composited frame into the pre-menu `VIDEO` buffer (`0x4523C0`).
+    pub fn capture_video(&mut self) -> Result<()> {
+        let surface = ImageSurface::capture_screen(&self.layers())?;
+        self.video_capture = Some(Rc::new(surface));
+        Ok(())
+    }
+
+    pub fn set_video_capture(&mut self, surface: Option<ImageSurface>) {
+        self.video_capture = surface.map(Rc::new);
+    }
+
+    pub fn has_video_capture(&self) -> bool {
+        self.video_capture.is_some()
     }
 
     pub fn foreground_movie(&self) -> Option<&ForegroundMovie> {
@@ -318,6 +355,59 @@ impl Scene {
     pub fn window(&self, target: &[u8]) -> Option<&Window> {
         self.objects.values().find_map(|obj| match obj {
             Object::Window(window) if self.matches(&window.node, target, None) => Some(window),
+            _ => None,
+        })
+    }
+
+    pub fn cubes(&self) -> Vec<&Cube> {
+        self.objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Cube(cube) => Some(cube.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn cube(&self, target: &[u8]) -> Option<&Cube> {
+        self.objects.values().find_map(|obj| match obj {
+            Object::Cube(cube) if self.matches(&cube.node, target, None) => Some(cube.as_ref()),
+            _ => None,
+        })
+    }
+
+    pub fn cameras(&self) -> Vec<&Camera> {
+        self.objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Camera(camera) => Some(camera),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn camera(&self, target: &[u8]) -> Option<&Camera> {
+        self.objects.values().find_map(|obj| match obj {
+            Object::Camera(camera) if self.matches(&camera.node, target, None) => Some(camera),
+            _ => None,
+        })
+    }
+
+    pub fn effects(&self) -> Vec<&LensEffect> {
+        self.objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Effect(effect) => Some(effect.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn effect(&self, target: &[u8]) -> Option<&LensEffect> {
+        self.objects.values().find_map(|obj| match obj {
+            Object::Effect(effect) if self.matches(&effect.node, target, None) => {
+                Some(effect.as_ref())
+            }
             _ => None,
         })
     }
@@ -603,7 +693,23 @@ impl Scene {
         self.objects.get_mut(&id).map(Object::node_mut)
     }
 
+    fn raw_surface_dimensions(obj: &Object) -> Option<(i32, i32)> {
+        match obj {
+            Object::Texture(t) => Some((t.surface.width, t.surface.height)),
+            Object::Movie(m) => Some((m.surface().width, m.surface().height)),
+            Object::Text(t) => Some((t.surface.width, t.surface.height)),
+            Object::Rectangle(r) => Some((r.surface.width, r.surface.height)),
+            Object::Image { image, .. } | Object::Mask { image, .. } => {
+                Some((image.surface.width, image.surface.height))
+            }
+            _ => None,
+        }
+    }
+
     fn object_dimensions(obj: &Object) -> Option<(i32, i32)> {
+        if let Some(chip) = obj.node().chip {
+            return Some((chip.width as i32, chip.height as i32));
+        }
         match obj {
             Object::Texture(t) => Some((t.surface.width, t.surface.height)),
             Object::Movie(m) => Some((m.surface().width, m.surface().height)),
@@ -613,6 +719,11 @@ impl Scene {
                 Some((image.surface.width, image.surface.height))
             }
             Object::Window(w) => Some((w.width, w.height)),
+            Object::Cube(_) => Some((
+                crate::render::FRAME_WIDTH as i32,
+                crate::render::FRAME_HEIGHT as i32,
+            )),
+            Object::Effect(e) => Some((e.width as i32, e.height as i32)),
             _ => None,
         }
     }
@@ -672,6 +783,101 @@ impl Scene {
         matches.into_iter().map(|node| node.id).collect()
     }
 
+    /// Native action selector (`0x43D860`): selects direct matches and recursively walks children
+    /// of any matched node whose `inherit_position` (`+972`) is true.
+    pub(super) fn selected_recursive(&self, manager: u64, target: &[u8]) -> Vec<ObjectId> {
+        let initial = self.selected(manager, target);
+        if initial.is_empty() {
+            return initial;
+        }
+        let mut out = Vec::with_capacity(initial.len());
+        let mut seen = HashSet::with_capacity(initial.len());
+        let mut stack = Vec::new();
+        for id in initial {
+            if seen.insert(id) {
+                out.push(id);
+                if let Some(node) = self.node(id) {
+                    if node.inherit_position && !node.children.is_empty() {
+                        stack.extend(node.children.iter().rev().copied());
+                        while let Some(cid) = stack.pop() {
+                            if seen.insert(cid) {
+                                out.push(cid);
+                                if let Some(child) = self.node(cid) {
+                                    if child.inherit_position && !child.children.is_empty() {
+                                        stack.extend(child.children.iter().rev().copied());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn has_camera_ancestor(&self, manager: u64, name: &[u8]) -> bool {
+        let mut cur = parent(name);
+        while let Some(p) = cur {
+            if let Some(id) = self.id_at(manager, p) {
+                if matches!(self.objects.get(&id), Some(Object::Camera(_))) {
+                    return true;
+                }
+            }
+            cur = parent(p);
+        }
+        false
+    }
+
+    pub(super) fn has_mask_ancestor(&self, id: ObjectId) -> bool {
+        let mut cur = self.node(id).and_then(|n| n.parent);
+        while let Some(pid) = cur {
+            if matches!(self.objects.get(&pid), Some(Object::Mask { .. })) {
+                return true;
+            }
+            cur = self.node(pid).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    fn parent_placement(&self, manager: u64, name: &[u8]) -> ParentPlacement {
+        let Some(parent_path) = parent(name) else {
+            return ParentPlacement::default();
+        };
+        let Some(pid) = self.id_at(manager, parent_path) else {
+            return ParentPlacement::default();
+        };
+        let Some(obj) = self.objects.get(&pid) else {
+            return ParentPlacement::default();
+        };
+        let node = obj.node();
+        let parent_xy = [node.x, node.y];
+        let inherited_xy = if node.inherit_position {
+            [node.x, node.y]
+        } else {
+            [0, 0]
+        };
+        // Native `0x447830:447896..447906` chooses the reference box from the parent's sprite
+        // first, then its window when `inherit_position` is set, else the 800×600 screen.
+        let ref_box = if node.drawable() {
+            let (pw, ph) = Self::object_dimensions(obj).unwrap_or((800, 600));
+            [node.x, node.y, pw, ph]
+        } else if let Object::Window(win) = obj {
+            if node.inherit_position {
+                [node.x, node.y, win.width, win.height]
+            } else {
+                [0, 0, 800, 600]
+            }
+        } else {
+            [0, 0, 800, 600]
+        };
+        ParentPlacement {
+            inherited_xy,
+            parent_xy,
+            ref_box,
+        }
+    }
+
     fn can_create(&self, manager: u64, name: &[u8]) -> bool {
         !name.is_empty()
             && !self.node_at(manager, name).is_some_and(|n| n.locked)
@@ -722,14 +928,7 @@ impl Scene {
             return (0, 0, 0);
         };
         let node = obj.node();
-        let inherit_pos = match obj {
-            Object::Window(w) => w.inherit_transform,
-            Object::Mask {
-                inherit_position, ..
-            } => *inherit_position,
-            _ => true,
-        };
-        if inherit_pos {
+        if node.inherit_position {
             (node.priority, node.x, node.y)
         } else {
             (node.priority, 0, 0)
@@ -750,12 +949,36 @@ impl Scene {
     ) -> ObjectId {
         self.remove_at(manager, name, audio);
         let parent_id = parent(name).and_then(|p| self.id_at(manager, p));
+        let parent_origin = parent_id
+            .and_then(|pid| self.node(pid))
+            .filter(|p| p.inherit_position)
+            .map_or([0, 0, 0], |p| [p.x, p.y, p.z]);
         self.last_order += 1;
         let id = ObjectId(self.last_order);
         let mut node = Node::new(name, kind, priority, x, y);
         node.id = id;
         node.manager = manager;
         node.parent = parent_id;
+        node.parent_origin = parent_origin;
+        // Native `0x434330` / `0x4346AD` / `0x434DA2` / `0x436400`: sprites created under an
+        // ancestor `CreateCamera` bind `[mesh+0xa0] = priority` and add `cam.orig_z` to priority.
+        if matches!(
+            kind,
+            Kind::Texture | Kind::Movie | Kind::Text | Kind::Rectangle
+        ) {
+            let mut cursor = parent_id;
+            while let Some(pid) = cursor {
+                let Some(obj) = self.objects.get(&pid) else {
+                    break;
+                };
+                if let Object::Camera(cam) = obj {
+                    node.camera_z_offset = priority;
+                    node.priority = priority.saturating_add(cam.orig_z);
+                    break;
+                }
+                cursor = obj.node().parent;
+            }
+        }
         let object = build(node);
         debug_assert_eq!(object.node().id, id);
         debug_assert_eq!(object.node().kind, kind);
@@ -961,21 +1184,27 @@ impl Scene {
         if width < 0 || height < 0 || name.is_empty() {
             return Ok(());
         }
-        exact_target(name)?;
-        if !self.can_create(scope.manager, name) {
+        let Some((target_manager, canonical_name)) =
+            self.resolve_creation_target(scope.manager, name)?
+        else {
+            return Ok(());
+        };
+        if !self.can_create(target_manager, &canonical_name) {
             return Ok(());
         }
         let inherit_transform = flag_tok.is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
-        if let Some((x, y)) = sprite_position(x_tok, y_tok, width, height)? {
+        let parent = self.parent_placement(target_manager, &canonical_name);
+        if let Some((x, y)) = sprite_position(x_tok, y_tok, width, height, parent, false)? {
             self.insert_object(
-                scope.manager,
-                name,
+                target_manager,
+                &canonical_name,
                 Kind::Window,
                 decimal(priority),
                 x,
                 y,
                 audio,
-                |node| {
+                |mut node| {
+                    node.inherit_position = inherit_transform;
                     Object::Window(Window {
                         node,
                         width,
@@ -985,7 +1214,7 @@ impl Scene {
                 },
             );
         } else {
-            self.remove_at(scope.manager, name, audio);
+            self.remove_at(target_manager, &canonical_name, audio);
         }
         Ok(())
     }
@@ -1001,7 +1230,7 @@ impl Scene {
         if x_tok.is_empty() || y_tok.is_empty() || x_tok.len() >= 16 || y_tok.len() >= 16 {
             return;
         }
-        let ids = self.selected(scope.manager, target);
+        let ids = self.selected_recursive(scope.manager, target);
         for id in ids {
             let Some(obj) = self.objects.get_mut(&id) else {
                 continue;
@@ -1040,7 +1269,9 @@ impl Scene {
                 }
             };
             node.pivot = Some((px, py));
+            node.corners_mode = crate::render::QuadCornersMode::Vertex;
         }
+        self.refresh_spans();
     }
 
     pub(crate) fn set_pan(
@@ -1102,24 +1333,44 @@ impl Scene {
         let Some(surface) = args.surface()? else {
             return Ok(());
         };
-        exact_target(&args.name)?;
-        if !self.can_create(scope.manager, &args.name) {
+        let Some((target_manager, canonical_name)) =
+            self.resolve_creation_target(scope.manager, &args.name)?
+        else {
+            return Ok(());
+        };
+        if !self.can_create(target_manager, &canonical_name) {
             return Ok(());
         }
-        let position = sprite_position(&args.x, &args.y, surface.width, surface.height)?;
+        let parent = self.parent_placement(target_manager, &canonical_name);
+        let position = sprite_position(
+            &args.x,
+            &args.y,
+            surface.width,
+            surface.height,
+            parent,
+            true,
+        )?;
         if let Some((x, y)) = position {
             self.insert_object(
-                scope.manager,
-                &args.name,
+                target_manager,
+                &canonical_name,
                 Kind::Rectangle,
                 args.priority_value(),
                 x,
                 y,
                 audio,
-                |node| Object::Rectangle(ColorRect { node, surface }),
+                |node| {
+                    Object::Rectangle(ColorRect {
+                        node,
+                        surface,
+                        original_argb: None,
+                        tone: None,
+                    })
+                },
             );
+            self.refresh_spans();
         } else {
-            self.remove_at(scope.manager, &args.name, audio);
+            self.remove_at(target_manager, &canonical_name, audio);
         }
         Ok(())
     }
@@ -1239,7 +1490,13 @@ impl Scene {
         verb: Option<&[u8]>,
         audio: &mut dyn AudioBackend,
     ) -> Result<()> {
-        let ids = self.selected(scope.manager, target);
+        // Native `0x43D860` recurses on `Request` only for `@alias` targets (`0x43DAD2`),
+        // skipping recursion in the non-`@` path (`0x43DE2C`).
+        let ids = if target.starts_with(b"@") {
+            self.selected_recursive(scope.manager, target)
+        } else {
+            self.selected(scope.manager, target)
+        };
         if ids.is_empty() {
             return Ok(());
         }
@@ -1284,6 +1541,11 @@ impl Scene {
                         text.node.smoothing = true;
                     }
                 }
+                (b"Smoothing", Object::Cube(cube)) => {
+                    if cube.node.mode == crate::render::BlendMode::Normal {
+                        cube.node.smoothing = true;
+                    }
+                }
                 (b"UnSmoothing", Object::Texture(texture)) => {
                     texture.node.smoothing = false;
                 }
@@ -1292,6 +1554,9 @@ impl Scene {
                 }
                 (b"UnSmoothing", Object::Text(text)) => {
                     text.node.smoothing = false;
+                }
+                (b"UnSmoothing", Object::Cube(cube)) => {
+                    cube.node.smoothing = false;
                 }
                 (b"NoLog", Object::Text(text)) => {
                     text.log_enabled = false;
@@ -1406,12 +1671,52 @@ impl Scene {
             if let Some([v]) = Tween::advance(&mut node.fade, now) {
                 node.opacity = v as u8;
             }
-            if let Some([x, y]) = Tween::advance(&mut node.movement, now) {
+            if let Some([x, y, z]) = Tween::advance(&mut node.movement, now) {
                 node.x = x;
                 node.y = y;
+                node.z = z;
             }
             if let Some(zoom) = Tween::advance(&mut node.scaling, now) {
                 node.zoom = zoom;
+            }
+            if let Some(tween) = node.rotation_tween {
+                node.rotation = tween.value_f64(now);
+                node.rot_int = tween.value(now);
+                if tween.left(now) == 0 {
+                    node.rotation_tween = None;
+                }
+            }
+            if let Some(bezier) = &node.bezier {
+                let [bx, by] = bezier.sample(now);
+                node.x = bx;
+                node.y = by;
+                if bezier.left(now) == 0 {
+                    node.bezier = None;
+                }
+            }
+            if let Some(shake) = &mut node.shake {
+                if !shake.advance(now) {
+                    node.shake = None;
+                }
+            }
+            if let Some(effect) = &mut node.draw_effect {
+                match effect {
+                    DrawEffectState::Wave(wave) => {
+                        if !wave.advance(now) {
+                            node.draw_effect = None;
+                        }
+                    }
+                    DrawEffectState::Split(split) => {
+                        let (new_y, active) = split.advance(now);
+                        node.y = new_y;
+                        if !active && new_y >= crate::render::FRAME_HEIGHT as i32 {
+                            // Native `0x426AB9..0x426D09`: `end_y >= 600` cleans up shards and
+                            // erases the sprite; `end_y < 600` leaves the shattered shards frozen.
+                            node.erased = true;
+                            node.draw_effect = None;
+                        }
+                    }
+                }
             }
             match obj {
                 Object::Sound(sound) => {
@@ -1477,12 +1782,27 @@ impl Scene {
         self.transitions
             .retain(|_, t| t.time.left(now) > 0 || t.to < 1000);
         self.prune_disused(audio);
+        self.refresh_spans();
         error.map_or(Ok(()), Err)
     }
 
     fn is_object_idle_for_disused(&self, obj: &Object, audio: &dyn AudioBackend) -> bool {
         let node = obj.node();
-        if node.fade.is_some() || node.movement.is_some() || node.scaling.is_some() {
+        if node.fade.is_some()
+            || node.movement.is_some()
+            || node.scaling.is_some()
+            || node.rotation_tween.is_some()
+            || node.bezier.is_some()
+            || node.shake.is_some()
+            || node
+                .draw_effect
+                .as_ref()
+                .is_some_and(|e| e.left(self.now) > 0)
+            || node
+                .blur
+                .as_ref()
+                .is_some_and(|b| b.is_trailing(node, self.now))
+        {
             return false;
         }
         if self
@@ -1645,6 +1965,9 @@ impl Scene {
             if let Some(t) = node.movement {
                 left = left.max(t.left(self.now));
             }
+            if let Some(b) = &node.bezier {
+                left = left.max(b.left(self.now));
+            }
         }
         if mask.intersects(ActionMask::FADE) {
             if let Some(t) = node.fade {
@@ -1654,6 +1977,21 @@ impl Scene {
         if mask.intersects(ActionMask::ZOOM) {
             if let Some(t) = node.scaling {
                 left = left.max(t.left(self.now));
+            }
+        }
+        if mask.intersects(ActionMask::ROTATE) {
+            if let Some(t) = node.rotation_tween {
+                left = left.max(t.left(self.now));
+            }
+        }
+        if mask.intersects(ActionMask::SHAKE) {
+            if let Some(s) = node.shake {
+                left = left.max(s.left(self.now));
+            }
+        }
+        if mask.intersects(ActionMask::EFFECT) {
+            if let Some(e) = &node.draw_effect {
+                left = left.max(e.left(self.now));
             }
         }
         if mask.intersects(ActionMask::TRANSITION) {
@@ -1691,11 +2029,25 @@ impl Scene {
         if let Some(t) = node.movement {
             duration = duration.max(t.duration());
         }
+        if let Some(b) = &node.bezier {
+            duration = duration.max(b.duration());
+        }
         if let Some(t) = node.fade {
             duration = duration.max(t.duration());
         }
         if let Some(t) = node.scaling {
             duration = duration.max(t.duration());
+        }
+        if let Some(t) = node.rotation_tween {
+            duration = duration.max(t.duration());
+        }
+        if let Some(s) = node.shake {
+            duration = duration.max(s.duration());
+        }
+        if let Some(e) = &node.draw_effect {
+            if e.left(self.now) > 0 {
+                duration = duration.max(e.duration());
+            }
         }
         if let Some(t) = self.transitions.get(&node.id) {
             if t.time.left(self.now) > 0 {

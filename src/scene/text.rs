@@ -5,6 +5,10 @@
 //! `0x43BCA0`, and `0x443CC0`.
 
 use super::color::read_color;
+use super::effects::{
+    apply_filter_sequence, apply_shade_pixels, apply_tone_pixels, push_filter_op, FilterOp,
+    ShadeLevel, ToneKind,
+};
 use super::{
     decimal, integer_token, sprite_position, Kind, Node, Object, ObjectId, Scene, SceneScope,
 };
@@ -203,6 +207,12 @@ pub struct Text {
     pub(crate) slot_read_checked: bool,
     /// Whether the current slot's `<voice>` / `backlog_newline` / `<interval>` / `<wait>` pre-step ran.
     pub(crate) slot_header_applied: bool,
+    /// Optional non-destructive `SetTone`/`SetShade` filters applied to the text surface.
+    pub(crate) original_surface: Option<ImageSurface>,
+    pub(crate) tone: Option<ToneKind>,
+    pub(crate) shade: Option<ShadeLevel>,
+    pub(crate) shade_first: bool,
+    pub(crate) filter_ops: Vec<FilterOp>,
 }
 
 impl Deref for Text {
@@ -215,6 +225,14 @@ impl Deref for Text {
 impl Text {
     pub fn sound_id(&self) -> SoundId {
         SoundId(self.node.id.0)
+    }
+
+    pub fn tone(&self) -> Option<ToneKind> {
+        self.tone
+    }
+
+    pub fn shade(&self) -> Option<ShadeLevel> {
+        self.shade
     }
 
     pub(crate) fn source_file(&self) -> Option<&[u8]> {
@@ -284,6 +302,105 @@ impl Text {
             }
         }
         self.surface.mark_dirty();
+        if !self.filter_ops.is_empty() || self.tone.is_some() || self.shade.is_some() {
+            self.original_surface = None;
+            self.apply_filters();
+        }
+    }
+
+    pub(crate) fn set_tone(&mut self, tone: Option<ToneKind>) {
+        match tone {
+            None => {
+                self.tone = None;
+                self.shade_first = false;
+                self.filter_ops.clear();
+                if let Some(orig) = self.original_surface.take() {
+                    self.surface = orig;
+                    if let Some(shade) = self.shade {
+                        self.set_shade(Some(shade));
+                    }
+                }
+            }
+            Some(kind) => {
+                if self.tone.is_none() && self.shade.is_some() {
+                    self.shade_first = true;
+                }
+                self.tone = Some(kind);
+                push_filter_op(&mut self.filter_ops, FilterOp::Tone(kind));
+                if self.original_surface.is_none() {
+                    self.original_surface = Some(self.surface.clone_fresh());
+                }
+                apply_tone_pixels(&mut self.surface.pixels, kind);
+                self.surface.mark_dirty();
+            }
+        }
+    }
+
+    pub(crate) fn set_shade(&mut self, shade: Option<ShadeLevel>) {
+        match shade {
+            None => {
+                self.shade = None;
+                self.shade_first = false;
+                self.filter_ops.clear();
+                if let Some(orig) = self.original_surface.take() {
+                    self.surface = orig;
+                    if let Some(tone) = self.tone {
+                        self.set_tone(Some(tone));
+                    }
+                }
+            }
+            Some(level) => {
+                if self.shade.is_none() && self.tone.is_some() {
+                    self.shade_first = false;
+                }
+                self.shade = Some(level);
+                push_filter_op(&mut self.filter_ops, FilterOp::Shade(level));
+                if self.original_surface.is_none() {
+                    self.original_surface = Some(self.surface.clone_fresh());
+                }
+                let width = self.surface.width as usize;
+                let height = self.surface.height as usize;
+                let stride = self.surface.stride;
+                apply_shade_pixels(
+                    &mut self.surface.pixels,
+                    width,
+                    height,
+                    stride,
+                    level.passes(),
+                );
+                self.surface.mark_dirty();
+            }
+        }
+    }
+
+    fn clear_surface_pixels(&mut self) {
+        self.surface.pixels.fill(0);
+        self.surface.mark_dirty();
+        if let Some(orig) = &mut self.original_surface {
+            orig.pixels.fill(0);
+            orig.mark_dirty();
+        }
+    }
+
+    fn apply_filters(&mut self) {
+        if self.filter_ops.is_empty() && self.tone.is_none() && self.shade.is_none() {
+            if let Some(orig) = self.original_surface.take() {
+                self.surface = orig;
+            }
+            return;
+        }
+        if self.original_surface.is_none() {
+            self.original_surface = Some(self.surface.clone_fresh());
+        }
+        let mut out = self.original_surface.as_ref().unwrap().clone_fresh();
+        apply_filter_sequence(
+            &mut out,
+            &self.filter_ops,
+            self.tone,
+            self.shade,
+            self.shade_first,
+        );
+        self.surface = out;
     }
 
     /// Estimate the next guest timestamp when this `Text` object needs another tick, or `None`
@@ -1496,11 +1613,16 @@ impl Scene {
                 return audio.amplitude(sound.sound_id());
             }
         }
-        if let Some(text) = self.text_in(scope.manager, &qualified) {
-            if text.matches_voice_class(class) {
-                return audio.amplitude(text.sound_id());
+        if let Some(text) = self.objects.values().find_map(|obj| match obj {
+            Object::Text(text)
+                if self.matches(&text.node, &qualified, Some(scope.manager))
+                    && text.matches_voice_class(class) =>
+            {
+                Some(text.as_ref())
             }
-            return 0;
+            _ => None,
+        }) {
+            return audio.amplitude(text.sound_id());
         }
         // Native also falls back to Sound even with a class arg only if target is a Sound with NULL class.
         0
@@ -1555,12 +1677,8 @@ impl Scene {
             &mut self.font_engine,
         );
 
-        let parent_origin = super::node::parent(&canonical_name).map(|p| {
-            let (_, px, py) = self.parent_inheritance(target_manager, p);
-            (px, py)
-        });
-        let Some((x, y)) = self.resolve_position(x_tok, y_tok, surf_w, surf_h, parent_origin)?
-        else {
+        let parent = self.parent_placement(target_manager, &canonical_name);
+        let Some((x, y)) = sprite_position(x_tok, y_tok, surf_w, surf_h, parent, true)? else {
             self.remove_at(target_manager, &canonical_name, audio);
             return Ok(());
         };
@@ -1617,9 +1735,15 @@ impl Scene {
                     restored_voice_playing: false,
                     slot_read_checked: false,
                     slot_header_applied: false,
+                    original_surface: None,
+                    tone: None,
+                    shade: None,
+                    shade_first: false,
+                    filter_ops: Vec::new(),
                 }))
             },
         );
+        self.refresh_spans();
         Ok(())
     }
 
@@ -1732,9 +1856,15 @@ impl Scene {
                     restored_voice_playing: false,
                     slot_read_checked: false,
                     slot_header_applied: false,
+                    original_surface: None,
+                    tone: None,
+                    shade: None,
+                    shade_first: false,
+                    filter_ops: Vec::new(),
                 }))
             },
         );
+        self.refresh_spans();
         // Native `0x40B9C0` automatically binds alias `<text_id>` so `@text001` targets it.
         self.set_alias(
             SceneScope::new(target_manager, None),
@@ -1742,28 +1872,6 @@ impl Scene {
             Some(text_id),
         )?;
         Ok(())
-    }
-
-    fn resolve_position(
-        &self,
-        x_tok: &[u8],
-        y_tok: &[u8],
-        width: i32,
-        height: i32,
-        parent_origin: Option<(i32, i32)>,
-    ) -> Result<Option<(i32, i32)>> {
-        let Some((mut x, mut y)) = sprite_position(x_tok, y_tok, width, height)? else {
-            return Ok(None);
-        };
-        if let Some((px, py)) = parent_origin {
-            if x_tok.starts_with(b"@") {
-                x = px.saturating_add(x);
-            }
-            if y_tok.starts_with(b"@") {
-                y = py.saturating_add(y);
-            }
-        }
-        Ok(Some((x, y)))
     }
 
     /// Notify a `Text` object that its active inline `{...}` worker finished (`0x46BEB0`).
@@ -2002,8 +2110,7 @@ impl Scene {
                         }
                         events.push(TextEvent::ClearTextErase);
                         if text.slots[text.slot_index].page_clear {
-                            text.surface.pixels.fill(0);
-                            text.surface.mark_dirty();
+                            text.clear_surface_pixels();
                             text.revealed_chars = 0;
                             text.last_glyph_pos = (0, 0);
                         }
@@ -2017,14 +2124,15 @@ impl Scene {
                     // 3. Apply per-slot non-glyph header actions once (backlog newline, page clear, interval, wait, voice).
                     if !text.slot_header_applied {
                         text.slot_header_applied = true;
-                        let slot = &text.slots[text.slot_index];
-                        if slot.page_clear && slot.input_wait_kind == 0 {
-                            text.surface.pixels.fill(0);
-                            text.surface.mark_dirty();
+                        if text.slots[text.slot_index].page_clear
+                            && text.slots[text.slot_index].input_wait_kind == 0
+                        {
+                            text.clear_surface_pixels();
                             text.revealed_chars = 0;
                             text.prompt_revealed_chars = 0;
                             text.last_glyph_pos = (0, 0);
                         }
+                        let slot = &text.slots[text.slot_index];
                         if slot.backlog_newline && text.log_enabled {
                             events.push(TextEvent::BacklogNewline);
                         }
@@ -2091,8 +2199,7 @@ impl Scene {
                             }
                             events.push(TextEvent::ClearTextErase);
                             if text.slots[text.slot_index].page_clear {
-                                text.surface.pixels.fill(0);
-                                text.surface.mark_dirty();
+                                text.clear_surface_pixels();
                                 text.revealed_chars = 0;
                                 text.last_glyph_pos = (0, 0);
                             }
@@ -2169,9 +2276,15 @@ impl Scene {
                         let slot = &text.slots[text.slot_index];
                         for ruby in &slot.ruby {
                             blit_glyph(&mut text.surface, ruby.x, ruby.y, &ruby.glyph);
+                            if let Some(orig) = &mut text.original_surface {
+                                blit_glyph(orig, ruby.x, ruby.y, &ruby.glyph);
+                            }
                         }
                         if let Some(glyph) = &slot.glyph {
                             blit_glyph(&mut text.surface, slot.x, slot.y, glyph);
+                            if let Some(orig) = &mut text.original_surface {
+                                blit_glyph(orig, slot.x, slot.y, glyph);
+                            }
                             text.last_glyph_pos = (slot.x.saturating_add(glyph.cell_inc_x), slot.y);
                         }
                         if text.log_enabled {

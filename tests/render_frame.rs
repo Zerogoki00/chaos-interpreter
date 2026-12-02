@@ -857,3 +857,705 @@ fn vulkan_ordered_mask_800x600_matches_cpu_for_add_and_subtract() -> Result<()> 
 
     Ok(())
 }
+
+fn make_labeled_cube_faces(size: usize) -> [Vec<u8>; 6] {
+    let base_colors: [(u8, u8, u8); 6] = [
+        (220, 40, 40),  // 0: Front (red)
+        (40, 200, 40),  // 1: Back (green)
+        (40, 80, 220),  // 2: Right (blue)
+        (220, 200, 40), // 3: Left (yellow)
+        (210, 40, 210), // 4: Top (magenta)
+        (40, 210, 210), // 5: Bottom (cyan)
+    ];
+    base_colors.map(|(r0, g0, b0)| {
+        let mut pixels = vec![0u8; size * size * 4];
+        for y in 0..size {
+            for x in 0..size {
+                let (r, g, b) = if x < 4 || x >= size - 4 || y < 4 || y >= size - 4 {
+                    (120, 120, 120)
+                } else if (12..36).contains(&x) && (12..36).contains(&y) {
+                    (255, 255, 255)
+                } else if (size - 36..size - 12).contains(&x) && (12..36).contains(&y) {
+                    (16, 16, 16)
+                } else if (12..64).contains(&x) && (size - 32..size - 12).contains(&y) {
+                    (255, 140, 0)
+                } else if (x as isize - (size / 2) as isize).abs() < 2
+                    || (y as isize - (size / 2) as isize).abs() < 2
+                {
+                    (
+                        r0.saturating_add(40),
+                        g0.saturating_add(40),
+                        b0.saturating_add(40),
+                    )
+                } else {
+                    (r0, g0, b0)
+                };
+                let off = (y * size + x) * 4;
+                pixels[off..off + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        pixels
+    })
+}
+
+fn cube_spec<'a>(
+    faces: &'a [Vec<u8>; 6],
+    keys: [SurfaceKey; 6],
+    size: u32,
+    pos: [i32; 3],
+    rot_deg: [f64; 3],
+    fov_deg: u32,
+) -> nss_emulator::render::CubeSpec<'a> {
+    use nss_emulator::render::{CubeFace, CubeSpec};
+    let stride = size as usize * 4;
+    CubeSpec {
+        faces: std::array::from_fn(|i| CubeFace {
+            pixels: &faces[i],
+            size,
+            stride,
+            key: Some(keys[i]),
+        }),
+        pos,
+        rot_deg,
+        scale: [1000, 1000, 1000],
+        fov_deg,
+    }
+}
+
+#[test]
+fn cpu_cube_renders_all_six_faces_watertight_with_expected_orientations() -> Result<()> {
+    use nss_emulator::render::render_cube_cpu;
+
+    let size = 128usize;
+    let faces = make_labeled_cube_faces(size);
+    let keys = std::array::from_fn(|_| SurfaceKey {
+        id: SurfaceId::next(),
+        revision: 1,
+    });
+    let mut frame = vec![0u8; FRAME_BYTES];
+
+    // Check every principal face orientation reaches screen center (400, 300) and leaves
+    // zero transparent/clear cracks anywhere across all 800x600 pixels.
+    // Note center crosshair adds +40 to base RGB.
+    let cases = [
+        ([0.0, 0.0, 0.0], (255, 80, 80), "front"),
+        ([0.0, 180.0, 0.0], (80, 240, 80), "back"),
+        ([0.0, -90.0, 0.0], (80, 120, 255), "right"),
+        ([0.0, 90.0, 0.0], (255, 240, 80), "left"),
+        ([90.0, 0.0, 0.0], (250, 80, 250), "top"),
+        ([-90.0, 0.0, 0.0], (80, 250, 250), "bottom"),
+    ];
+    for (rot, (er, eg, eb), name) in cases {
+        let spec = cube_spec(&faces, keys, size as u32, [0, 0, 0], rot, 60);
+        render_cube_cpu(&spec, &mut frame);
+        let center = pixel(&frame, 400, 300).to_le_bytes();
+        assert!(
+            center[2].abs_diff(er) <= 2
+                && center[1].abs_diff(eg) <= 2
+                && center[0].abs_diff(eb) <= 2,
+            "cube {name} center RGB {:?} != expected ({er},{eg},{eb})",
+            (center[2], center[1], center[0])
+        );
+        // Every pixel inside the closed cube must be opaque and non-black.
+        let black_pixels = frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+            .count();
+        assert_eq!(
+            black_pixels, 0,
+            "cube {name} had {black_pixels} crack pixels"
+        );
+    }
+
+    // Also verify FOV 90 (shows 3 walls at once: yellow left, red front, blue right) is watertight.
+    let spec_fov90 = cube_spec(&faces, keys, size as u32, [0, 0, 0], [0.0, 0.0, 0.0], 90);
+    render_cube_cpu(&spec_fov90, &mut frame);
+    let left_wall = pixel(&frame, 40, 300).to_le_bytes();
+    let mid_wall = pixel(&frame, 400, 300).to_le_bytes();
+    let right_wall = pixel(&frame, 760, 300).to_le_bytes();
+    assert!(
+        left_wall[2] > 200 && left_wall[1] > 180 && left_wall[0] < 90,
+        "expected yellow left wall"
+    );
+    assert!(
+        mid_wall[2] > 200 && mid_wall[1] < 100 && mid_wall[0] < 100,
+        "expected red front wall"
+    );
+    assert!(
+        right_wall[0] > 200 && right_wall[2] < 100,
+        "expected blue right wall"
+    );
+    assert_eq!(
+        frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+            .count(),
+        0,
+        "FOV 90 cube must have zero seam cracks"
+    );
+    Ok(())
+}
+
+#[test]
+fn cpu_quad_spans_lens_map_and_bilinear_smoothing_edge_cases() -> Result<()> {
+    use nss_emulator::render::{
+        apply_wave_offsets, build_quad_spans, build_triangle_spans, CameraParams, LensMap,
+        QuadCornersMode, QuadTransform, SpanSource,
+    };
+
+    // 1. Default quad (`0x470A40`) vs explicit `SetVertex` (`0x470B20`) height & 2x zoom spans.
+    let default_2x = build_quad_spans(&QuadTransform {
+        width: 64,
+        height: 64,
+        pivot: (32, 32),
+        corners_mode: QuadCornersMode::Default,
+        pos: (50, 50),
+        z_offset: 0,
+        scale: [2000, 2000],
+        rot_deg: [0.0, 0.0, 0.0],
+        uv_rect: (0, 0, 63, 63),
+        camera: None,
+    });
+    assert_eq!(default_2x.min_y, 18);
+    assert_eq!(default_2x.rows.len(), 127); // 18..=144 inclusive via bottom horizontal edge!
+    assert_eq!(
+        (default_2x.rows[0].x_left, default_2x.rows[0].x_right),
+        (18, 146)
+    );
+    assert_eq!(default_2x.rows[0].du_dx, 32_256); // (63 << 16) / 128
+
+    let custom_piv = build_quad_spans(&QuadTransform {
+        width: 64,
+        height: 64,
+        pivot: (0, 0),
+        corners_mode: QuadCornersMode::Vertex,
+        pos: (140, 300),
+        z_offset: 0,
+        scale: [1000, 1000],
+        rot_deg: [0.0, 0.0, 45.0],
+        uv_rect: (0, 0, 63, 63),
+        camera: None,
+    });
+    // At Z=45°, the apex at (140, 300) has zero width (`x_left == x_right`), so the first
+    // non-empty span starts at y = 301 (verified bit-exact against Wine x86).
+    assert_eq!(custom_piv.min_y, 301);
+    assert!(!custom_piv.rows.is_empty());
+
+    // 2. Camera perspective & wave offsets & triangle shard spans.
+    let mut cam_spans = build_quad_spans(&QuadTransform {
+        width: 64,
+        height: 64,
+        pivot: (32, 32),
+        corners_mode: QuadCornersMode::Default,
+        pos: (368, 268),
+        z_offset: 200,
+        scale: [1000, 1000],
+        rot_deg: [15.0, 25.0, 10.0],
+        uv_rect: (0, 0, 63, 63),
+        camera: Some(CameraParams {
+            x: 10,
+            y: -5,
+            z: 1000,
+            rot_deg: [5.0, -5.0, 0.0],
+        }),
+    });
+    assert!(!cam_spans.rows.is_empty());
+    let orig_left = cam_spans.rows[0].x_left;
+    let first_v = (cam_spans.rows[0].v0 >> 16).clamp(0, 63) as usize;
+    let mut wave = [0i16; 64];
+    wave[first_v] = 12;
+    apply_wave_offsets(&mut cam_spans, &wave);
+    assert_eq!(cam_spans.rows[0].x_left, orig_left + 12);
+
+    let tri = build_triangle_spans(
+        [[0.0, 0.0], [40.0, 0.0], [20.0, -40.0]],
+        [[0, 0], [39, 0], [20, 39]],
+        (0, 0),
+        (100, 100),
+        [1000, 1000],
+        [0.0, 0.0, 20.0],
+        None,
+        40,
+    );
+    assert!(!tri.rows.is_empty());
+
+    // 3. LensMap pass-through outside radius and non-zero warp inside circle.
+    let lens = LensMap::build(200, 1.0, 1.0);
+    assert!(lens.sample_entry(0, 0).is_none());
+    assert!(lens.sample_entry(199, 199).is_none());
+    let inner = lens.sample_entry(85, 85).expect("inside lens circle");
+    assert!(inner.0 != 0 || inner.1 != 0);
+
+    // 4. Bilinear smoothing `+4` alpha bump & `0xFF00FF00` fast copy (paired) vs odd tail.
+    let mut pat = vec![0u8; 4 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let off = (y * 4 + x) * 4;
+            pat[off..off + 4].copy_from_slice(&[18, 0, 18, 255]);
+        }
+    }
+    let src = SpanSource::Bgra {
+        pixels: &pat,
+        width: 4,
+        height: 4,
+        stride: 16,
+        key: None,
+    };
+    let spans = build_quad_spans(&QuadTransform {
+        width: 4,
+        height: 4,
+        pivot: (0, 0),
+        corners_mode: QuadCornersMode::Vertex,
+        pos: (10, 10),
+        z_offset: 0,
+        scale: [2000, 2000],
+        rot_deg: [0.0, 0.0, 0.0],
+        uv_rect: (0, 0, 3, 3),
+        camera: None,
+    });
+    let mut l = layer(
+        Surface::Spans {
+            source: src,
+            spans: &spans.rows,
+            min_y: spans.min_y,
+        },
+        rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+    );
+    l.has_alpha = true;
+    l.smoothing = true;
+    let mut frame = vec![0u8; FRAME_BYTES];
+    compose_cpu(0xff102030, &[l], &mut frame)?;
+    // `((18 * 255) >> 8) = 17`, `((17 * 255) >> 8) = 16`; paired pixels hit `bumped_a == 255`
+    // fast-copy and preserve B == R == 16 with zero bleed from the asymmetric `#102030` backdrop.
+    let p = pixel(&frame, 10, 10).to_le_bytes();
+    assert_eq!((p[0], p[1], p[2]), (16, 0, 16));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan 1.1 compute device"]
+fn vulkan_and_cpu_render_3d_cubes_with_all_orientations_fov_movecube_and_effects() -> Result<()> {
+    let mut gpu = Vulkan::new()?;
+    assert!(
+        gpu.has_graphics_cube_pass(),
+        "expected Vulkan 1.1 graphics cube pass to be active on graphics+compute device"
+    );
+
+    let size = 128usize;
+    let faces = make_labeled_cube_faces(size);
+    let keys = std::array::from_fn(|_| SurfaceKey {
+        id: SurfaceId::next(),
+        revision: 1,
+    });
+    let mask_px = fill_bgra(
+        FRAME_WIDTH as usize,
+        FRAME_HEIGHT as usize,
+        FRAME_WIDTH as usize * 4,
+        55,
+    );
+    let mask_surf = Surface::Bgra {
+        pixels: &mask_px,
+        width: FRAME_WIDTH,
+        height: FRAME_HEIGHT,
+        stride: FRAME_WIDTH as usize * 4,
+        key: Some(SurfaceKey {
+            id: SurfaceId::next(),
+            revision: 1,
+        }),
+    };
+
+    let cases: [([i32; 3], [f64; 3], u32, &str); 7] = [
+        ([0, 0, 0], [0.0, 0.0, 0.0], 60, "default FOV60"),
+        ([0, 0, 0], [0.0, 90.0, 0.0], 60, "RotY=+90"),
+        ([0, 0, 0], [0.0, -60.0, 0.0], 60, "RotY=-60"),
+        ([0, 0, 0], [45.0, 0.0, 0.0], 60, "RotX=+45"),
+        ([0, 0, 0], [20.0, 35.0, 30.0], 60, "Rot(20,35,30)"),
+        ([0, 0, 0], [0.0, 0.0, 0.0], 90, "FOV90"),
+        ([150, -80, 100], [0.0, 0.0, 0.0], 45, "FOV45+MoveCube"),
+    ];
+    let mut cpu_buf = vec![0u8; FRAME_BYTES];
+
+    for (pos, rot, fov, label) in cases {
+        let spec = cube_spec(&faces, keys, size as u32, pos, rot, fov);
+        let cube_layer = layer(Surface::Cube(spec), rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT));
+        compose_cpu(0xff102030, &[cube_layer], &mut cpu_buf)?;
+        let gpu_buf = gpu.compose(0xff102030, &[cube_layer])?;
+        let max_diff = cpu_buf
+            .iter()
+            .zip(gpu_buf)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "cube {label}: CPU vs Vulkan graphics max diff = {max_diff} (expected <= 1)"
+        );
+    }
+
+    // Also verify cube composited with partial opacity, Mask, Transition, and window clip!
+    let spec = cube_spec(&faces, keys, size as u32, [0, 0, 0], [20.0, 35.0, 30.0], 60);
+    let mut faded = layer(Surface::Cube(spec), rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT));
+    faded.opacity = 160;
+    faded.clip = Some(rect(80, 60, 640, 480));
+    faded.mask = Some(Mask {
+        surface: mask_surf,
+        destination: rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+    });
+    faded.transition = Some(Transition::new(mask_surf, 0, 255, 128, 60, true));
+    let bg = layer(
+        Surface::Solid(0xff334455),
+        rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+    );
+    compose_cpu(0xff000000, &[bg, faded], &mut cpu_buf)?;
+    let gpu_buf = gpu.compose(0xff000000, &[bg, faded])?;
+    let max_diff = cpu_buf
+        .iter()
+        .zip(gpu_buf)
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "masked/faded/clipped cube: CPU vs Vulkan max diff = {max_diff} (expected <= 1)"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan 1.1 compute device"]
+fn vulkan_matches_cpu_for_smoothing_subrect_spans_rotate_camera_wave_split_and_lens() -> Result<()>
+{
+    use nss_emulator::render::{
+        apply_wave_offsets, build_quad_spans, build_triangle_spans, CameraParams, LensMap,
+        QuadCornersMode, QuadTransform, SpanSource,
+    };
+
+    let mut gpu = Vulkan::new()?;
+    let w = 64usize;
+    let h = 64usize;
+    let pat = fill_bgra(w, h, w * 4, 29);
+    let mut alpha_pat = pat.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 4 + 3;
+            alpha_pat[off] = if x < 8 || y < 8 || x >= w - 8 || y >= h - 8 {
+                0
+            } else if x < 24 {
+                96
+            } else if x < 44 {
+                180
+            } else {
+                255
+            };
+        }
+    }
+    let pat_key = SurfaceKey {
+        id: SurfaceId::next(),
+        revision: 1,
+    };
+    let alpha_key = SurfaceKey {
+        id: SurfaceId::next(),
+        revision: 1,
+    };
+    let pat_surf = Surface::Bgra {
+        pixels: &pat,
+        width: w as u32,
+        height: h as u32,
+        stride: w * 4,
+        key: Some(pat_key),
+    };
+    let sub_surf = Surface::SubRect {
+        pixels: &alpha_pat,
+        width: w as u32,
+        height: h as u32,
+        stride: w * 4,
+        src_x: 10,
+        src_y: 8,
+        src_width: 44,
+        src_height: 48,
+        key: Some(alpha_key),
+    };
+    let pat_span_src = SpanSource::Bgra {
+        pixels: &pat,
+        width: w as u32,
+        height: h as u32,
+        stride: w * 4,
+        key: Some(pat_key),
+    };
+    let alpha_span_src = SpanSource::Bgra {
+        pixels: &alpha_pat,
+        width: w as u32,
+        height: h as u32,
+        stride: w * 4,
+        key: Some(alpha_key),
+    };
+
+    // 1. Bilinear smoothing on Bgra + SubRect + Add/Sub bypass + 1:1 bypass + odd width.
+    let mut sm_bgra = layer(pat_surf, rect(20, 20, 129, 127));
+    sm_bgra.smoothing = true;
+    let mut sm_sub = layer(sub_surf, rect(180, 20, 99, 97));
+    sm_sub.smoothing = true;
+    sm_sub.has_alpha = true;
+    let mut sm_sub_50 = sm_sub;
+    sm_sub_50.destination.x = 320;
+    sm_sub_50.opacity = 128;
+    let mut sm_add_bypass = layer(pat_surf, rect(460, 20, 128, 128));
+    sm_add_bypass.smoothing = true;
+    sm_add_bypass.mode = BlendMode::Add;
+    let mut sm_1to1 = layer(pat_surf, rect(620, 20, 64, 64));
+    sm_1to1.smoothing = true;
+    assert_gpu_matches_cpu(
+        &mut gpu,
+        0xff102030,
+        &[sm_bgra, sm_sub, sm_sub_50, sm_add_bypass, sm_1to1],
+        "rect bilinear smoothing + SubRect + Add bypass",
+    )?;
+
+    // 2. 3-axis Rotate spans (Z/X/Y/flip/SetVertex) + Camera + Wave + Split + Spans smoothing.
+    let rot_z = build_quad_spans(&QuadTransform {
+        width: 64,
+        height: 64,
+        pivot: (32, 32),
+        corners_mode: QuadCornersMode::Default,
+        pos: (80, 200),
+        z_offset: 0,
+        scale: [1500, 1500],
+        rot_deg: [20.0, 35.0, 40.0],
+        uv_rect: (0, 0, 63, 63),
+        camera: None,
+    });
+    let mut rot_cam_wave = build_quad_spans(&QuadTransform {
+        width: 64,
+        height: 64,
+        pivot: (0, 0),
+        corners_mode: QuadCornersMode::Vertex,
+        pos: (280, 200),
+        z_offset: 120,
+        scale: [1200, 1200],
+        rot_deg: [15.0, -30.0, 25.0],
+        uv_rect: (0, 0, 63, 63),
+        camera: Some(CameraParams {
+            x: 10,
+            y: -15,
+            z: 1000,
+            rot_deg: [5.0, 10.0, 0.0],
+        }),
+    });
+    let mut wave_offsets = [0i16; 64];
+    for (y, slot) in wave_offsets.iter_mut().enumerate() {
+        *slot = (((y as f64) * 0.2).sin() * 14.0) as i16;
+    }
+    apply_wave_offsets(&mut rot_cam_wave, &wave_offsets);
+    let tri_split = build_triangle_spans(
+        [[-20.0, 20.0], [30.0, 15.0], [5.0, -25.0]],
+        [[0, 0], [63, 0], [32, 63]],
+        (0, 0),
+        (520, 280),
+        [1000, 1000],
+        [30.0, 45.0, 60.0],
+        None,
+        64,
+    );
+    let mut l_rot_z = layer(
+        Surface::Spans {
+            source: alpha_span_src,
+            spans: &rot_z.rows,
+            min_y: rot_z.min_y,
+        },
+        rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+    );
+    l_rot_z.has_alpha = true;
+    l_rot_z.smoothing = true;
+    let mut l_wave = layer(
+        Surface::Spans {
+            source: pat_span_src,
+            spans: &rot_cam_wave.rows,
+            min_y: rot_cam_wave.min_y,
+        },
+        rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+    );
+    l_wave.opacity = 200;
+    let l_tri = layer(
+        Surface::Spans {
+            source: pat_span_src,
+            spans: &tri_split.rows,
+            min_y: tri_split.min_y,
+        },
+        rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+    );
+    assert_gpu_matches_cpu(
+        &mut gpu,
+        0xff182838,
+        &[l_rot_z, l_wave, l_tri],
+        "3-axis Rotate + Camera + Wave + Split + Spans smoothing",
+    )?;
+
+    // 3. Spherical Lens effect over multi-layer scene + overlay drawn on top of Lens,
+    //    plus shipped negative-origin `(-200, -300, 1200, 1200)` and zoomed `1.5x` Lens parity.
+    let lens = LensMap::build(180, 1.2, 1.0);
+    let bg_pat = layer(pat_surf, rect(150, 120, 500, 360));
+    let lens_layer = layer(
+        Surface::Lens {
+            map: &lens,
+            origin: (310, 210),
+        },
+        rect(310, 210, 180, 180),
+    );
+    let top_overlay = layer(Surface::Solid(0x80ff4020), rect(350, 250, 100, 100));
+    let mut top_alpha = top_overlay;
+    top_alpha.has_alpha = true;
+    assert_gpu_matches_cpu(
+        &mut gpu,
+        0xff102030,
+        &[bg_pat, lens_layer, top_alpha],
+        "Lens effect + overlay",
+    )?;
+
+    let zoomed_lens = layer(
+        Surface::Lens {
+            map: &lens,
+            origin: (310, 210),
+        },
+        rect(265, 165, 270, 269),
+    );
+    assert_gpu_matches_cpu(
+        &mut gpu,
+        0xff102030,
+        &[bg_pat, zoomed_lens],
+        "Zoomed Lens GPU == CPU parity",
+    )?;
+
+    let neg_lens_map = LensMap::build(1200, 1.0, 1.0);
+    let neg_lens_layer = layer(
+        Surface::Lens {
+            map: &neg_lens_map,
+            origin: (-200, -300),
+        },
+        rect(-200, -300, 1200, 1200),
+    );
+    assert_gpu_matches_cpu(
+        &mut gpu,
+        0xff102030,
+        &[bg_pat, neg_lens_layer],
+        "Shipped negative-origin Lens GPU == CPU parity",
+    )?;
+
+    // Confirm lens actually warped pixels inside the circle compared to without lens.
+    let mut without_lens = vec![0u8; FRAME_BYTES];
+    let mut with_lens = vec![0u8; FRAME_BYTES];
+    compose_cpu(0xff102030, &[bg_pat], &mut without_lens)?;
+    compose_cpu(0xff102030, &[bg_pat, lens_layer], &mut with_lens)?;
+    assert_ne!(
+        pixel(&without_lens, 360, 260),
+        pixel(&with_lens, 360, 260),
+        "lens interior must warp background"
+    );
+    assert_eq!(
+        pixel(&without_lens, 310, 210),
+        pixel(&with_lens, 310, 210),
+        "lens corner outside radius must pass through unchanged"
+    );
+    Ok(())
+}
+
+#[test]
+fn vulkan_cube_pass_eviction_stress_and_compute_only_fallback() -> Result<()> {
+    use nss_emulator::render::{CubeFace, CubeSpec};
+
+    let mut gpu = Vulkan::new()?;
+    let size = 32u32;
+    let stride = (size * 4) as usize;
+    let make_face = |seed: u8| -> Vec<u8> {
+        let mut buf = vec![0u8; (size * size * 4) as usize];
+        for y in 0..size {
+            for x in 0..size {
+                let off = ((y * size + x) * 4) as usize;
+                buf[off] = seed.wrapping_add((x * 7) as u8);
+                buf[off + 1] = seed.wrapping_add((y * 7) as u8);
+                buf[off + 2] = seed.wrapping_mul(3).wrapping_add(((x ^ y) * 5) as u8);
+                buf[off + 3] = 255;
+            }
+        }
+        buf
+    };
+
+    // 1. Eviction stress: 5 consecutive frames with 6 brand-new cached face keys each (30 > 18)
+    //    plus an ephemeral cube in the same frame must never hit VK_ERROR_OUT_OF_POOL_MEMORY.
+    let eph_faces_data: [Vec<u8>; 6] = std::array::from_fn(|i| make_face(200 + i as u8));
+    for round in 0..5u8 {
+        let cached_data: [Vec<u8>; 6] =
+            std::array::from_fn(|i| make_face(round.wrapping_mul(20) + i as u8));
+        let cached_keys: [SurfaceKey; 6] = std::array::from_fn(|_| SurfaceKey {
+            id: SurfaceId::next(),
+            revision: 1,
+        });
+        let cached_spec = CubeSpec {
+            faces: std::array::from_fn(|i| CubeFace {
+                pixels: &cached_data[i],
+                size,
+                stride,
+                key: Some(cached_keys[i]),
+            }),
+            pos: [0, 0, 0],
+            rot_deg: [10.0 * f64::from(round), 25.0 * f64::from(round), 0.0],
+            scale: [1000, 1000, 1000],
+            fov_deg: 60,
+        };
+        let eph_spec = CubeSpec {
+            faces: std::array::from_fn(|i| CubeFace {
+                pixels: &eph_faces_data[i],
+                size,
+                stride,
+                key: None,
+            }),
+            pos: [0, 0, 0],
+            rot_deg: [0.0, 45.0, 0.0],
+            scale: [1000, 1000, 1000],
+            fov_deg: 60,
+        };
+        let mut l1 = layer(
+            Surface::Cube(cached_spec),
+            rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+        );
+        l1.opacity = 255;
+        let mut l2 = layer(
+            Surface::Cube(eph_spec),
+            rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+        );
+        l2.opacity = 128;
+        let out = gpu.compose(0xff000000, &[l1, l2])?;
+        assert_eq!(out.len(), FRAME_BYTES);
+    }
+
+    // 2. Compute-only fallback (`cube_pass == None`): Vulkan must fall back to `render_cube_cpu`
+    //    and match `compose_cpu` bit-for-bit!
+    gpu.disable_cube_pass();
+    assert!(!gpu.has_graphics_cube_pass());
+    let fallback_spec = CubeSpec {
+        faces: std::array::from_fn(|i| CubeFace {
+            pixels: &eph_faces_data[i],
+            size,
+            stride,
+            key: None,
+        }),
+        pos: [40, -25, 120],
+        rot_deg: [15.0, 35.0, -10.0],
+        scale: [1000, 1000, 1000],
+        fov_deg: 70,
+    };
+    let cube_layer = layer(
+        Surface::Cube(fallback_spec),
+        rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+    );
+    assert_gpu_matches_cpu(
+        &mut gpu,
+        0xff000000,
+        &[cube_layer],
+        "Vulkan compute-only cube CPU fallback",
+    )?;
+    Ok(())
+}

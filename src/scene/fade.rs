@@ -3,7 +3,7 @@ use super::{
     time::{Ease, Tween},
     Node, Scene, SceneScope,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 
 /// Bound Fade operands. Only the target uses the NSS string reader.
 #[derive(Debug, PartialEq)]
@@ -27,7 +27,17 @@ impl FadeArgs {
 }
 
 impl Scene {
+    #[cfg(test)]
     pub(crate) fn fade(&mut self, scope: SceneScope<'_>, args: &FadeArgs) -> Result<()> {
+        self.fade_with_vars(scope, args, &|_| None)
+    }
+
+    pub(crate) fn fade_with_vars(
+        &mut self,
+        scope: SceneScope<'_>,
+        args: &FadeArgs,
+        resolve_var: &dyn Fn(&[u8]) -> Option<f64>,
+    ) -> Result<()> {
         if args.target.is_empty() {
             return Ok(());
         }
@@ -37,7 +47,7 @@ impl Scene {
                 .context("missing Fade argument 2")?,
         );
         let ids: Vec<_> = self
-            .selected(scope.manager, &args.target)
+            .selected_recursive(scope.manager, &args.target)
             .into_iter()
             .filter(|&id| self.node(id).is_some_and(Node::drawable))
             .collect();
@@ -48,11 +58,16 @@ impl Scene {
         let ease = Ease::parse(args.ease.as_deref().unwrap_or_default());
         let token = args.opacity.as_deref().context("missing Fade argument 3")?;
         let relative = token.strip_prefix(b"@");
-        ensure!(
-            !matches!(relative.and_then(|s| s.first()), Some(b'$' | b'#')),
-            "relative Fade variable lookup is pending"
-        );
-        let value = decimal(relative.unwrap_or(token));
+        let value = match relative {
+            Some(rest) if matches!(rest.first(), Some(b'$' | b'#')) => {
+                let Some(v) = resolve_var(rest) else {
+                    return Ok(());
+                };
+                v as i32
+            }
+            Some(rest) => decimal(rest),
+            None => decimal(token),
+        };
         for id in ids {
             let node = self.node_mut(id).unwrap();
             let level = if relative.is_some() {

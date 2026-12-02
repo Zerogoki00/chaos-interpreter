@@ -1,3 +1,4 @@
+mod cube;
 mod device;
 mod frame;
 mod pool;
@@ -7,6 +8,7 @@ pub use pool::UploadStats;
 use super::{frame::visible_draws, Layer, SpritePixel, FRAME_BYTES};
 use anyhow::{ensure, Result};
 use ash::{vk, Device};
+use cube::CubePass;
 use device::{BufferMemory, GpuBuffer, VulkanDevice};
 use frame::{Upload, OUTPUT_BYTES};
 use pool::{SurfacePool, DEFAULT_POOL_MAX_BYTES};
@@ -15,8 +17,9 @@ use std::{io::Cursor, ptr, slice};
 const SPIRV: &[u8] = include_bytes!("../../shaders/sprite_blend.spv");
 const SCENE_SPIRV: &[u8] = include_bytes!("../../shaders/scene.spv");
 const INITIAL_FRAME_DATA_BYTES: u64 = 64 * 1024;
+const PLACEHOLDER_BUFFER_BYTES: u64 = 16;
 
-/// An offscreen Vulkan 1.1 compute queue for whole frames and native blend verification.
+/// An offscreen Vulkan 1.1 compute/graphics queue for whole frames, 3D cubes, and native blends.
 pub struct Vulkan {
     blend_set_layout: vk::DescriptorSetLayout,
     blend_layout: vk::PipelineLayout,
@@ -30,10 +33,13 @@ pub struct Vulkan {
     commands: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
-    // Buffers and pool drop before `device` so all child handles are freed on a live vk::Device.
+    // Buffers, passes, and pool drop before `device` so all child handles are freed on a live vk::Device.
+    cube_pass: Option<CubePass>,
     pool: SurfacePool,
     output_buffer: GpuBuffer,
     frame_data: GpuBuffer,
+    cube_targets: GpuBuffer,
+    lens_snapshot: GpuBuffer,
     readback_buffer: GpuBuffer,
     device: VulkanDevice,
 }
@@ -71,6 +77,23 @@ impl Vulkan {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             BufferMemory::Upload,
         )?;
+        let cube_targets = GpuBuffer::new(
+            &device,
+            PLACEHOLDER_BUFFER_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMemory::DeviceLocal,
+        )?;
+        let lens_snapshot = GpuBuffer::new(
+            &device,
+            PLACEHOLDER_BUFFER_BYTES,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            BufferMemory::DeviceLocal,
+        )?;
+        let cube_pass = if device.has_graphics {
+            Some(CubePass::new(&device)?)
+        } else {
+            None
+        };
         let pool = SurfacePool::new(&device, max_bytes)?;
         let mut gpu = Self {
             blend_set_layout: vk::DescriptorSetLayout::null(),
@@ -85,9 +108,12 @@ impl Vulkan {
             commands: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
+            cube_pass,
             pool,
             output_buffer,
             frame_data,
+            cube_targets,
+            lens_snapshot,
             readback_buffer,
             device,
         };
@@ -117,7 +143,7 @@ impl Vulkan {
             )?;
             self.pipeline = create_pipeline(device, self.blend_layout, SPIRV)?;
 
-            let scene_bindings = [0u32, 1, 2].map(|binding| {
+            let scene_bindings = [0u32, 1, 2, 3, 4].map(|binding| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(binding)
                     .descriptor_type(storage)
@@ -140,7 +166,7 @@ impl Vulkan {
 
             let sizes = [vk::DescriptorPoolSize {
                 ty: storage,
-                descriptor_count: 4,
+                descriptor_count: 6,
             }];
             self.descriptor_pool = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -159,6 +185,8 @@ impl Vulkan {
             self.bind_scene_buffer(0, self.output_buffer.handle, self.output_buffer.size);
             self.bind_scene_buffer(1, self.frame_data.handle, self.frame_data.size);
             self.bind_scene_buffer(2, self.pool.buffer_handle(), self.pool.buffer_size());
+            self.bind_scene_buffer(3, self.cube_targets.handle, self.cube_targets.size);
+            self.bind_scene_buffer(4, self.lens_snapshot.handle, self.lens_snapshot.size);
 
             self.commands = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(self.device.queue_family),
@@ -195,6 +223,16 @@ impl Vulkan {
 
     pub fn device_name(&self) -> &str {
         &self.device.name
+    }
+
+    pub fn has_graphics_cube_pass(&self) -> bool {
+        self.cube_pass.is_some()
+    }
+
+    /// Disable the Vulkan 1.1 graphics cube pass so subsequent `compose` calls exercise the
+    /// compute-only CPU cube fallback path (`render_cube_cpu` → `scene.comp`).
+    pub fn disable_cube_pass(&mut self) {
+        self.cube_pass = None;
     }
 
     pub fn upload_stats(&self) -> UploadStats {
@@ -309,7 +347,8 @@ impl Vulkan {
         frame_index: u64,
         had_resident: bool,
     ) -> Result<()> {
-        let upload = Upload::new(draws, limit, &mut self.pool, frame_index)?;
+        let use_gpu_cube = self.cube_pass.is_some();
+        let upload = Upload::new(draws, limit, &mut self.pool, frame_index, use_gpu_cube)?;
         if self.frame_data.size < upload.frame_data_bytes {
             let capacity = upload
                 .frame_data_bytes
@@ -327,6 +366,40 @@ impl Vulkan {
             upload.write(clear, self.frame_data.mapped);
             self.frame_data.flush()?;
         }
+        if self.cube_pass.is_some() && !upload.cubes.is_empty() {
+            let needed = (upload.cubes.len() as u64) * (FRAME_BYTES as u64);
+            ensure!(
+                needed <= u64::from(limit),
+                "cube targets exceed storage buffer limit"
+            );
+            if self.cube_targets.size < needed {
+                self.cube_targets = GpuBuffer::new(
+                    &self.device,
+                    needed,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                    BufferMemory::DeviceLocal,
+                )?;
+                self.bind_scene_buffer(3, self.cube_targets.handle, self.cube_targets.size);
+            }
+        }
+        let prepared_cubes = if let Some(cube_pass) = self.cube_pass.as_mut() {
+            if !upload.cubes.is_empty() {
+                Some(cube_pass.prepare(&self.device, &upload.cubes, frame_index)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if upload.has_lens && self.lens_snapshot.size < FRAME_BYTES as u64 {
+            self.lens_snapshot = GpuBuffer::new(
+                &self.device,
+                FRAME_BYTES as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                BufferMemory::DeviceLocal,
+            )?;
+            self.bind_scene_buffer(4, self.lens_snapshot.handle, self.lens_snapshot.size);
+        }
         let transfer = self
             .pool
             .prepare_gpu(&self.device, &upload.pool_copies, had_resident)?;
@@ -335,11 +408,17 @@ impl Vulkan {
         }
         let pool_buffer = self.pool.buffer_handle();
         let output_buffer = self.output_buffer.handle;
+        let cube_targets_buffer = self.cube_targets.handle;
+        let lens_snapshot_buffer = self.lens_snapshot.handle;
         let readback_buffer = self.readback_buffer.handle;
         let scene_pipeline = self.scene_pipeline;
         let scene_layout = self.scene_layout;
         let scene_set = self.scene_set;
+        let cube_pass_ref = self.cube_pass.as_ref();
         self.submit_and_wait(|device, cmd| unsafe {
+            if let (Some(cube_pass), Some(prepared)) = (cube_pass_ref, prepared_cubes.as_ref()) {
+                cube_pass.record(cmd, prepared, cube_targets_buffer);
+            }
             if let Some((old_buffer, old_bytes)) = transfer.resize_copy {
                 device.cmd_copy_buffer(
                     cmd,
@@ -397,7 +476,13 @@ impl Vulkan {
                 &[scene_set],
                 &[],
             );
-            upload.dispatch(device, cmd, scene_layout);
+            upload.dispatch(
+                device,
+                cmd,
+                scene_layout,
+                output_buffer,
+                lens_snapshot_buffer,
+            );
             let copy_barrier = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
@@ -433,7 +518,8 @@ impl Vulkan {
                 &[],
             );
         })?;
-        // Retired pool buffer (if resized) is safe to free once the fence has signaled.
+        // Retired pool buffer and cube face handles are safe to free once the fence has signaled.
+        drop(prepared_cubes);
         drop(transfer);
         unsafe {
             self.readback_buffer.invalidate()?;

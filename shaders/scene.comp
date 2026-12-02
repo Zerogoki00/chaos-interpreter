@@ -5,7 +5,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 const uint width = 800u;
 const uint height = 600u;
-const uint recordWords = 21u;
+const uint recordWords = 28u;
 
 layout(std430, set = 0, binding = 0) buffer Output {
     uint frame[800 * 600];
@@ -22,6 +22,14 @@ layout(std430, set = 0, binding = 2) readonly buffer SurfacePool {
     uint surfacePool[];
 };
 
+layout(std430, set = 0, binding = 3) readonly buffer CubeTargets {
+    uint cubeTargets[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer LensSnapshot {
+    uint lensSnapshot[];
+};
+
 // kind: 0 = pixel-parallel range [first, end),
 //       1 = orderedMask row reduce,
 //       2 = orderedMask row prefix scan,
@@ -36,8 +44,23 @@ uvec4 words4(uint p) {
     return uvec4(data[p], data[p + 1u], data[p + 2u], data[p + 3u]);
 }
 
+// Read one texel from the storage backing `kind` (1 = FrameData, 3 = SurfacePool, 4 = CubeTargets).
+uint readStorageWord(uint kind, uint idx) {
+    if (kind == 1u) {
+        return data[idx];
+    }
+    if (kind == 3u) {
+        return surfacePool[idx];
+    }
+    if (kind == 4u) {
+        return cubeTargets[idx];
+    }
+    return 0u;
+}
+
 // A surface descriptor contains a solid color or image word offset, X/Y map offsets and kind:
-// 0 = solid color, 1 = ephemeral image in FrameData, 2 = absent, 3 = persistent image in SurfacePool.
+// 0 = solid color, 1 = ephemeral image in FrameData, 2 = absent, 3 = persistent image in SurfacePool,
+// 4 = GPU-rendered 800x600 cube target in CubeTargets.
 uint sampleSurface(uvec4 s, uvec2 p) {
     if (s.w == 1u) {
         return data[s.x + data[s.y + p.x] + data[s.z + p.y]];
@@ -45,12 +68,129 @@ uint sampleSurface(uvec4 s, uvec2 p) {
     if (s.w == 3u) {
         return surfacePool[s.x + data[s.y + p.x] + data[s.z + p.y]];
     }
+    if (s.w == 4u) {
+        return cubeTargets[s.x + data[s.y + p.x] + data[s.z + p.y]];
+    }
     return s.x;
 }
 
 uint sampleMask(uvec4 s, uvec2 p) {
     uint color = sampleSurface(s, p);
     return (color >> 24) == 0u ? 0u : color;
+}
+
+uint readTexelOrZero(uvec4 s, uint srcW, uint srcH, int tx, int ty) {
+    if (tx < 0 || ty < 0 || uint(tx) >= srcW || uint(ty) >= srcH) {
+        return 0u;
+    }
+    return readStorageWord(s.w, s.x + uint(ty) * srcW + uint(tx));
+}
+
+uint readTexelClamped(uvec4 s, uint srcW, uint srcH, int tx, int ty) {
+    if (s.w == 0u) {
+        return s.x;
+    }
+    int cx = clamp(tx, 0, int(srcW) - 1);
+    int cy = clamp(ty, 0, int(srcH) - 1);
+    return readStorageWord(s.w, s.x + uint(cy) * srcW + uint(cx));
+}
+
+// Exact native 2x2 integer bilinear texel filter (0x41AFB0 / 0x41EEE0).
+uint sampleBilinearNative(uvec4 s, uint srcW, uint srcH, int u, int v) {
+    if (s.w == 0u) {
+        return s.x;
+    }
+    int x0 = u >> 16;
+    int y0 = v >> 16;
+    int fx = (u >> 8) & 255;
+    int invFx = 255 - fx;
+    int fy = (v >> 8) & 255;
+    int invFy = 255 - fy;
+    ivec4 p00 = unpackBGRA(readTexelOrZero(s, srcW, srcH, x0, y0));
+    ivec4 p10 = unpackBGRA(readTexelOrZero(s, srcW, srcH, x0 + 1, y0));
+    ivec4 p01 = unpackBGRA(readTexelOrZero(s, srcW, srcH, x0, y0 + 1));
+    ivec4 p11 = unpackBGRA(readTexelOrZero(s, srcW, srcH, x0 + 1, y0 + 1));
+    ivec4 top = ((p00 * invFx) >> 8) + ((p10 * fx) >> 8);
+    ivec4 bot = ((p01 * invFx) >> 8) + ((p11 * fx) >> 8);
+    ivec4 res = min(((top * invFy) >> 8) + ((bot * fy) >> 8), ivec4(255));
+    return packBGRA(res);
+}
+
+// Exact native Normal-mode blend after bilinear filtering (0x41B409..0x41B595 & 0x41EEE0).
+uint blendSmoothedNormal(uint src, uint partner, bool paired, uint dst, uint opacity, bool hasAlpha) {
+    if (opacity == 0u) {
+        return dst;
+    }
+    if (opacity == 255u) {
+        if (!hasAlpha) {
+            return src;
+        }
+        uint rawA = src >> 24;
+        if (paired) {
+            uint pA = partner >> 24;
+            if (rawA == 0u && pA == 0u) {
+                return dst;
+            }
+            uint bumpedA = min(rawA + 4u, 255u);
+            uint pBumpedA = min(pA + 4u, 255u);
+            uint bumpedSrc = (src & 0xffffffu) | (bumpedA << 24);
+            if (bumpedA == 255u && pBumpedA == 255u) {
+                return bumpedSrc;
+            }
+            ivec4 s = unpackBGRA(bumpedSrc);
+            ivec4 d = unpackBGRA(dst);
+            return packBGRA(clamp(d + (((s - d) * int(bumpedA)) >> 8), ivec4(0), ivec4(255)));
+        }
+        // Odd tail (0x41B564): no +4 alpha bump and no 0xFB fast copy.
+        ivec4 s = unpackBGRA(src);
+        ivec4 d = unpackBGRA(dst);
+        return packBGRA(clamp(d + (((s - d) * int(rawA)) >> 8), ivec4(0), ivec4(255)));
+    }
+    uint w = hasAlpha ? (((src >> 24) * opacity) >> 8) : opacity;
+    ivec4 s = unpackBGRA(src);
+    ivec4 d = unpackBGRA(dst);
+    return packBGRA(clamp(d + (((s - d) * int(w)) >> 8), ivec4(0), ivec4(255)));
+}
+
+// Sample one warped framebuffer pixel matching 0x4322A0 + 0x432778 (CreateEffect "Lens").
+uint sampleLensPixel(uvec4 lensDesc, uint lensW, uint lensH, int originX, int originY, uvec2 p) {
+    int lx = int(data[lensDesc.y + p.x]);
+    int ly = int(data[lensDesc.z + p.y]);
+    int x0 = max(originX, 0);
+    int xEnd = min(originX + int(lensW), int(width));
+    int y0 = max(originY, 0);
+    int yEnd = min(originY + int(lensH), int(height));
+    int yScreenStart = (y0 <= 0) ? 1 : y0;
+    int lxStart = x0 - originX;
+    int lxEnd = xEnd - originX;
+    int lyStart = y0 - originY;
+    int lyEnd = lyStart + max(yEnd - yScreenStart, 0);
+    if (lx < lxStart || lx >= lxEnd || ly < lyStart || ly >= lyEnd) {
+        return 0u;
+    }
+    int warpX = originX + lx;
+    int warpY = yScreenStart + (ly - lyStart);
+    uint entryIdx = lensDesc.x + (uint(ly) * lensW + uint(lx)) * 2u;
+    uint w0 = readStorageWord(lensDesc.w, entryIdx);
+    uint w1 = readStorageWord(lensDesc.w, entryIdx + 1u);
+    if (w1 == 0xffffffffu) {
+        return lensSnapshot[uint(warpY) * width + uint(warpX)];
+    }
+    int ox = bitfieldExtract(int(w0), 0, 16);
+    int oy = bitfieldExtract(int(w0), 16, 16);
+    int wx0 = int(w1 & 255u);
+    int wx1 = int((w1 >> 8) & 255u);
+    int wy0 = int((w1 >> 16) & 255u);
+    int wy1 = int(w1 >> 24);
+    uint sx = uint(clamp(warpX + ox, 1, int(width) - 1));
+    uint sy = uint(clamp(warpY + oy, 1, int(height) - 1));
+    ivec4 p00 = unpackBGRA(lensSnapshot[(sy - 1u) * width + (sx - 1u)]);
+    ivec4 p10 = unpackBGRA(lensSnapshot[(sy - 1u) * width + sx]);
+    ivec4 p01 = unpackBGRA(lensSnapshot[sy * width + (sx - 1u)]);
+    ivec4 p11 = unpackBGRA(lensSnapshot[sy * width + sx]);
+    ivec4 top = ((p00 * wx0) >> 8) + ((p10 * wx1) >> 8);
+    ivec4 bot = ((p01 * wx0) >> 8) + ((p11 * wx1) >> 8);
+    return packBGRA(min(((top * wy0) >> 8) + ((bot * wy1) >> 8), ivec4(255)));
 }
 
 uint applyEffects(PixelCase pixel, ivec4 weight) {
@@ -98,8 +238,6 @@ void orderedMaskReduce(uint r, uint row) {
         if (white) {
             ivec4 s0 = unpackBGRA(sampleSurface(source, p));
             ivec4 s1 = unpackBGRA(sampleSurface(source, p + uvec2(1u, 0u)));
-            // Combining two deltas always saturating-adds them for both Add and Subtract:
-            // max(max(c - d1, 0) - d2, 0) == max(c - min(d1 + d2, 255), 0).
             if (reset0) {
                 val0 = mode == 2u ? min(val0 + s0, ivec4(255)) : max(val0 - s0, ivec4(0));
             } else {
@@ -225,44 +363,138 @@ void main() {
         if (any(lessThan(screen, bounds.xy)) || any(greaterThanEqual(screen, bounds.zw))) {
             continue;
         }
-        uvec2 p = screen - bounds.xy;
-        uvec2 other = uvec2(p.x ^ 1u, p.y);
-        bool paired = other.x < bounds.z - bounds.x;
         uvec4 source = words4(r + 4u);
         uvec4 mask = words4(r + 8u);
         uvec4 modes = words4(r + 16u);
-        uint src = sampleSurface(source, p);
-        uint neighbor = paired ? sampleSurface(source, other) : 0u;
-        PixelCase pixel = PixelCase(modes.x, modes.y, modes.z, src, neighbor, uint(paired), color, 0u);
+        uint flags = data[r + 20u];
+        bool straight = (flags & 1u) != 0u;
+        bool smoothFlag = (flags & 2u) != 0u;
+        bool useSpans = (flags & 4u) != 0u;
+        bool isLens = (flags & 8u) != 0u;
+
+        uvec2 p = screen - bounds.xy;
+        uint spanLeft = bounds.x;
+        uint spanRight = bounds.z;
+        uint src;
+        uint neighbor;
+        bool paired;
+        bool rowSmooth = false;
+
+        if (isLens) {
+            uint lensW = data[r + 21u];
+            uint lensH = data[r + 22u];
+            int originX = int(data[r + 24u]);
+            int originY = int(data[r + 25u]);
+            uvec2 other = uvec2(p.x ^ 1u, p.y);
+            paired = other.x < bounds.z - bounds.x;
+            src = sampleLensPixel(source, lensW, lensH, originX, originY, p);
+            neighbor = paired ? sampleLensPixel(source, lensW, lensH, originX, originY, other) : 0u;
+        } else if (useSpans) {
+            uint spanBase = data[r + 23u] + p.y * 5u;
+            uint packedX = data[spanBase];
+            int xl = bitfieldExtract(int(packedX), 0, 16);
+            int xr = bitfieldExtract(int(packedX), 16, 16);
+            if (xl >= xr) {
+                continue;
+            }
+            int sl = max(xl, int(bounds.x));
+            int sr = min(xr, int(bounds.z));
+            if (int(screen.x) < sl || int(screen.x) >= sr) {
+                continue;
+            }
+            spanLeft = uint(sl);
+            spanRight = uint(sr);
+            uint pairedX = spanLeft + ((screen.x - spanLeft) ^ 1u);
+            paired = pairedX < spanRight;
+
+            int u0 = int(data[spanBase + 1u]);
+            int v0 = int(data[spanBase + 2u]);
+            int duDx = int(data[spanBase + 3u]);
+            int dvDx = int(data[spanBase + 4u]);
+            uint srcW = data[r + 21u];
+            uint srcH = data[r + 22u];
+            rowSmooth = smoothFlag && source.w != 0u && !(dvDx == 0 && duDx == 65536);
+
+            int step = int(screen.x) - xl;
+            int u = u0 + step * duDx;
+            int v = v0 + step * dvDx;
+            if (rowSmooth) {
+                src = sampleBilinearNative(source, srcW, srcH, u, v);
+                if (paired) {
+                    int pstep = int(pairedX) - xl;
+                    neighbor = sampleBilinearNative(source, srcW, srcH, u0 + pstep * duDx, v0 + pstep * dvDx);
+                } else {
+                    neighbor = 0u;
+                }
+            } else {
+                src = readTexelClamped(source, srcW, srcH, u >> 16, v >> 16);
+                if (paired) {
+                    int pstep = int(pairedX) - xl;
+                    neighbor = readTexelClamped(source, srcW, srcH, (u0 + pstep * duDx) >> 16, (v0 + pstep * dvDx) >> 16);
+                } else {
+                    neighbor = 0u;
+                }
+            }
+        } else if (smoothFlag) {
+            uint pairedX = spanLeft + ((screen.x - spanLeft) ^ 1u);
+            paired = pairedX < spanRight;
+            uint srcW = data[r + 21u];
+            uint srcH = data[r + 22u];
+            int u0 = int(data[r + 27u]);
+            int duDx = int(data[r + 24u]);
+            int v0 = int(data[r + 25u]);
+            int dvDy = int(data[r + 26u]);
+            int v = v0 + int(p.y) * dvDy;
+            int u = u0 + int(p.x) * duDx;
+            rowSmooth = true;
+            src = sampleBilinearNative(source, srcW, srcH, u, v);
+            neighbor = paired
+                ? sampleBilinearNative(source, srcW, srcH, u0 + int(pairedX - bounds.x) * duDx, v)
+                : 0u;
+        } else {
+            uvec2 other = uvec2(p.x ^ 1u, p.y);
+            paired = other.x < bounds.z - bounds.x;
+            src = sampleSurface(source, p);
+            neighbor = paired ? sampleSurface(source, other) : 0u;
+        }
+
         bool hasMask = mask.w != 2u;
+        bool hasTrans = modes.w != 0u;
+        if (rowSmooth && !hasMask && !hasTrans) {
+            color = blendSmoothedNormal(src, neighbor, paired, color, modes.y, modes.z != 0u);
+            continue;
+        }
+
+        uint effectiveAlpha = isLens ? 0u : modes.z;
+        PixelCase pixel = PixelCase(modes.x, modes.y, effectiveAlpha, src, neighbor, uint(paired), color, 0u);
         uint stencil = hasMask ? sampleMask(mask, p) : 0u;
-        bool straight = data[r + 20u] != 0u;
         ivec4 weight;
-        if (modes.w != 0u) {
+        if (hasTrans) {
             uint map = sampleSurface(words4(r + 12u), p);
             uint opacity = (modes.y * data[modes.w + ((map >> 8) & 255u)]) >> 8;
             if (hasMask) {
                 opacity = (opacity * (stencil & 255u)) >> 8;
-            } else if (modes.z != 0u && !paired && straight) {
+            } else if (effectiveAlpha != 0u && !paired && straight) {
                 opacity = 0x30u;
             }
-            uint alpha = modes.z != 0u ? src >> 24 : 255u;
+            uint alpha = effectiveAlpha != 0u ? src >> 24 : 255u;
             weight = ivec4((alpha * opacity) >> 8);
         } else if (hasMask) {
             if (paired) {
-                uint next = sampleMask(mask, other);
+                uint pairedX = spanLeft + ((screen.x - spanLeft) ^ 1u);
+                uint next = sampleMask(mask, uvec2(pairedX - bounds.x, p.y));
                 if (((stencil | next) & 0xffffffu) == 0u) {
                     continue;
                 }
-                if (modes.z == 0u && modes.y == 255u && ((stencil & next) & 0xffffffu) == 0xffffffu) {
+                if (effectiveAlpha == 0u && modes.y == 255u && ((stencil & next) & 0xffffffu) == 0xffffffu) {
                     color = blendPixel(pixel);
                     continue;
                 }
-            } else if (modes.z != 0u && straight) {
-                stencil = sampleMask(mask, uvec2(0u, p.y));
+            } else if (effectiveAlpha != 0u && straight) {
+                stencil = sampleMask(mask, uvec2(spanLeft - bounds.x, p.y));
             }
             weight = unpackBGRA(stencil);
-            if (modes.z != 0u) {
+            if (effectiveAlpha != 0u) {
                 weight = (weight * int(src >> 24)) >> 8;
             }
             if (modes.y != 255u) {

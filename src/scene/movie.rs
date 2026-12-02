@@ -1,10 +1,12 @@
-use super::{exact_target, sprite_position, Kind, Node, Object, Scene, SceneScope};
+use super::effects::{ShadeLevel, SurfaceFilter, ToneKind};
+use super::{sprite_position, Kind, Node, Object, Scene, SceneScope};
 use crate::image::ImageSurface;
 use crate::movie::MovieDecoder;
 use crate::sound::{AudioBackend, Playback, SoundId};
 use anyhow::{Context, Result};
 use std::ops::Deref;
 use std::path::Path;
+use std::rc::Rc;
 
 /// Reserved audio track ID for fullscreen foreground `MoviePlay` (never collides with scene `ObjectId`).
 pub const FOREGROUND_MOVIE_SOUND_ID: SoundId = SoundId(u64::MAX);
@@ -182,6 +184,8 @@ pub struct Movie {
     pub(crate) last_copy: u64,
     pub(crate) seek_offset_ms: u64,
     pub(crate) has_audio: bool,
+    pub(crate) filtered_surface: Option<Rc<ImageSurface>>,
+    pub(crate) filter: SurfaceFilter,
 }
 
 impl Movie {
@@ -198,7 +202,57 @@ impl Movie {
     }
 
     pub fn surface(&self) -> &ImageSurface {
-        self.decoder.surface()
+        self.filtered_surface
+            .as_deref()
+            .unwrap_or_else(|| self.decoder.surface())
+    }
+
+    pub fn tone(&self) -> Option<ToneKind> {
+        self.filter.tone
+    }
+
+    pub fn shade(&self) -> Option<ShadeLevel> {
+        self.filter.shade
+    }
+
+    pub(crate) fn restore_filter(&mut self, mut filter: SurfaceFilter) {
+        if filter.is_empty() {
+            self.filtered_surface = None;
+            self.filter.reset();
+            return;
+        }
+        let mut surface = Rc::new(self.decoder.surface().clone_fresh());
+        filter.rebuild(&mut surface);
+        self.filter = filter;
+        self.filtered_surface = Some(surface);
+    }
+
+    pub(crate) fn set_tone(&mut self, tone: Option<ToneKind>) {
+        if tone.is_none() && self.filtered_surface.is_none() {
+            self.filter.reset();
+            return;
+        }
+        let surface = self
+            .filtered_surface
+            .get_or_insert_with(|| Rc::new(self.decoder.surface().clone_fresh()));
+        self.filter.set_tone(surface, tone);
+        if self.filter.is_empty() {
+            self.filtered_surface = None;
+        }
+    }
+
+    pub(crate) fn set_shade(&mut self, shade: Option<ShadeLevel>) {
+        if shade.is_none() && self.filtered_surface.is_none() {
+            self.filter.reset();
+            return;
+        }
+        let surface = self
+            .filtered_surface
+            .get_or_insert_with(|| Rc::new(self.decoder.surface().clone_fresh()));
+        self.filter.set_shade(surface, shade);
+        if self.filter.is_empty() {
+            self.filtered_surface = None;
+        }
     }
 
     pub fn frame_pts_us(&self) -> u64 {
@@ -295,6 +349,8 @@ impl Movie {
             last_copy,
             seek_offset_ms,
             has_audio: false,
+            filtered_surface: None,
+            filter: SurfaceFilter::default(),
         })
     }
 
@@ -312,6 +368,9 @@ impl Movie {
                 .with_context(|| {
                     format!("sampling movie {} at {elapsed} ms", self.path().display())
                 })?;
+            // Native DirectShow overwrites the movie's sprite surface with the freshly decoded frame.
+            self.filtered_surface = None;
+            self.filter.reset();
             self.last_copy = now;
             if self.decoder.finished() {
                 self.clock = MovieClock::Stopped;
@@ -338,6 +397,8 @@ impl Movie {
         if !applied {
             return Ok(());
         }
+        self.filtered_surface = None;
+        self.filter.reset();
         self.last_copy = now;
         if self.has_audio {
             audio.seek_ms(self.sound_id(), ms);
@@ -377,6 +438,8 @@ impl Movie {
             (b"Stop", MovieClock::Stopped) => {}
             (b"Play" | b"Stop", _) => {
                 self.decoder.sample(0, self.looping)?;
+                self.filtered_surface = None;
+                self.filter.reset();
                 self.last_copy = now;
                 self.seek_offset_ms = 0;
                 self.clock = if word == b"Play" && !self.decoder.finished() {
@@ -447,12 +510,17 @@ impl Scene {
         else {
             return Ok(());
         };
-        exact_target(name)?;
-        if !self.can_create(scope.manager, name) {
+        let Some((target_manager, canonical_name)) =
+            self.resolve_creation_target(scope.manager, name)?
+        else {
+            return Ok(());
+        };
+        if !self.can_create(target_manager, &canonical_name) {
             return Ok(());
         }
         let surface = decoder.surface();
-        if let Some((x, y)) = sprite_position(x, y, surface.width, surface.height)? {
+        let parent = self.parent_placement(target_manager, &canonical_name);
+        if let Some((x, y)) = sprite_position(x, y, surface.width, surface.height, parent, true)? {
             let now = self.now;
             let clock = if !looping && decoder.finished() {
                 MovieClock::Stopped
@@ -468,8 +536,8 @@ impl Scene {
                 }
             }
             let id = self.insert_object(
-                scope.manager,
-                name,
+                target_manager,
+                &canonical_name,
                 Kind::Movie,
                 priority,
                 x,
@@ -486,12 +554,15 @@ impl Scene {
                         last_copy: now,
                         seek_offset_ms: 0,
                         has_audio,
+                        filtered_surface: None,
+                        filter: SurfaceFilter::default(),
                     }))
                 },
             );
             debug_assert_eq!(id, next_id);
+            self.refresh_spans();
         } else {
-            self.remove_at(scope.manager, name, audio);
+            self.remove_at(target_manager, &canonical_name, audio);
         }
         Ok(())
     }

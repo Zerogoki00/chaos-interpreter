@@ -110,11 +110,22 @@ pub(super) trait EvalContext {
 
 pub(super) type SystemWrites = Vec<(Vec<u8>, Value)>;
 
-#[derive(Default)]
 pub struct Variables {
     common: HashMap<Vec<u8>, Value>,
     scenario: HashMap<Vec<u8>, Value>,
     random_seed: u32,
+    max_texture_size: Value,
+}
+
+impl Default for Variables {
+    fn default() -> Self {
+        Self {
+            common: HashMap::new(),
+            scenario: HashMap::new(),
+            random_seed: 0,
+            max_texture_size: Value::Number(2048.0),
+        }
+    }
 }
 
 pub(super) fn variable(name: &[u8]) -> bool {
@@ -212,9 +223,20 @@ impl Variables {
         }
     }
 
+    pub(crate) fn set_max_texture_size(&mut self, size: u32) {
+        self.max_texture_size = Value::Number(f64::from(size));
+    }
+
     pub(super) fn check_slots<'n>(&self, names: impl Iterator<Item = &'n [u8]>) -> Result<()> {
         let new: HashSet<_> = names
-            .filter(|name| variable(name) && self.get(name).is_none())
+            .filter(|name| {
+                variable(name)
+                    && match name.first() {
+                        Some(b'#') => !self.common.contains_key(*name),
+                        Some(b'$') => !self.scenario.contains_key(*name),
+                        _ => false,
+                    }
+            })
             .collect();
         let common = new.iter().filter(|name| name[0] == b'#').count();
         ensure!(
@@ -226,7 +248,9 @@ impl Variables {
 
     pub fn get(&self, name: &[u8]) -> Option<&Value> {
         match name.first()? {
-            b'#' => self.common.get(name),
+            b'#' => self.common.get(name).or_else(|| {
+                (name == b"#SYSTEM_max_texture_size").then_some(&self.max_texture_size)
+            }),
             b'$' => self.scenario.get(name),
             _ => None,
         }

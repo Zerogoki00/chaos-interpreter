@@ -521,11 +521,12 @@ chapter main {
 
 #[test]
 fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
-    let ctx = context(b"\nchapter main { Rotate(); }\n")?;
+    let ctx = context(b"\nchapter main { CreateFrame(); }\n")?;
     let mut vm = Vm::new(&ctx);
     let message = format!("{:#}", vm.step().unwrap_err());
     assert!(
-        message.contains("test.nss / main at byte 16") && message.contains("native handler Rotate")
+        message.contains("test.nss / main at byte 16")
+            && message.contains("native handler CreateFrame")
     );
     Ok(())
 }
@@ -789,7 +790,6 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
     )?;
     let vfs = Vfs::mount(root.path())?;
     for (source, reason) in [
-        ("VIDEO", "VIDEO capture is pending"),
         ("png", "reading PNG header"),
         ("bmp", "BMP texture decoding is pending"),
         ("npsi", "NPSI texture decoding is pending"),
@@ -816,15 +816,16 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
 }
 
 #[test]
-fn pending_screen_transition_preserves_the_existing_action_on_retry() -> Result<()> {
+fn screen_transition_captures_per_target_after_clearing_prior_transition() -> Result<()> {
     let script = r#"
 chapter main {
-    CreateColor("sprite", 0, 0, 0, 4, 1, WHITE);
+    CreateColor("a", 0, 0, 0, 4, 4, WHITE);
+    CreateColor("b", 1, 0, 0, 4, 4, RED);
     LoadImage("map", "SCREEN");
     DrawTransition("missing", 0, 0, 1000, 100, LINEAR, "SCREEN", true);
     DrawTransition("map", 0, 0, 1000, 100, LINEAR, "SCREEN", true);
-    DrawTransition("sprite", 120, 0, 1000, 100, LINEAR, "map.jpg", false);
-    DrawTransition("sprite", 0, 0, 1000, 100, LINEAR, "SCREEN", true);
+    DrawTransition("a", 120, 0, 1000, 100, LINEAR, "map.jpg", false);
+    DrawTransition("a", 80, 0, 1000, 100, LINEAR, "SCREEN", false);
     $done=1;
 }
 "#;
@@ -836,25 +837,9 @@ chapter main {
     )?;
     let vfs = Vfs::mount(root.path())?;
     let mut vm = Vm::with_vfs(&ctx, vfs);
-    for _ in 0..5 {
-        vm.step()?.unwrap();
-    }
-    let pc = script.rfind("DrawTransition").unwrap();
-    for _ in 0..2 {
-        let err = format!("{:#}", vm.step().unwrap_err());
-        assert!(
-            err.contains("DrawTransition SCREEN capture per target is pending"),
-            "{err}"
-        );
-        assert_eq!(vm.position().unwrap().1, pc);
-        assert_eq!(
-            vm.scene()
-                .unwrap()
-                .action_left(b"sprite", b"DrawTransition"),
-            120
-        );
-        assert!(vm.variables.get(b"$done").is_none());
-    }
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.scene().unwrap().action_left(b"a", b"DrawTransition"), 80);
     Ok(())
 }
 
@@ -1055,7 +1040,6 @@ fn pending_fades_preserve_the_call_site_and_scene_on_retry() -> Result<()> {
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
     for (args, diagnostic) in [
-        (r#""@", 0, @$delta"#, "relative Fade variable"),
         (r#""a""#, "missing Fade argument 2"),
         (r#""a", 0"#, "missing Fade argument 3"),
     ] {
@@ -2628,6 +2612,7 @@ chapter main {
         Box::new(HookHost {
             inner: HeadlessHost::new().with_display_profile(DisplayProfile {
                 direct3d_hal: false,
+                ..DisplayProfile::default()
             }),
             requests: Rc::clone(&hal_requests),
         }),
@@ -3360,6 +3345,7 @@ chapter main {
     for obj in &mut broken.scene.as_mut().unwrap().objects {
         if let nss_emulator::save::SavedObjectPayload::Texture {
             source: nss_emulator::save::SavedImageSource::Asset { path },
+            ..
         } = &mut obj.payload
         {
             *path = b"cg/definitely_missing.jpg".as_slice().into();
@@ -3743,6 +3729,7 @@ chapter main {
         Box::new(ObsHost {
             inner: HeadlessHost::new().with_display_profile(DisplayProfile {
                 direct3d_hal: false,
+                ..DisplayProfile::default()
             }),
             reqs: Rc::clone(&reqs_nohal),
         }),
@@ -4038,6 +4025,7 @@ function W2() { Wait(100); }
             has_alpha: false,
             pixels_zlib_b64: String::new(),
         },
+        filter: Default::default(),
     };
     assert_rejected(&mut vm, s, "oversized inline screen");
 

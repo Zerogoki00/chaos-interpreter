@@ -46,7 +46,7 @@ impl ActionMask {
 
     pub fn from_command(command: &[u8]) -> Self {
         match command {
-            b"Move" | b"WaitMove" => Self::MOVE,
+            b"Move" | b"MoveCube" | b"MoveCamera" | b"BezierMove" | b"WaitMove" => Self::MOVE,
             b"Fade" | b"WaitFade" => Self::FADE,
             b"Zoom" | b"WaitZoom" => Self::ZOOM,
             b"Rotate" | b"WaitRotate" => Self::ROTATE,
@@ -101,7 +101,7 @@ impl Ease {
             _ => Self::Linear,
         }
     }
-    fn fraction(self, t: f64) -> f64 {
+    pub(crate) fn fraction(self, t: f64) -> f64 {
         match self {
             Self::Linear => t,
             Self::Accel(power) => t.powi(power),
@@ -189,6 +189,19 @@ impl<const N: usize> Tween<N> {
             (i64::from(self.from[i]) + distance * delta.signum()) as i32
         })
     }
+
+    pub(crate) fn value_f64(&self, now: u64) -> [f64; N] {
+        if now >= self.end || self.end <= self.start {
+            return std::array::from_fn(|i| f64::from(self.to[i]));
+        }
+        let progress = self
+            .ease
+            .fraction(now.saturating_sub(self.start) as f64 / (self.end - self.start) as f64);
+        std::array::from_fn(|i| {
+            let delta = f64::from(self.to[i]) - f64::from(self.from[i]);
+            f64::from(self.from[i]) + delta * progress
+        })
+    }
     pub(crate) fn advance(active: &mut Option<Self>, now: u64) -> Option<[i32; N]> {
         let tween = (*active)?;
         let value = tween.value(now);
@@ -196,5 +209,67 @@ impl<const N: usize> Tween<N> {
             *active = None;
         }
         Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_eleven_easing_curves_match_native_x86_samples() {
+        // Exact native x86 samples at steps 1/4, 2/4, 3/4 with distance 256
+        // (`nss_analysis/06_script_syntax.md` table, `0x43ADE0` -> `0x448350..0x448B10`).
+        let cases: [(&[u8], Ease, [f64; 3]); 11] = [
+            (b"null", Ease::Linear, [64.0, 128.0, 192.0]),
+            (b"Axl1", Ease::Accel(2), [16.0, 64.0, 144.0]),
+            (b"Axl2", Ease::Accel(3), [4.0, 32.0, 108.0]),
+            (b"Axl3", Ease::Accel(4), [1.0, 16.0, 81.0]),
+            (b"Dxl1", Ease::Decel(2), [112.0, 192.0, 240.0]),
+            (b"Dxl2", Ease::Decel(3), [148.0, 224.0, 252.0]),
+            (b"Dxl3", Ease::Decel(4), [175.0, 240.0, 255.0]),
+            (
+                b"AxlAuto",
+                Ease::AccelAuto,
+                [19.486_840, 74.980_664, 158.033_041],
+            ),
+            (
+                b"DxlAuto",
+                Ease::DecelAuto,
+                [97.966_959, 181.019_336, 236.513_160],
+            ),
+            (
+                b"AxlDxl",
+                Ease::AccelDecel,
+                [37.490_332, 128.0, 218.509_668],
+            ),
+            (
+                b"DxlAxl",
+                Ease::DecelAccel,
+                [85.333_333, 128.0, 170.666_667],
+            ),
+        ];
+
+        for (token, expected_variant, expected_samples) in cases {
+            let parsed = Ease::parse(token);
+            assert_eq!(
+                parsed,
+                expected_variant,
+                "ease token {:?}",
+                String::from_utf8_lossy(token)
+            );
+            assert!((parsed.fraction(0.0) - 0.0).abs() < 1e-12);
+            assert!((parsed.fraction(1.0) - 1.0).abs() < 1e-12);
+            for (idx, &expected) in expected_samples.iter().enumerate() {
+                let t = (idx + 1) as f64 / 4.0;
+                let got = parsed.fraction(t) * 256.0;
+                assert!(
+                    (got - expected).abs() < 1e-5,
+                    "ease {expected_variant:?} at t={t}: got {got}, expected {expected}"
+                );
+            }
+        }
+        // Unrecognized tokens fall back to Linear (`0x448350`).
+        assert_eq!(Ease::parse(b"UnknownCurve"), Ease::Linear);
     }
 }

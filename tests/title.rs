@@ -918,13 +918,25 @@ fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1()
     let mut saw_painted_text = false;
     let mut saw_movie_audio = false;
     let mut saw_ch01_entry = false;
+    let mut saw_create_cube = false;
+    let mut ch01_rotates = 0usize;
+    let mut saw_ch01_003_entry = false;
     let mut checked_mid_dialogue_snapshot = false;
+    let mut checked_mid_cube_snapshot = false;
 
-    for _ in 0..200_000 {
+    let ch01_002_name = guest_bytes("ch01_002_西條拓巳")?;
+    let ch01_003_name = guest_bytes("ch01_003_チャット■")?;
+
+    for _ in 0..400_000 {
         match vm.step() {
             Ok(Some(step)) => {
-                if vm.frame(step.frame).name == guest_bytes("ch01_002_西條拓巳")? {
+                let frame_name = &vm.frame(step.frame).name;
+                if frame_name == &ch01_002_name {
                     saw_ch01_entry = true;
+                }
+                if frame_name == &ch01_003_name {
+                    saw_ch01_003_entry = true;
+                    break;
                 }
                 match &step.action {
                     Action::Skip if vm.file(step.frame).bytes[step.pc..].starts_with(b"<PRE") => {
@@ -947,6 +959,20 @@ fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1()
                     }
                     Action::Command { name, .. } if name == b"CreateText" => {
                         create_texts += 1;
+                    }
+                    Action::Command { name, .. } if name == b"CreateCube" => {
+                        saw_create_cube = true;
+                    }
+                    Action::Command { name, .. } if name == b"Rotate" && saw_ch01_entry => {
+                        ch01_rotates += 1;
+                        if !checked_mid_cube_snapshot && ch01_rotates == 2 {
+                            // Capture & restore a mid-Chapter-1 snapshot with live rotating 3D Cube!
+                            let snap = vm.save_snapshot()?;
+                            let json = snap.to_json_bytes()?;
+                            let parsed = Snapshot::from_json_bytes(&json)?;
+                            vm.restore_snapshot(&parsed)?;
+                            checked_mid_cube_snapshot = true;
+                        }
                     }
                     Action::Command { name, args } if name == b"MoviePlay" => {
                         if let Some(path) = args.first() {
@@ -993,7 +1019,7 @@ fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1()
                     continue;
                 }
                 bail!(
-                    "prologue stalled unexpectedly at {:?}",
+                    "prologue/ch01_002 stalled unexpectedly at {:?}",
                     vm.position().map(|(f, pc)| (
                         nss_emulator::vfs::display_bytes(&vm.frame(f).name).into_owned(),
                         pc
@@ -1001,22 +1027,14 @@ fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1()
                 );
             }
             Err(err) => {
-                let message = format!("{err:#}");
-                // Chapter 1 plays through all 18 Cyrillic `CreateText(..., Auto, Auto, ...)`
-                // monologues and the `bg004_01_1_作文用紙その目_a.png` flash before calling
-                // `CubeRoom3` -> `CreateCube` (Phase 4).
-                assert!(
-                    message.contains("native handler CreateCube is pending"),
-                    "unexpected stop during prologue/chapter-1 playthrough: {message}"
-                );
-                break;
+                bail!("unexpected error during prologue/ch01_002 playthrough: {err:#}");
             }
         }
     }
 
     assert!(
-        pre_blocks >= 30,
-        "expected >=30 prologue <PRE> blocks, got {pre_blocks}"
+        pre_blocks >= 42,
+        "expected >=42 prologue + ch01_002 <PRE> blocks, got {pre_blocks}"
     );
     assert_eq!(load_texts, pre_blocks);
     assert_eq!(wait_texts, pre_blocks);
@@ -1027,6 +1045,10 @@ fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1()
     assert!(
         checked_mid_dialogue_snapshot,
         "mid-dialogue snapshot round-trip did not run"
+    );
+    assert!(
+        checked_mid_cube_snapshot,
+        "mid-ch01_002 3D cube snapshot round-trip did not run"
     );
     assert_eq!(
         movies_played,
@@ -1044,6 +1066,18 @@ fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1()
     assert!(
         create_texts >= 15,
         "expected ch01_002 Cyrillic CreateText monologues before CreateCube, got {create_texts}"
+    );
+    assert!(
+        saw_create_cube,
+        "expected CubeRoom3 -> CreateCube in ch01_002"
+    );
+    assert!(
+        ch01_rotates >= 10,
+        "expected >=10 room Rotate calls across ch01_002 (including inline text002), got {ch01_rotates}"
+    );
+    assert!(
+        saw_ch01_003_entry,
+        "expected ch01_002 to finish cleanly and enter ch01_003_チャット■"
     );
     assert!(
         !vm.backlog.is_empty(),
@@ -1194,14 +1228,28 @@ fn native_prologue_skip_mode_interruptible_movies_and_movie_audio_mixing() -> Re
 
     let mut saw_unread_skip_cancel = false;
     let mut saw_ch01 = false;
-    for _ in 0..200_000 {
+    let mut saw_ch01_cube = false;
+    let mut saw_ch01_003 = false;
+    let ch01_002_name = guest_bytes("ch01_002_西條拓巳")?;
+    let ch01_003_name = guest_bytes("ch01_003_チャット■")?;
+
+    for _ in 0..400_000 {
         match vm.step() {
             Ok(Some(step)) => {
                 if !saw_unread_skip_cancel && vm.system().skip == 0 {
                     saw_unread_skip_cancel = true;
                 }
-                if vm.frame(step.frame).name == guest_bytes("ch01_002_西條拓巳")? {
+                let frame_name = &vm.frame(step.frame).name;
+                if frame_name == &ch01_002_name {
                     saw_ch01 = true;
+                }
+                if frame_name == &ch01_003_name {
+                    saw_ch01_003 = true;
+                    break;
+                }
+                if matches!(step.action, Action::Command { ref name, .. } if name == b"CreateCube")
+                {
+                    saw_ch01_cube = true;
                 }
             }
             Ok(None) => {
@@ -1222,15 +1270,10 @@ fn native_prologue_skip_mode_interruptible_movies_and_movie_audio_mixing() -> Re
                     vm.advance_to(deadline)?;
                     continue;
                 }
-                bail!("skip-mode prologue stalled at {:?}", vm.position());
+                bail!("skip-mode prologue/ch01_002 stalled at {:?}", vm.position());
             }
             Err(err) => {
-                let msg = format!("{err:#}");
-                assert!(
-                    msg.contains("native handler CreateCube is pending"),
-                    "unexpected error in skip-mode prologue: {msg}"
-                );
-                break;
+                bail!("unexpected error in skip-mode prologue/ch01_002: {err:#}");
             }
         }
     }
@@ -1239,6 +1282,14 @@ fn native_prologue_skip_mode_interruptible_movies_and_movie_audio_mixing() -> Re
         "unread prologue statement must cancel skip when !skip_absolute"
     );
     assert!(saw_ch01, "skip-mode prologue must reach ch01_002");
+    assert!(
+        saw_ch01_cube,
+        "skip-mode playthrough must execute CubeRoom3 -> CreateCube in ch01_002"
+    );
+    assert!(
+        saw_ch01_003,
+        "skip-mode playthrough must complete ch01_002 and enter ch01_003_チャット■"
+    );
     Ok(())
 }
 
@@ -1395,5 +1446,224 @@ fn installed_movie_audio_seek_alignment_foreground_stepping_and_snapshot() -> Re
         "restored ForegroundMovie must still restore $SYSTEM_skip after finishing"
     );
     assert_eq!(vm2.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation and Vulkan 1.1"]
+fn installed_ch01_002_cube_renders_cpu_and_vulkan_and_stand_lip_sync_works() -> Result<()> {
+    use nss_emulator::render::{compose_cpu, Surface, Vulkan, FRAME_BYTES};
+    use tempfile::tempdir;
+
+    let root = game_dir();
+    let mut gpu = Vulkan::new()?;
+    assert!(
+        gpu.has_graphics_cube_pass(),
+        "expected Vulkan 1.1 graphics pass for ch01_002 room cube"
+    );
+
+    // 1. Run installed `nss/ch01_002_西條拓巳.nss` via `nss/boot_第一章.nss`'s helper includes
+    //    straight into `ch01_002_西條拓巳()` (`CubeRoom3("ルーム", 100, 0)` -> `text001` -> `text002`
+    //    with inline `{Rotate("ルーム", 2000, @0, @+180, @0, Null, true);}`), verifying CPU vs Vulkan
+    //    graphics cube parity (<= 1 LSB) before and after inline rotation!
+    let tmp = tempdir()?;
+    for dir in ["cg", "dx", "nss", "sound", "voice", "system"] {
+        let src = root.join(dir);
+        if src.exists() {
+            std::os::unix::fs::symlink(&src, tmp.path().join(dir))?;
+        }
+    }
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".npa") {
+            std::os::unix::fs::symlink(entry.path(), tmp.path().join(name))?;
+        }
+    }
+    let ch01_wrapper = guest_bytes(
+        "\r\n#include \"nss/function.nss\"\r\n\
+         #include \"nss/function_stand.nss\"\r\n\
+         #include \"nss/function_select.nss\"\r\n\
+         #include \"nss/function_chat.nss\"\r\n\
+         #include \"nss/function_mmo.nss\"\r\n\
+         #include \"nss/ch01_002_西條拓巳.nss\"\r\n\
+         chapter main {\r\n\
+             $GameStart = 1;\r\n\
+             $SYSTEM_skip_absolute = true;\r\n\
+             ch01_002_西條拓巳();\r\n\
+         }\r\n",
+    )?;
+    std::fs::write(tmp.path().join("ch01_cube_test.nss"), &ch01_wrapper)?;
+
+    let vfs = Vfs::mount(tmp.path())?;
+    let ctx = ScriptContext::load(&vfs, b"ch01_cube_test.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    vm.set_skip(true);
+
+    let mut initial_cube_frame: Option<Vec<u8>> = None;
+    let mut rotated_cube_frame: Option<Vec<u8>> = None;
+    let mut rotates = 0usize;
+    let mut cpu_buf = vec![0u8; FRAME_BYTES];
+
+    for _ in 0..200_000 {
+        match vm.step()? {
+            Some(step) => {
+                if matches!(step.action, Action::Command { ref name, .. } if name == b"Rotate") {
+                    rotates += 1;
+                    // Render right after the 1st Rotate finishes (text001) and after the 3rd Rotate (inline text002).
+                    if rotates == 1 || rotates == 3 {
+                        // Advance through the inline `Rotate(..., true)` wait until rotation finishes.
+                        while vm.step()?.is_none() {
+                            if let Some(d) = vm.next_deadline() {
+                                vm.advance_to(d)?;
+                            } else {
+                                break;
+                            }
+                        }
+                        let layers = vm.scene().unwrap().layers();
+                        assert!(
+                            layers.iter().any(|l| matches!(l.surface, Surface::Cube(_))),
+                            "expected live Cube layer during ch01_002 rotate #{rotates}"
+                        );
+                        compose_cpu(0xff000000, &layers, &mut cpu_buf)?;
+                        let gpu_buf = gpu.compose(0xff000000, &layers)?;
+                        let mut max_diff = 0u8;
+                        let mut sum_diff = 0u64;
+                        for (&a, &b) in cpu_buf.iter().zip(gpu_buf) {
+                            let d = a.abs_diff(b);
+                            max_diff = max_diff.max(d);
+                            sum_diff += u64::from(d);
+                        }
+                        let mean_diff = sum_diff as f64 / FRAME_BYTES as f64;
+                        assert!(
+                            max_diff <= 8 && mean_diff < 0.25,
+                            "ch01_002 room cube rotate #{rotates}: CPU vs Vulkan max_diff={max_diff}, mean_diff={mean_diff:.4}"
+                        );
+                        if rotates == 1 {
+                            initial_cube_frame = Some(cpu_buf.clone());
+                        } else {
+                            rotated_cube_frame = Some(cpu_buf.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            None => {
+                if vm.waiting_for_text_input() {
+                    vm.confirm();
+                    continue;
+                }
+                if let Some(d) = vm.next_deadline() {
+                    vm.advance_to(d)?;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    let f1 = initial_cube_frame.expect("captured ch01_002 text001 room cube");
+    let f2 = rotated_cube_frame.expect("captured ch01_002 text002 inline-rotated room cube");
+    assert_ne!(
+        f1, f2,
+        "inline room rotation in ch01_002 text002 must visually rotate the 3D room cube"
+    );
+
+    // 2. Exercise the real installed `nss/function_stand.nss` (`Stand` + `CreateClipTexture` +
+    //    parent-child `Move` + `FadeStand` + `Lip1` `SoundAmplitude` lip-sync worker) with real
+    //    installed character art (`bu大輔_制服_通常`) and voice audio (`ch01/00500020mi`)!
+    let stand_script = guest_bytes(
+        "\r\n#include \"nss/function.nss\"\r\n\
+         #include \"nss/function_stand.nss\"\r\n\
+         #include \"nss/function_select.nss\"\r\n\
+         #include \"nss/function_chat.nss\"\r\n\
+         #include \"nss/function_mmo.nss\"\r\n\
+         chapter main {\r\n\
+             $構文名 = $SYSTEM_present_process;\r\n\
+             SystemInit();\r\n\
+             SystemSet();\r\n\
+             DeleteAll();\r\n\
+             Stand(\"bu大輔_制服_通常\", \"smile\", 200, @+100);\r\n\
+             FadeStand(\"bu大輔_制服_通常_smile\", 0, true);\r\n\
+<PRE box00>\r\n\
+[text001]\r\n\
+<voice name=\"三住\" class=\"三住\" src=\"ch01/00500020mi\">\r\n\
+テスト台詞\r\n\
+</PRE>\r\n\
+             SetText($SYSTEM_present_preprocess, $SYSTEM_present_text);\r\n\
+             Request(\"@text001\", Enter);\r\n\
+             Wait(1500);\r\n\
+             $done = 1;\r\n\
+         }\r\n",
+    )?;
+    std::fs::write(tmp.path().join("stand_lip_test.nss"), &stand_script)?;
+
+    let stand_vfs = Vfs::mount(tmp.path())?;
+    let stand_ctx = ScriptContext::load(&stand_vfs, b"stand_lip_test.nss", b"main")?;
+    let mut stand_vm = Vm::with_host(
+        &stand_ctx,
+        stand_vfs,
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+
+    let mut saw_clip_texture = false;
+    let mut saw_lip_mouth_open = false;
+    let mut now = 0u64;
+    let mouth_alias_1 = guest_bytes("@口1_1")?;
+    let mouth_alias_2 = guest_bytes("@口1_2")?;
+    let stand_name = guest_bytes("bu大輔_制服_通常_smile")?;
+
+    for _ in 0..50_000 {
+        while let Some(step) = stand_vm.step()? {
+            if matches!(step.action, Action::Command { ref name, .. } if name == b"CreateClipTexture")
+            {
+                saw_clip_texture = true;
+            }
+        }
+        if let Some(scene) = stand_vm.scene() {
+            // Check whether Lip1 worker opened either clipped mouth overlay (`@口1_1` / `@口1_2`).
+            for alias in [&mouth_alias_1, &mouth_alias_2] {
+                if let Some(m) = scene.texture(alias) {
+                    if m.opacity > 0 {
+                        saw_lip_mouth_open = true;
+                    }
+                }
+            }
+        }
+        if stand_vm.variables.get(b"$done") == Some(&Value::Number(1.0)) {
+            break;
+        }
+        now += 10;
+        stand_vm.advance_to(now)?;
+    }
+
+    assert!(
+        saw_clip_texture,
+        "installed Stand() must create clipped eye/mouth textures via CreateClipTexture"
+    );
+    assert!(
+        saw_lip_mouth_open,
+        "installed Lip1 worker must drive clipped mouth opacity from real voice SoundAmplitude"
+    );
+    let scene = stand_vm.scene().unwrap();
+    let stand_tex = scene.texture(&stand_name).expect("stand parent texture");
+    let mouth1 = scene.texture(&mouth_alias_1).expect("clipped mouth 1");
+    // Verify parent-child Move shifted the clipped mouth along with the parent bust!
+    assert!(
+        mouth1.x > stand_tex.x && mouth1.x < stand_tex.x + stand_tex.surface.width,
+        "clipped mouth x={} must sit inside parent stand x={}..{}",
+        mouth1.x,
+        stand_tex.x,
+        stand_tex.x + stand_tex.surface.width
+    );
+    // And verify the live composed character stand frame matches CPU == Vulkan bit-for-bit!
+    let stand_layers = scene.layers();
+    compose_cpu(0xff102030, &stand_layers, &mut cpu_buf)?;
+    let gpu_buf = gpu.compose(0xff102030, &stand_layers)?;
+    assert_eq!(
+        cpu_buf.as_slice(),
+        gpu_buf,
+        "installed character stand with clipped eyes/mouth must match CPU == Vulkan bit-for-bit"
+    );
     Ok(())
 }

@@ -1,10 +1,17 @@
+pub mod cube;
 mod frame;
 pub(crate) mod instance;
+pub mod quad;
 mod vulkan;
 pub use crate::image::{SurfaceId, SurfaceKey};
+pub use cube::{cube_face_strips, cube_view_proj, render_cube_cpu, CubeFace, CubeSpec, CubeVertex};
 pub use frame::{
-    compose_cpu, Layer, Mask, Rect, Surface, Transition, FRAME_BYTES, FRAME_CLEAR, FRAME_HEIGHT,
-    FRAME_WIDTH,
+    compose_cpu, Layer, Mask, Rect, SpanSource, Surface, Transition, FRAME_BYTES, FRAME_CLEAR,
+    FRAME_HEIGHT, FRAME_WIDTH,
+};
+pub use quad::{
+    apply_wave_offsets, build_quad_spans, build_triangle_spans, native_rotation_matrix,
+    CameraParams, LensMap, QuadCornersMode, QuadTransform, ScanSpan, SpanTable,
 };
 pub use vulkan::{UploadStats, Vulkan};
 

@@ -387,6 +387,8 @@ impl Vm {
         let scene = vfs
             .as_ref()
             .map(|v| Scene::with_config(Arc::clone(v), config.clone()));
+        let mut variables = Variables::default();
+        variables.set_max_texture_size(host.display_profile().clamped_max_texture_size());
         Self {
             sources,
             vfs,
@@ -404,7 +406,7 @@ impl Vm {
             restored_during_step: false,
             read_text: ReadTextMap::new(),
             backlog,
-            variables: Variables::default(),
+            variables,
         }
     }
 
@@ -513,6 +515,14 @@ impl Vm {
 
     pub fn scene(&self) -> Option<&Scene> {
         self.scene.as_ref()
+    }
+
+    /// Snapshot the current 800 × 600 scene into the pre-menu `VIDEO` buffer (`0x4527A0`).
+    pub fn capture_video(&mut self) -> Result<()> {
+        if let Some(scene) = self.scene.as_mut() {
+            scene.capture_video()?;
+        }
+        Ok(())
     }
 
     pub fn sounds(&self) -> Option<Sounds<'_>> {
@@ -938,6 +948,30 @@ impl Vm {
                 }
                 Ok(CommandOutcome::Continue)
             }
+            CommandId::CreateClipTexture => {
+                let gallery = {
+                    let scene = self.scene.as_mut().unwrap();
+                    let audio = self.host.audio_mut();
+                    scene.create_clip_texture(
+                        scope,
+                        bound.get_or_empty(0),
+                        bound.get_or_empty(1),
+                        bound.get_or_empty(2),
+                        bound.get_or_empty(3),
+                        bound.get_or_empty(4),
+                        bound.get_or_empty(5),
+                        bound.get_or_empty(6),
+                        bound.get_or_empty(7),
+                        bound.get_or_empty(8),
+                        audio,
+                    )?
+                };
+                if let Some(flag) = gallery {
+                    let _ = self.variables.set(&flag, Value::Number(1.0));
+                }
+                self.reconcile_inline_workers();
+                Ok(CommandOutcome::Continue)
+            }
             CommandId::LoadImage => {
                 let gallery = {
                     let scene = self.scene.as_mut().unwrap();
@@ -947,6 +981,38 @@ impl Vm {
                 if let Some(flag) = gallery {
                     let _ = self.variables.set(&flag, Value::Number(1.0));
                 }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::LoadClipImage => {
+                let gallery = {
+                    let scene = self.scene.as_mut().unwrap();
+                    let audio = self.host.audio_mut();
+                    scene.load_clip_image(
+                        scope,
+                        bound.get_or_empty(0),
+                        bound.get_or_empty(1),
+                        bound.get_or_empty(2),
+                        bound.get_or_empty(3),
+                        bound.get_or_empty(4),
+                        bound.get_or_empty(5),
+                        audio,
+                    )?
+                };
+                if let Some(flag) = gallery {
+                    let _ = self.variables.set(&flag, Value::Number(1.0));
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::LoadColor => {
+                let scene = self.scene.as_mut().unwrap();
+                scene.load_color(
+                    scope,
+                    bound.get_or_empty(0),
+                    bound.get_or_empty(1),
+                    bound.get_or_empty(2),
+                    bound.get_or_empty(3),
+                    self.host.audio_mut(),
+                )?;
                 Ok(CommandOutcome::Continue)
             }
             CommandId::LoadFont => {
@@ -961,7 +1027,12 @@ impl Vm {
                 let Action::Fade(args) = action else {
                     unreachable!()
                 };
-                self.scene.as_mut().unwrap().fade(scope, args)?;
+                let vars = &self.variables;
+                let resolve_var = |name: &[u8]| resolve_var_f64(vars, name);
+                self.scene
+                    .as_mut()
+                    .unwrap()
+                    .fade_with_vars(scope, args, &resolve_var)?;
                 Ok(inline_action_wait(
                     chapter.instance,
                     &args.target,
@@ -1399,15 +1470,35 @@ impl Vm {
                 }
                 Ok(CommandOutcome::Continue)
             }
-            CommandId::Move | CommandId::Zoom | CommandId::DrawTransition => {
+            CommandId::Draw => Ok(CommandOutcome::Continue),
+            CommandId::Move
+            | CommandId::MoveCube
+            | CommandId::MoveCamera
+            | CommandId::Zoom
+            | CommandId::Rotate
+            | CommandId::Shake
+            | CommandId::BezierMove
+            | CommandId::DrawTransition => {
                 let Action::Command { name, args } = action else {
                     unreachable!()
                 };
+                let vars = &self.variables;
+                let resolve_var = |var_name: &[u8]| resolve_var_f64(vars, var_name);
                 let scene = self.scene.as_mut().unwrap();
-                scene.execute_command_in(scope, name, args, self.host.audio_mut())?;
+                scene.execute_command_with_vars(
+                    scope,
+                    name,
+                    args,
+                    &resolve_var,
+                    self.host.audio_mut(),
+                )?;
                 let (mask, wait_index) = match spec.id {
                     CommandId::Move => (ActionMask::MOVE, 5),
+                    CommandId::MoveCube | CommandId::MoveCamera => (ActionMask::MOVE, 6),
                     CommandId::Zoom => (ActionMask::ZOOM, 5),
+                    CommandId::Rotate => (ActionMask::ROTATE, 6),
+                    CommandId::Shake => (ActionMask::SHAKE, 8),
+                    CommandId::BezierMove => (ActionMask::MOVE, 4),
                     CommandId::DrawTransition => (ActionMask::TRANSITION, 7),
                     _ => unreachable!(),
                 };
@@ -1427,17 +1518,46 @@ impl Vm {
                 self.reconcile_inline_workers();
                 Ok(CommandOutcome::Continue)
             }
-            CommandId::CreateChoice
+            CommandId::CreateCamera
+            | CommandId::CreateChoice
+            | CommandId::CreateCube
+            | CommandId::CreateEffect
             | CommandId::CreateMask
             | CommandId::CreateMovie
             | CommandId::CreateName
+            | CommandId::Disable
+            | CommandId::DrawEffect
+            | CommandId::SetBlur
+            | CommandId::SetChip
+            | CommandId::SetFov
+            | CommandId::SetImage
             | CommandId::SetLoop
-            | CommandId::SetNextFocus => {
+            | CommandId::SetNextFocus
+            | CommandId::SetShade
+            | CommandId::SetTone => {
                 let Action::Command { name, args } = action else {
                     unreachable!()
                 };
+                let vars = &self.variables;
+                let resolve_var = |var_name: &[u8]| resolve_var_f64(vars, var_name);
                 let scene = self.scene.as_mut().unwrap();
-                scene.execute_command_in(scope, name, args, self.host.audio_mut())?;
+                scene.execute_command_with_vars(
+                    scope,
+                    name,
+                    args,
+                    &resolve_var,
+                    self.host.audio_mut(),
+                )?;
+                if matches!(
+                    spec.id,
+                    CommandId::CreateCamera
+                        | CommandId::CreateCube
+                        | CommandId::CreateEffect
+                        | CommandId::CreateMask
+                        | CommandId::CreateMovie
+                ) {
+                    self.reconcile_inline_workers();
+                }
                 Ok(CommandOutcome::Continue)
             }
             _ => bail!("native handler {} is pending", display_bytes(spec.name)),
@@ -1451,6 +1571,8 @@ impl Vm {
     /// Rebuild `SystemState` from all live `#SYSTEM_*` and `$SYSTEM_*` variables (after `Load`
     /// or `load_common`) and emit only the host-visible diffs and audio category gains.
     pub(crate) fn rebuild_system_state_and_reconcile_host(&mut self) {
+        self.variables
+            .set_max_texture_size(self.host.display_profile().clamped_max_texture_size());
         let prev_window_full = self.system.window_full;
         let prev_show_cursor = self.system.show_cursor;
         let prev_video_aspect = self.system.video_aspect_fixed;
@@ -1802,6 +1924,13 @@ impl Vm {
                 _ => {}
             }
         }
+    }
+}
+
+fn resolve_var_f64(vars: &Variables, name: &[u8]) -> Option<f64> {
+    match vars.get(name)? {
+        Value::Number(n) => Some(*n),
+        Value::Text(bytes) => Some(f64::from(decimal(bytes))),
     }
 }
 

@@ -49,6 +49,55 @@ impl ImageSurface {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(crate) fn clone_fresh(&self) -> Self {
+        Self {
+            id: SurfaceId::next(),
+            revision: 1,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            pixels: self.pixels.clone(),
+            has_alpha: self.has_alpha,
+        }
+    }
+
+    /// Copy a sub-rectangle `(x, y, w, h)` into a freshly allocated surface (`0x408620` / `0x40AA30`).
+    /// Returns `Ok(None)` when the requested region is empty or outside the source dimensions.
+    pub(crate) fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Result<Option<Self>> {
+        if x < 0
+            || y < 0
+            || w <= 0
+            || h <= 0
+            || i64::from(x) + i64::from(w) > i64::from(self.width)
+            || i64::from(y) + i64::from(h) > i64::from(self.height)
+        {
+            return Ok(None);
+        }
+        let backing_width = (i64::from(w) + 3) & !3;
+        let mut out = Self::allocate(w, h, backing_width, self.has_alpha)?;
+        let row_bytes = w as usize * 4;
+        let src_x_bytes = x as usize * 4;
+        for row in 0..h as usize {
+            let src_start = (y as usize + row) * self.stride + src_x_bytes;
+            let dst_start = row * out.stride;
+            out.pixels[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&self.pixels[src_start..src_start + row_bytes]);
+        }
+        Ok(Some(out))
+    }
+
+    /// Allocate a filled BGRA surface matching native `0x452650` (`LoadColor`).
+    pub(crate) fn solid(width: i32, height: i32, argb: u32) -> Result<Self> {
+        let aligned = ((i64::from(width) + 3) & !3) as i32;
+        let has_alpha = (argb >> 24) < 255;
+        let mut out = Self::allocate(aligned, height, i64::from(aligned), has_alpha)?;
+        let pixel = argb.to_le_bytes();
+        for chunk in out.pixels.as_chunks_mut::<4>().0 {
+            *chunk = pixel;
+        }
+        Ok(out)
+    }
+
     pub(crate) fn capture_screen(layers: &[Layer<'_>]) -> Result<Self> {
         let mut surface = Self::allocate(
             FRAME_WIDTH as i32,

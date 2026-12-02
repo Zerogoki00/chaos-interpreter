@@ -54,11 +54,29 @@ impl WallDateTime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplayProfile {
     pub direct3d_hal: bool,
+    /// Maximum texture edge size reported to `#SYSTEM_max_texture_size` (clamped to
+    /// native `{256, 512, 1024, 2048}`, defaulting to `2048`).
+    pub max_texture_size: u32,
+}
+
+impl DisplayProfile {
+    /// Clamp `max_texture_size` into the native `{256, 512, 1024, 2048}` tiers (`0x452225`).
+    pub fn clamped_max_texture_size(self) -> u32 {
+        match self.max_texture_size {
+            0..=256 => 256,
+            257..=512 => 512,
+            513..=1024 => 1024,
+            _ => 2048,
+        }
+    }
 }
 
 impl Default for DisplayProfile {
     fn default() -> Self {
-        Self { direct3d_hal: true }
+        Self {
+            direct3d_hal: true,
+            max_texture_size: 2048,
+        }
     }
 }
 
