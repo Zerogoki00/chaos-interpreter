@@ -576,3 +576,169 @@ fn start_movie_pictures_match_the_x86_sprite() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn installed_ogg_vorbis_ch00_and_00100010ta_timing_loop_seek_amplitude_and_wait_play() -> Result<()>
+{
+    use nss_emulator::host::HeadlessHost;
+    use nss_emulator::sound::{
+        AudioBackend, Playback, SoftwareAudio, SoundId, SoundSource, MIXER_SAMPLE_RATE,
+    };
+
+    let vfs = Vfs::mount(&game_dir())?;
+
+    // 1. CH00.ogg (stereo 44.1 kHz BGM, 43,832 ms): bit-exact seek parity at 2,981 ms,
+    // sample-accurate SetLoopPoint(2981, 43832) wrap, live amplitude, and loop-off EOF.
+    let ch00_asset = vfs.resolve(b"sound/bgm/ch00.ogg")?;
+    let mut linear = SoftwareAudio::new();
+    let mut seeked = SoftwareAudio::new();
+    let ch00 = SoundId(1);
+    let src = SoundSource {
+        category: Category::Bgm,
+        asset: Some(ch00_asset),
+    };
+    linear.create(ch00, &src)?;
+    seeked.create(ch00, &src)?;
+    assert_eq!(linear.duration_ms(ch00), 43_832);
+    assert_eq!(linear.remain_ms(ch00), 0);
+
+    linear.set_playback(ch00, Playback::Playing);
+    let target_frame = (2_981u64 * MIXER_SAMPLE_RATE as u64 / 1_000) as usize;
+    let mut skip_buf = vec![0.0f32; 4096 * 2];
+    let mut remaining = target_frame;
+    while remaining > 0 {
+        let chunk = remaining.min(4096);
+        linear.mix_into(&mut skip_buf[..chunk * 2]);
+        remaining -= chunk;
+    }
+    let mut linear_tail = vec![0.0f32; 2048 * 2];
+    linear.mix_into(&mut linear_tail);
+
+    seeked.set_playback(ch00, Playback::Playing);
+    seeked.seek_ms(ch00, 2_981);
+    let mut seeked_tail = vec![0.0f32; 2048 * 2];
+    seeked.mix_into(&mut seeked_tail);
+
+    let max_diff = linear_tail
+        .iter()
+        .zip(seeked_tail.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-6,
+        "Vorbis seek_ms(2981) drifted from linear decode by {max_diff}"
+    );
+    assert!(
+        seeked_tail.iter().any(|&s| s.abs() > 0.01),
+        "expected audible non-zero PCM in CH00.ogg at 2,981 ms"
+    );
+
+    // Test SetLoopPoint(2981, 43832) wrapping across the end of CH00.ogg.
+    seeked.set_loop_point(ch00, 2_981, 43_832);
+    seeked.set_loop(ch00, true);
+    seeked.seek_ms(ch00, 43_700);
+    assert_eq!(seeked.position_ms(ch00), 43_700);
+    assert_eq!(seeked.remain_ms(ch00), 132);
+    seeked.advance_to(200);
+    assert!(seeked.is_playing(ch00));
+    let wrapped_pos = seeked.position_ms(ch00);
+    assert!(
+        (2_981..3_200).contains(&wrapped_pos),
+        "expected CH00 loop wrap into 2981..3200 ms, got {wrapped_pos} ms"
+    );
+    assert!(
+        seeked.amplitude(ch00) > 0,
+        "expected non-zero SoundAmplitude on CH00.ogg after loop wrap"
+    );
+
+    // Turning looping off lets CH00.ogg finish cleanly at EOF.
+    seeked.set_loop(ch00, false);
+    seeked.seek_ms(ch00, 43_700);
+    seeked.advance_to(400);
+    assert!(!seeked.is_playing(ch00));
+    assert_eq!(seeked.remain_ms(ch00), 0);
+    assert_eq!(seeked.amplitude(ch00), 0);
+
+    // 2. voice/ch01/00100010ta.ogg (mono 44.1 kHz VOICE, 2,640 ms) driven end-to-end
+    // through an NSS script exercising DurationTime, RemainTime, PassageTime,
+    // SoundAmplitude, SetStream, and WaitPlay waking at real Vorbis EOF.
+    let tmp = std::env::temp_dir().join(format!("nss_installed_audio_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("nss"))?;
+    std::fs::create_dir_all(tmp.join("voice/ch01"))?;
+    std::fs::copy(
+        game_dir().join("voice/ch01/00100010ta.ogg"),
+        tmp.join("voice/ch01/00100010ta.ogg"),
+    )?;
+    std::fs::write(
+        tmp.join("nss/00_boot.nss"),
+        b"\nchapter main {\n\
+            CreateSound(\"v\", VOICE, \"voice/ch01/00100010ta\");\n\
+            $dur = DurationTime(\"v\");\n\
+            $rem0 = RemainTime(\"v\");\n\
+            Request(\"v\", Play);\n\
+            $rem_play = RemainTime(\"v\");\n\
+            Wait(250);\n\
+            $amp_lead = SoundAmplitude(\"v\");\n\
+            Wait(450);\n\
+            $rem_700 = RemainTime(\"v\");\n\
+            $pas_700 = PassageTime(\"v\");\n\
+            $amp_700 = SoundAmplitude(\"v\");\n\
+            SetStream(\"v\", 2000);\n\
+            $rem_seek = RemainTime(\"v\");\n\
+            WaitPlay(\"v\", null);\n\
+            $rem_eof = RemainTime(\"v\");\n\
+            $amp_eof = SoundAmplitude(\"v\");\n\
+        }\n",
+    )?;
+
+    let run_result = (|| -> Result<()> {
+        let tmp_vfs = Vfs::mount(&tmp)?;
+        let ctx = ScriptContext::load(&tmp_vfs, b"nss/00_boot.nss", b"main")?;
+        let mut vm = Vm::with_host(&ctx, tmp_vfs, Box::new(HeadlessHost::with_software_audio()));
+        for _ in 0..500 {
+            if vm.step()?.is_some() {
+                continue;
+            }
+            if vm.position().is_none() {
+                break;
+            }
+            let deadline = vm
+                .next_deadline()
+                .context("VM stalled waiting for WaitPlay on 00100010ta.ogg")?;
+            vm.advance_to(deadline)?;
+        }
+        assert!(vm.position().is_none(), "script did not complete WaitPlay");
+        assert_eq!(vm.variables.get(b"$dur"), Some(&Value::Number(2_640.0)));
+        assert_eq!(vm.variables.get(b"$rem0"), Some(&Value::Number(0.0)));
+        assert_eq!(
+            vm.variables.get(b"$rem_play"),
+            Some(&Value::Number(2_640.0))
+        );
+        // 00100010ta.ogg has ~500 ms of leading digital silence before speech begins.
+        assert_eq!(vm.variables.get(b"$amp_lead"), Some(&Value::Number(0.0)));
+        assert_eq!(vm.variables.get(b"$rem_700"), Some(&Value::Number(1_940.0)));
+        assert_eq!(vm.variables.get(b"$pas_700"), Some(&Value::Number(700.0)));
+        let amp = match vm.variables.get(b"$amp_700") {
+            Some(Value::Number(v)) => *v,
+            other => anyhow::bail!("unexpected $amp_700: {other:?}"),
+        };
+        assert!(
+            amp > 0.0,
+            "expected non-zero SoundAmplitude on 00100010ta.ogg during speech at 700 ms"
+        );
+        assert_eq!(vm.variables.get(b"$rem_seek"), Some(&Value::Number(640.0)));
+        assert_eq!(vm.variables.get(b"$rem_eof"), Some(&Value::Number(0.0)));
+        assert_eq!(vm.variables.get(b"$amp_eof"), Some(&Value::Number(0.0)));
+        // 700 ms wait + ~640 ms remaining after SetStream(2000) -> ~1340..1345 ms guest time.
+        assert!(
+            (1_340..=1_345).contains(&vm.guest_time_ms()),
+            "unexpected WaitPlay completion time {} ms",
+            vm.guest_time_ms()
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    run_result
+}

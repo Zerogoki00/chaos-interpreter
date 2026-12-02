@@ -22,6 +22,7 @@ pub struct Movie {
     pub looping: bool,
     pub(crate) clock: MovieClock,
     pub(crate) last_copy: u64,
+    pub(crate) seek_offset_ms: u64,
 }
 
 impl Movie {
@@ -61,18 +62,20 @@ impl Movie {
         looping: bool,
         mut clock: MovieClock,
         last_copy: u64,
+        seek_offset_ms: u64,
         now: u64,
     ) -> Result<Self> {
         let elapsed = match clock {
             MovieClock::Playing { started_at } => {
-                if last_copy >= started_at {
+                let delta = if last_copy >= started_at {
                     last_copy - started_at
                 } else {
                     now.saturating_sub(started_at)
-                }
+                };
+                delta.saturating_add(seek_offset_ms)
             }
             MovieClock::Paused { elapsed } => elapsed,
-            MovieClock::Stopped => 0,
+            MovieClock::Stopped => seek_offset_ms,
         };
         decoder.sample(elapsed, looping)?;
         if matches!(clock, MovieClock::Playing { .. }) && decoder.finished() {
@@ -86,6 +89,7 @@ impl Movie {
             looping,
             clock,
             last_copy,
+            seek_offset_ms,
         })
     }
 
@@ -95,7 +99,9 @@ impl Movie {
         };
         // The DirectShow update at 0x456FC1 copies a new sample at most every 32 ms.
         if now.saturating_sub(self.last_copy) >= 32 {
-            let elapsed = now.saturating_sub(started_at);
+            let elapsed = now
+                .saturating_sub(started_at)
+                .saturating_add(self.seek_offset_ms);
             self.decoder
                 .sample(elapsed, self.looping)
                 .with_context(|| {
@@ -109,12 +115,41 @@ impl Movie {
         Ok(())
     }
 
+    pub(super) fn seek_ms(&mut self, ms: u64, now: u64) -> Result<()> {
+        self.decoder
+            .sample(ms, self.looping)
+            .with_context(|| format!("seeking movie {} to {ms} ms", self.path().display()))?;
+        self.last_copy = now;
+        match self.clock {
+            MovieClock::Playing { .. } => {
+                if self.decoder.finished() {
+                    self.clock = MovieClock::Stopped;
+                    self.seek_offset_ms = 0;
+                } else {
+                    self.clock = MovieClock::Playing { started_at: now };
+                    self.seek_offset_ms = ms;
+                }
+            }
+            MovieClock::Paused { .. } => {
+                self.clock = MovieClock::Paused { elapsed: ms };
+                self.seek_offset_ms = 0;
+            }
+            MovieClock::Stopped => {
+                self.seek_offset_ms = ms;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn request(&mut self, word: &[u8], now: u64) -> Result<()> {
         match (word, &self.clock) {
-            (b"Stop", MovieClock::Stopped) => {}
+            (b"Stop", MovieClock::Stopped) => {
+                self.seek_offset_ms = 0;
+            }
             (b"Play" | b"Stop", _) => {
                 self.decoder.sample(0, self.looping)?;
                 self.last_copy = now;
+                self.seek_offset_ms = 0;
                 self.clock = if word == b"Play" && !self.decoder.finished() {
                     MovieClock::Playing { started_at: now }
                 } else {
@@ -123,13 +158,15 @@ impl Movie {
             }
             (b"Pause", MovieClock::Playing { started_at }) => {
                 self.clock = MovieClock::Paused {
-                    elapsed: now.saturating_sub(*started_at),
+                    elapsed: now
+                        .saturating_sub(*started_at)
+                        .saturating_add(self.seek_offset_ms),
                 };
+                self.seek_offset_ms = 0;
             }
             (b"Resume", MovieClock::Paused { elapsed }) => {
-                self.clock = MovieClock::Playing {
-                    started_at: now.saturating_sub(*elapsed),
-                };
+                self.seek_offset_ms = *elapsed;
+                self.clock = MovieClock::Playing { started_at: now };
             }
             _ => {}
         }
@@ -197,6 +234,7 @@ impl Scene {
                         looping,
                         clock,
                         last_copy: now,
+                        seek_offset_ms: 0,
                     }))
                 },
             );

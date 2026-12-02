@@ -207,15 +207,15 @@ impl EvalContext for VmEvalContext<'_> {
     }
 
     fn remain_time(&self, target: &[u8]) -> Result<u64> {
-        Ok(self
-            .scene
-            .map_or(0, |scene| scene.remain_time(self.scope, target)))
+        Ok(self.scene.map_or(0, |scene| {
+            scene.remain_time_with(self.scope, target, self.host.audio())
+        }))
     }
 
     fn duration_time(&self, target: &[u8]) -> Result<u64> {
-        Ok(self
-            .scene
-            .map_or(0, |scene| scene.duration_time(self.scope, target)))
+        Ok(self.scene.map_or(0, |scene| {
+            scene.duration_time_with(self.scope, target, self.host.audio())
+        }))
     }
 
     fn passage_time(&self, target: &[u8]) -> Result<u64> {
@@ -994,6 +994,13 @@ impl Vm {
                     .as_mut()
                     .unwrap()
                     .set_alias(scope, target, bound.get(1))?;
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::SetStream => {
+                let target = bound.get_or_empty(0);
+                let ms = decimal(bound.get_or_empty(1));
+                let scene = self.scene.as_mut().unwrap();
+                scene.set_stream(scope, target, ms, self.host.audio_mut())?;
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetLoopPoint => {

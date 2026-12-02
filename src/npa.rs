@@ -204,6 +204,12 @@ pub struct MemberStream {
     seed: u8,
 }
 
+impl MemberStream {
+    pub(crate) fn len(&self) -> u64 {
+        self.length
+    }
+}
+
 impl Read for MemberStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let limit = self

@@ -817,3 +817,77 @@ fn native_title_exit_flow_plays_movie_and_requests_exit() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn native_prologue_with_software_audio_provides_live_voice_timing_and_amplitude() -> Result<()> {
+    use nss_emulator::scene::SceneScope;
+
+    let vfs = Vfs::mount(&game_dir())?;
+    let ctx = ScriptContext::boot(&vfs)?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+
+    let now = reach_menu(&mut vm, &ctx, None)?;
+    // On the title menu, InitBGM created @CH00 (43,832 ms) and TitleLogo is looping @CH01.
+    let ch00_id = vm
+        .scene()
+        .unwrap()
+        .sound_id(SceneScope::ROOT, b"@CH00")
+        .context("missing @CH00 on title")?;
+    assert_eq!(vm.host().audio().duration_ms(ch00_id), 43_832);
+    assert!(!vm.host().audio().is_playing(ch00_id));
+
+    let ch01_id = vm
+        .scene()
+        .unwrap()
+        .sound_id(SceneScope::ROOT, b"@CH01")
+        .context("missing @CH01 on title")?;
+    assert!(vm.host().audio().duration_ms(ch01_id) > 0);
+    assert!(vm.host().audio().is_playing(ch01_id));
+
+    advance_menu_to(&mut vm, now + START_INPUT_DELAY_MS)?;
+    vm.click(Some((110, 88)));
+    let (pre_frame, pre_pc) = run_until_dialogue(&mut vm)?;
+    assert_prologue_state(&vm, pre_frame, pre_pc, true)?;
+
+    // Right at `<PRE box10>` `[text001]`, `タクミ１` (`00100010ta.ogg`) is live and ready for
+    // `$待ち時間 = RemainTime("タクミ１");`!
+    let takumi_name = guest_bytes("@タクミ１")?;
+    let takumi_id = vm
+        .scene()
+        .unwrap()
+        .sound_id(SceneScope::ROOT, &takumi_name)
+        .context("missing @タクミ１ voice at [text001]")?;
+    let rain_se_id = vm
+        .scene()
+        .unwrap()
+        .sound_id(SceneScope::ROOT, b"@SE01")
+        .context("missing @SE01 rain sound at [text001]")?;
+    assert!(vm.host().audio().is_playing(rain_se_id));
+    assert!(vm.host().audio().duration_ms(rain_se_id) > 0);
+    assert!(vm.host().audio().is_playing(takumi_id));
+    assert_eq!(vm.host().audio().duration_ms(takumi_id), 2_640);
+    assert_eq!(vm.host().audio().remain_ms(takumi_id), 2_640);
+
+    // Advancing 700 ms moves past the 500 ms lead-in silence into active speech,
+    // updating RemainTime and live 4-sample PCM SoundAmplitude.
+    let t0 = vm.guest_time_ms();
+    vm.advance_to(t0 + 700)?;
+    assert_eq!(vm.host().audio().remain_ms(takumi_id), 1_940);
+    assert!(
+        vm.host().audio().amplitude(takumi_id) > 0,
+        "expected non-zero live voice amplitude at +700 ms"
+    );
+
+    // Consuming Load(9999, true) with SoftwareAudio restores cleanly and replays to [text001].
+    vm.load_save(9999, true)?;
+    let (replayed_frame, replayed_pc) = run_until_dialogue(&mut vm)?;
+    assert_eq!((replayed_frame, replayed_pc), (pre_frame, pre_pc));
+    let takumi_id_replayed = vm
+        .scene()
+        .unwrap()
+        .sound_id(SceneScope::ROOT, &takumi_name)
+        .context("missing replayed @タクミ１ voice")?;
+    assert_eq!(vm.host().audio().remain_ms(takumi_id_replayed), 2_640);
+    Ok(())
+}

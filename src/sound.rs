@@ -1,7 +1,19 @@
+mod decode;
+mod mixer;
+#[cfg(target_os = "linux")]
+mod sdl;
+
 use crate::vfs::{Asset, Vfs};
 use anyhow::Result;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub use mixer::{
+    centibels_to_linear, native_gain_linear, native_pan_gains, native_pcm_amplitude_16,
+    native_pcm_amplitude_8, native_volume_centibels, SoftwareAudio, MIXER_SAMPLE_RATE,
+};
+#[cfg(target_os = "linux")]
+pub use sdl::SdlAudio;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SoundId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +67,30 @@ pub trait AudioBackend {
     fn set_pan(&mut self, _id: SoundId, _pan: i32) {}
     fn set_frequency(&mut self, _id: SoundId, _factor: i32) {}
     fn set_category_gain(&mut self, _cat: Category, _enabled: bool, _vol: i32) {}
+    /// Advance deterministic headless playback to guest timestamp `now_ms`.
+    /// Real-time backends (such as [`SdlAudio`]) leave this as a no-op.
+    fn advance_to(&mut self, _now_ms: u64) {}
+    /// Synchronize the backend's headless guest clock epoch without advancing streams
+    /// (for example after `Load` restores an earlier `guest_time_ms`).
+    fn sync_clock_ms(&mut self, _now_ms: u64) {}
+    /// Total duration of the sound stream in milliseconds (`0` for `SILENT` or unknown).
+    fn duration_ms(&self, _id: SoundId) -> u64 {
+        0
+    }
+    /// Current stream cursor position in milliseconds.
+    fn position_ms(&self, _id: SoundId) -> u64 {
+        0
+    }
+    /// Remaining stream duration in milliseconds (`0` when stopped, `SILENT`, or unknown,
+    /// matching native `0x461230`).
+    fn remain_ms(&self, _id: SoundId) -> u64 {
+        0
+    }
+    /// Estimated guest milliseconds until a non-looping playing sound naturally reaches EOF
+    /// (accounting for playback frequency factor), or `None` if stopped, paused, looping, or unknown.
+    fn time_until_eof_ms(&self, _id: SoundId) -> Option<u64> {
+        None
+    }
     fn amplitude(&self, _id: SoundId) -> u32 {
         0
     }
@@ -84,3 +120,6 @@ pub(crate) fn find_asset(vfs: &Vfs, path: &[u8]) -> Result<Option<Asset>> {
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests;

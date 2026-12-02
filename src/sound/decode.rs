@@ -1,0 +1,931 @@
+//! Streaming audio decoders over [`AssetStream`] for Ogg Vorbis (pure-Rust `symphonia`),
+//! PCM WAVE, and synthetic `SILENT` streams.
+
+use crate::sound::{Category, SoundSource};
+use crate::vfs::AssetStream;
+use anyhow::{bail, ensure, Context, Result};
+use std::io::{self, Read, Seek, SeekFrom};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_VORBIS};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::default::codecs::VorbisDecoder;
+use symphonia::default::formats::OggReader;
+
+/// Default sample rate for `SILENT` streams (matches native primary buffer default).
+pub(crate) const SILENT_SAMPLE_RATE: u32 = 44_100;
+
+/// Maximum Vorbis block size (`bs1 <= 8192`) used as initial pre-roll when seeking so the MDCT
+/// overlap-add window is fully primed before the target sample frame.
+const VORBIS_SEEK_PREROLL_FRAMES: u64 = 8_192;
+
+/// Escalating seek pre-roll distances (in frames) used to recover if `OggReader::seek`
+/// overshoots `target_ts` or hits premature EOF on a continuation/final page.
+const VORBIS_SEEK_PREROLLS: [u64; 3] = [VORBIS_SEEK_PREROLL_FRAMES, 65_536, u64::MAX];
+
+/// Tail window scanned to locate the penultimate and final Ogg audio page granule positions
+/// (`4 * OGG_PAGE_MAX_SIZE`, guaranteeing at least the final two pages are seen).
+const OGG_TAIL_SCAN_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct OggPageBounds {
+    /// True when the very first audio page of the Vorbis bitstream also carries the EOS flag.
+    is_single_audio_page: bool,
+    /// Granule position of the penultimate audio page (strictly before the EOS page), if any.
+    last_page_prev_absgp: Option<u64>,
+    /// Granule position of the EOS (final) audio page, if found.
+    last_page_absgp: Option<u64>,
+}
+
+/// Inspect Ogg page headers at the start and tail of `stream` without decoding audio packets.
+///
+/// This works around two `symphonia-format-ogg` 0.5 quirks:
+/// 1. On single-audio-page Vorbis clips, `inspect_start_page` mistakes trailing EOS padding for
+///    leading `start_delay`, which would chop samples from frame 0 after a seek when gapless
+///    trimming is enabled.
+/// 2. On multi-page Vorbis files whose final EOS page is also a continuation page (`htype & 5 == 5`),
+///    `inspect_end_page` underestimates `end_delay` and shifts every packet timestamp on the final
+///    page backwards by `-end_delay`.
+fn probe_ogg_page_bounds(stream: &mut AssetStream) -> OggPageBounds {
+    let mut bounds = OggPageBounds::default();
+    let Ok(file_len) = stream.byte_len() else {
+        return bounds;
+    };
+    if file_len < 27 || stream.seek(SeekFrom::Start(0)).is_err() {
+        return bounds;
+    }
+
+    // 1. Walk pages from offset 0 until the first audio page of the BOS Vorbis stream.
+    let mut target_serial: Option<u32> = None;
+    let mut page_pos = 0u64;
+    let mut header_buf = [0u8; 27];
+    let mut segs_buf = [0u8; 255];
+
+    for page_idx in 0..64 {
+        if page_pos.saturating_add(27) > file_len || stream.seek(SeekFrom::Start(page_pos)).is_err()
+        {
+            break;
+        }
+        if stream.read_exact(&mut header_buf).is_err() || &header_buf[0..4] != b"OggS" {
+            break;
+        }
+        if header_buf[4] != 0 {
+            break;
+        }
+        let htype = header_buf[5];
+        let granule = i64::from_le_bytes(header_buf[6..14].try_into().unwrap());
+        let serial = u32::from_le_bytes(header_buf[14..18].try_into().unwrap());
+        let nsegs = usize::from(header_buf[26]);
+        if nsegs > 0 && stream.read_exact(&mut segs_buf[..nsegs]).is_err() {
+            break;
+        }
+        let body_len: u64 = segs_buf[..nsegs].iter().map(|&b| u64::from(b)).sum();
+        let body_pos = page_pos + 27 + nsegs as u64;
+        let next_pos = body_pos.saturating_add(body_len);
+        if next_pos > file_len {
+            break;
+        }
+
+        if (htype & 0x02) != 0 && target_serial.is_none() {
+            // Check BOS payload starts with Vorbis identification packet `\x01vorbis`.
+            let mut ident = [0u8; 7];
+            if body_len >= 7 && stream.read_exact(&mut ident).is_ok() && &ident == b"\x01vorbis" {
+                target_serial = Some(serial);
+            }
+        } else if Some(serial) == target_serial {
+            let is_eos = (htype & 0x04) != 0;
+            // Vorbis header pages carry granulepos 0 (or -1 while spanning); the first page with
+            // positive granulepos (or EOS after the BOS page) is the first audio page.
+            if granule > 0 || (is_eos && page_idx > 0) {
+                if is_eos {
+                    bounds.is_single_audio_page = true;
+                    if granule >= 0 {
+                        bounds.last_page_absgp = Some(granule as u64);
+                    }
+                    let _ = stream.seek(SeekFrom::Start(0));
+                    return bounds;
+                }
+                break;
+            }
+        }
+        page_pos = next_pos;
+    }
+
+    let Some(serial) = target_serial else {
+        let _ = stream.seek(SeekFrom::Start(0));
+        return bounds;
+    };
+
+    // 2. Multi-page stream: scan the trailing 256 KiB to find the penultimate and EOS granulepos.
+    let tail_start = file_len.saturating_sub(OGG_TAIL_SCAN_BYTES);
+    let tail_len = (file_len - tail_start) as usize;
+    let mut tail = vec![0u8; tail_len];
+    if stream.seek(SeekFrom::Start(tail_start)).is_ok() && stream.read_exact(&mut tail).is_ok() {
+        let parse_page_at = |off: usize| -> Option<(u8, i64, u32, usize)> {
+            if off.checked_add(27)? > tail.len() || &tail[off..off + 4] != b"OggS" {
+                return None;
+            }
+            if tail[off + 4] != 0 {
+                return None;
+            }
+            let htype = tail[off + 5];
+            let granule = i64::from_le_bytes(tail[off + 6..off + 14].try_into().ok()?);
+            let page_serial = u32::from_le_bytes(tail[off + 14..off + 18].try_into().ok()?);
+            let nsegs = usize::from(tail[off + 26]);
+            let segs_end = off.checked_add(27)?.checked_add(nsegs)?;
+            if segs_end > tail.len() {
+                return None;
+            }
+            let body_len: usize = tail[off + 27..segs_end]
+                .iter()
+                .map(|&b| usize::from(b))
+                .sum();
+            let next = segs_end.checked_add(body_len)?;
+            if next > tail.len() {
+                return None;
+            }
+            if next < tail.len() && (next + 4 > tail.len() || &tail[next..next + 4] != b"OggS") {
+                return None;
+            }
+            Some((htype, granule, page_serial, next))
+        };
+
+        // Locate the first valid Ogg page sync inside `tail`, then walk page-by-page.
+        let mut cursor = (0..tail.len().saturating_sub(26))
+            .find(|&i| &tail[i..i + 4] == b"OggS" && parse_page_at(i).is_some());
+        let mut prev_absgp: Option<u64> = None;
+        let mut last_absgp: Option<u64> = None;
+        while let Some(off) = cursor {
+            let Some((htype, granule, page_serial, next)) = parse_page_at(off) else {
+                break;
+            };
+            if page_serial == serial {
+                if granule > 0 {
+                    prev_absgp = last_absgp;
+                    last_absgp = Some(granule as u64);
+                }
+                if (htype & 0x04) != 0 {
+                    break;
+                }
+            }
+            cursor = (next < tail.len()).then_some(next);
+        }
+        bounds.last_page_prev_absgp = prev_absgp;
+        bounds.last_page_absgp = last_absgp;
+    }
+
+    let _ = stream.seek(SeekFrom::Start(0));
+    bounds
+}
+
+/// Native PCM bit depth preserved for the 4-sample amplitude estimator (`0x4626D0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SampleDepth {
+    /// Unsigned 8-bit PCM shifted by `-128` into `-128..=127` (`scale = 1 / 128`).
+    Pcm8,
+    /// Signed 16-bit PCM in `-32768..=32767` (`scale = 1 / 32768`).
+    Pcm16,
+}
+
+impl SampleDepth {
+    #[inline]
+    pub(crate) fn scale(self) -> f32 {
+        match self {
+            Self::Pcm8 => 1.0 / 128.0,
+            Self::Pcm16 => 1.0 / 32768.0,
+        }
+    }
+}
+
+/// Static stream properties discovered when probing an audio source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamInfo {
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+    pub(crate) depth: SampleDepth,
+    pub(crate) total_frames: u64,
+}
+
+impl StreamInfo {
+    /// Truncated stream duration in milliseconds (`0x46171A`).
+    pub(crate) fn duration_ms(self) -> u64 {
+        if self.sample_rate == 0 {
+            0
+        } else {
+            ((u128::from(self.total_frames) * 1000) / u128::from(self.sample_rate)) as u64
+        }
+    }
+}
+
+/// Streaming decoder backing one live sound object.
+pub(crate) enum AudioDecoder {
+    Vorbis(Box<VorbisStream>),
+    Wav(WavStream),
+    Silent,
+}
+
+impl AudioDecoder {
+    /// Open a streaming decoder matching native `0x461630` probe order:
+    /// `SILENT` -> Ogg Vorbis -> PCM WAVE fallback.
+    pub(crate) fn open(src: &SoundSource) -> Result<Self> {
+        if src.category == Category::Silent {
+            return Ok(Self::Silent);
+        }
+        let asset = src
+            .asset
+            .as_ref()
+            .context("non-silent sound source is missing its VFS asset")?;
+
+        let stream = asset
+            .open_stream()
+            .with_context(|| format!("opening audio stream {asset}"))?;
+        let vorbis_err = match VorbisStream::open(stream) {
+            Ok(vorbis) => return Ok(Self::Vorbis(Box::new(vorbis))),
+            Err(err) => err,
+        };
+
+        let stream = asset
+            .open_stream()
+            .with_context(|| format!("reopening audio stream {asset} for WAVE fallback"))?;
+        match WavStream::open(stream) {
+            Ok(wav) => Ok(Self::Wav(wav)),
+            Err(wav_err) => bail!(
+                "unrecognized audio stream {asset} (vorbis: {vorbis_err:#}; wav: {wav_err:#})"
+            ),
+        }
+    }
+
+    pub(crate) fn info(&self) -> StreamInfo {
+        match self {
+            Self::Vorbis(v) => v.info,
+            Self::Wav(w) => w.info,
+            Self::Silent => StreamInfo {
+                sample_rate: SILENT_SAMPLE_RATE,
+                channels: 2,
+                depth: SampleDepth::Pcm16,
+                total_frames: 0,
+            },
+        }
+    }
+
+    pub(crate) fn is_silent(&self) -> bool {
+        matches!(self, Self::Silent)
+    }
+
+    pub(crate) fn seek_frame(&mut self, frame: u64) -> Result<()> {
+        match self {
+            Self::Vorbis(v) => v.seek_frame(frame),
+            Self::Wav(w) => w.seek_frame(frame),
+            Self::Silent => Ok(()),
+        }
+    }
+
+    /// Decode up to `out.len()` stereo-expanded frames into `out` starting at the current decoder
+    /// cursor. Returns `0` at end of stream.
+    ///
+    /// For mono sources, both entries of `[i16; 2]` carry the mono sample so stereo mixing is
+    /// uniform while mono amplitude estimation reads channel 0.
+    pub(crate) fn read_frames(&mut self, out: &mut [[i16; 2]]) -> Result<usize> {
+        match self {
+            Self::Vorbis(v) => v.read_frames(out),
+            Self::Wav(w) => w.read_frames(out),
+            Self::Silent => {
+                out.fill([0, 0]);
+                Ok(out.len())
+            }
+        }
+    }
+}
+
+struct AssetMediaSource {
+    stream: AssetStream,
+    len: Option<u64>,
+}
+
+impl AssetMediaSource {
+    fn new(stream: AssetStream) -> Self {
+        let len = stream.byte_len().ok();
+        Self { stream, len }
+    }
+}
+
+impl Read for AssetMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl Seek for AssetMediaSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.stream.seek(pos)
+    }
+}
+
+impl MediaSource for AssetMediaSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.len
+    }
+}
+
+pub(crate) struct VorbisStream {
+    reader: OggReader,
+    decoder: VorbisDecoder,
+    track_id: u32,
+    start_ts: u64,
+    start_delay: u64,
+    is_single_audio_page: bool,
+    last_page_prev_absgp: Option<u64>,
+    info: StreamInfo,
+    sample_buf: Option<SampleBuffer<i16>>,
+    pending: Vec<[i16; 2]>,
+    pending_pos: usize,
+    leading_silence: u64,
+    /// Next frame index that `read_frames` will return (relative to `start_ts + start_delay`).
+    current_frame: u64,
+    eof: bool,
+}
+
+impl VorbisStream {
+    fn open(mut stream: AssetStream) -> Result<Self> {
+        let bounds = probe_ogg_page_bounds(&mut stream);
+        let mss =
+            MediaSourceStream::new(Box::new(AssetMediaSource::new(stream)), Default::default());
+        // Disable `enable_gapless` so `symphonia-format-ogg` does not apply its buggy single-page
+        // `start_delay` trim or shifted final-page `end_delay` timestamps; `VorbisStream` trims
+        // leading delay (multi-page only) and trailing EOS padding directly.
+        let mut reader = OggReader::try_new(
+            mss,
+            &FormatOptions {
+                enable_gapless: false,
+                ..Default::default()
+            },
+        )
+        .context("opening Ogg container")?;
+
+        let track = reader
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec == CODEC_TYPE_VORBIS)
+            .context("Ogg stream contains no Vorbis audio track")?;
+        let track_id = track.id;
+        let params = track.codec_params.clone();
+        let sample_rate = params
+            .sample_rate
+            .filter(|&r| r > 0)
+            .context("Vorbis track missing valid sample rate")?;
+        let channel_count = params
+            .channels
+            .map(|c| c.count())
+            .filter(|&c| c > 0)
+            .context("Vorbis track missing channel layout")?;
+        let channels = channel_count.min(2) as u16;
+        let start_ts = params.start_ts;
+        let start_delay = if bounds.is_single_audio_page {
+            0
+        } else {
+            u64::from(params.delay.unwrap_or(0))
+        };
+        let mut decoder = VorbisDecoder::try_new(&params, &DecoderOptions::default())
+            .context("creating Vorbis decoder")?;
+
+        let total_frames = if let Some(end_absgp) = bounds.last_page_absgp {
+            end_absgp.saturating_sub(start_ts)
+        } else if let Some(n) = params.n_frames {
+            n.saturating_sub(start_delay)
+                .saturating_sub(u64::from(params.padding.unwrap_or(0)))
+        } else {
+            // Rare fallback when the Ogg container lacks a trailing granulepos: scan once.
+            let mut counted = 0u64;
+            loop {
+                match reader.next_packet() {
+                    Ok(packet) => {
+                        if packet.track_id() != track_id {
+                            continue;
+                        }
+                        if let Ok(decoded) = decoder.decode(&packet) {
+                            counted = counted.saturating_add(decoded.frames() as u64);
+                        }
+                    }
+                    Err(SymphoniaError::IoError(err))
+                        if err.kind() == io::ErrorKind::UnexpectedEof =>
+                    {
+                        break;
+                    }
+                    Err(SymphoniaError::ResetRequired) => {
+                        decoder.reset();
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            let _ = reader.seek(
+                SeekMode::Accurate,
+                SeekTo::TimeStamp {
+                    ts: start_ts,
+                    track_id,
+                },
+            );
+            decoder.reset();
+            counted.saturating_sub(start_delay)
+        };
+
+        let mut vorbis = Self {
+            reader,
+            decoder,
+            track_id,
+            start_ts,
+            start_delay,
+            is_single_audio_page: bounds.is_single_audio_page,
+            last_page_prev_absgp: bounds.last_page_prev_absgp,
+            info: StreamInfo {
+                sample_rate,
+                channels,
+                depth: SampleDepth::Pcm16,
+                total_frames,
+            },
+            sample_buf: None,
+            pending: Vec::new(),
+            pending_pos: 0,
+            leading_silence: 0,
+            current_frame: 0,
+            eof: total_frames == 0,
+        };
+        if start_delay > 0 && total_frames > 0 {
+            vorbis.seek_frame(0)?;
+        }
+        Ok(vorbis)
+    }
+
+    fn seek_frame(&mut self, frame: u64) -> Result<()> {
+        let target = frame.min(self.info.total_frames);
+        self.pending.clear();
+        self.pending_pos = 0;
+        self.leading_silence = 0;
+        self.current_frame = target;
+        if target >= self.info.total_frames {
+            self.eof = true;
+            return Ok(());
+        }
+        self.eof = false;
+
+        let target_ts = self
+            .start_ts
+            .saturating_add(self.start_delay)
+            .saturating_add(target);
+
+        if self.is_single_audio_page || (target == 0 && self.start_delay == 0) {
+            self.reader
+                .seek(
+                    SeekMode::Accurate,
+                    SeekTo::TimeStamp {
+                        ts: self.start_ts,
+                        track_id: self.track_id,
+                    },
+                )
+                .with_context(|| format!("seeking Vorbis stream to frame {target}"))?;
+            self.decoder.reset();
+            if target_ts == self.start_ts {
+                return Ok(());
+            }
+            return self.advance_to_ts_from_start(target_ts);
+        }
+
+        // Anchor strictly before the final EOS page when seeking near EOF so we prime and anchor
+        // timestamps on a non-final page whose granulepos is exact (avoiding `symphonia-format-ogg`
+        // final-page continuation timestamp skew).
+        let anchor_ts = match self.last_page_prev_absgp {
+            Some(prev) => target_ts.min(prev.saturating_add(self.start_delay)),
+            None => target_ts,
+        };
+
+        let mut tried_start = false;
+        for &preroll in &VORBIS_SEEK_PREROLLS {
+            let prime_ts = if preroll == u64::MAX {
+                self.start_ts
+            } else {
+                anchor_ts.saturating_sub(preroll).max(self.start_ts)
+            };
+            if prime_ts == self.start_ts {
+                if tried_start {
+                    break;
+                }
+                tried_start = true;
+            }
+            self.pending.clear();
+            self.pending_pos = 0;
+            self.leading_silence = 0;
+            self.reader
+                .seek(
+                    SeekMode::Accurate,
+                    SeekTo::TimeStamp {
+                        ts: prime_ts,
+                        track_id: self.track_id,
+                    },
+                )
+                .with_context(|| format!("seeking Vorbis stream to frame {target}"))?;
+            self.decoder.reset();
+
+            if prime_ts == self.start_ts {
+                return self.advance_to_ts_from_start(target_ts);
+            }
+            if self.advance_to_ts_from_midstream(target_ts)? {
+                return Ok(());
+            }
+        }
+        self.eof = true;
+        Ok(())
+    }
+
+    fn is_before_last_page(&self, ts: u64) -> bool {
+        !self.is_single_audio_page
+            && self
+                .last_page_prev_absgp
+                .is_none_or(|prev| ts < prev.saturating_add(self.start_delay))
+    }
+
+    fn advance_to_ts_from_start(&mut self, target_ts: u64) -> Result<()> {
+        let mut stream_ts = self.start_ts;
+        loop {
+            let Some((pkt_ts, frames_decoded)) = self.decode_next_packet()? else {
+                self.eof = true;
+                return Ok(());
+            };
+            if frames_decoded == 0 {
+                continue;
+            }
+            let cur_ts = if pkt_ts > stream_ts && self.is_before_last_page(stream_ts) {
+                pkt_ts
+            } else {
+                stream_ts
+            };
+            let cur_end = cur_ts.saturating_add(frames_decoded as u64);
+            stream_ts = cur_end;
+            if cur_end <= target_ts {
+                self.pending.clear();
+                self.pending_pos = 0;
+                continue;
+            }
+            if cur_ts > target_ts {
+                self.leading_silence = cur_ts - target_ts;
+                self.pending_pos = 0;
+            } else {
+                let skip = (target_ts - cur_ts) as usize;
+                self.pending_pos = skip.min(self.pending.len());
+            }
+            return Ok(());
+        }
+    }
+
+    fn advance_to_ts_from_midstream(&mut self, target_ts: u64) -> Result<bool> {
+        let mut stream_ts: Option<u64> = None;
+        loop {
+            let Some((pkt_ts, frames_decoded)) = self.decode_next_packet()? else {
+                return Ok(false);
+            };
+            if frames_decoded == 0 {
+                continue;
+            }
+            let cur_ts = match stream_ts {
+                None => {
+                    if pkt_ts > target_ts {
+                        // OggReader overshot `target_ts`; retry with a wider pre-roll.
+                        return Ok(false);
+                    }
+                    pkt_ts
+                }
+                Some(expected) => {
+                    if pkt_ts > expected && self.is_before_last_page(expected) {
+                        pkt_ts
+                    } else {
+                        expected
+                    }
+                }
+            };
+            let cur_end = cur_ts.saturating_add(frames_decoded as u64);
+            stream_ts = Some(cur_end);
+            if cur_end <= target_ts {
+                self.pending.clear();
+                self.pending_pos = 0;
+                continue;
+            }
+            if cur_ts > target_ts {
+                self.leading_silence = cur_ts - target_ts;
+                self.pending_pos = 0;
+            } else {
+                let skip = (target_ts - cur_ts) as usize;
+                self.pending_pos = skip.min(self.pending.len());
+            }
+            return Ok(true);
+        }
+    }
+
+    fn decode_next_packet(&mut self) -> Result<Option<(u64, usize)>> {
+        self.pending.clear();
+        self.pending_pos = 0;
+        loop {
+            let packet = match self.reader.next_packet() {
+                Ok(packet) => packet,
+                Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Ok(None);
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(err) => return Err(err).context("reading Ogg Vorbis packet"),
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+            let pkt_ts = packet.ts();
+            let decoded = match self.decoder.decode(&packet) {
+                Ok(decoded) => decoded,
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(err) => return Err(err).context("decoding Vorbis packet"),
+            };
+            let frames = decoded.frames();
+            if frames == 0 {
+                return Ok(Some((pkt_ts, 0)));
+            }
+            let spec = *decoded.spec();
+            let src_channels = spec.channels.count().max(1);
+            let need_realloc = self
+                .sample_buf
+                .as_ref()
+                .is_none_or(|buf| buf.capacity() < decoded.capacity() * src_channels);
+            if need_realloc {
+                self.sample_buf = Some(SampleBuffer::<i16>::new(decoded.capacity() as u64, spec));
+            }
+            let sample_buf = self.sample_buf.as_mut().unwrap();
+            sample_buf.copy_interleaved_ref(decoded);
+            let samples = sample_buf.samples();
+            self.pending.reserve(frames);
+            if src_channels == 1 {
+                for &s in samples.iter().take(frames) {
+                    self.pending.push([s, s]);
+                }
+            } else {
+                for chunk in samples.chunks_exact(src_channels).take(frames) {
+                    self.pending.push([chunk[0], chunk[1]]);
+                }
+            }
+            return Ok(Some((pkt_ts, frames)));
+        }
+    }
+
+    fn read_frames(&mut self, out: &mut [[i16; 2]]) -> Result<usize> {
+        let mut written = 0;
+        while written < out.len() {
+            let remaining_stream = self.info.total_frames.saturating_sub(self.current_frame);
+            if remaining_stream == 0 || self.eof {
+                self.eof = true;
+                break;
+            }
+            if self.leading_silence > 0 {
+                let want = (out.len() - written)
+                    .min(self.leading_silence as usize)
+                    .min(remaining_stream as usize);
+                out[written..written + want].fill([0, 0]);
+                self.leading_silence -= want as u64;
+                self.current_frame += want as u64;
+                written += want;
+                continue;
+            }
+            if self.pending_pos < self.pending.len() {
+                let avail = self.pending.len() - self.pending_pos;
+                let want = (out.len() - written)
+                    .min(avail)
+                    .min(remaining_stream as usize);
+                out[written..written + want]
+                    .copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + want]);
+                self.pending_pos += want;
+                self.current_frame += want as u64;
+                written += want;
+                continue;
+            }
+            match self.decode_next_packet()? {
+                Some((_, 0)) => continue,
+                Some(_) => continue,
+                None => {
+                    self.eof = true;
+                    break;
+                }
+            }
+        }
+        Ok(written)
+    }
+}
+
+/// PCM subformat GUID for `WAVE_FORMAT_EXTENSIBLE`: `00000001-0000-0010-8000-00aa00389b71`.
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+
+pub(crate) struct WavStream {
+    stream: AssetStream,
+    info: StreamInfo,
+    raw_bits_per_sample: u16,
+    block_align: u16,
+    data_offset: u64,
+    current_frame: u64,
+    scratch: Vec<u8>,
+}
+
+impl WavStream {
+    fn open(mut stream: AssetStream) -> Result<Self> {
+        let file_len = stream.byte_len().context("querying WAVE stream length")?;
+        stream.seek(SeekFrom::Start(0))?;
+        let mut riff = [0u8; 12];
+        stream
+            .read_exact(&mut riff)
+            .context("reading RIFF/WAVE header")?;
+        ensure!(
+            &riff[0..4] == b"RIFF" && &riff[8..12] == b"WAVE",
+            "not a RIFF/WAVE stream"
+        );
+
+        let mut fmt: Option<(u32, u16, u16, u16)> = None;
+        let mut data: Option<(u64, u64)> = None;
+
+        let mut pos = 12u64;
+        while pos.saturating_add(8) <= file_len {
+            stream.seek(SeekFrom::Start(pos))?;
+            let mut header = [0u8; 8];
+            if stream.read_exact(&mut header).is_err() {
+                break;
+            }
+            let chunk_id = &header[0..4];
+            let chunk_size = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap()));
+            let payload_start = pos + 8;
+
+            if chunk_id == b"fmt " {
+                ensure!(
+                    chunk_size >= 16,
+                    "WAVE fmt chunk too short ({chunk_size} bytes)"
+                );
+                let read_len = chunk_size.min(64) as usize;
+                let mut buf = vec![0u8; read_len];
+                stream
+                    .read_exact(&mut buf)
+                    .context("reading WAVE fmt chunk")?;
+                let format_tag = u16::from_le_bytes([buf[0], buf[1]]);
+                let channels = u16::from_le_bytes([buf[2], buf[3]]);
+                let sample_rate = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                let block_align = u16::from_le_bytes([buf[12], buf[13]]);
+                let bits_per_sample = u16::from_le_bytes([buf[14], buf[15]]);
+
+                let is_pcm = match format_tag {
+                    1 => true,
+                    0xFFFE if read_len >= 40 => buf[24..40] == KSDATAFORMAT_SUBTYPE_PCM,
+                    _ => false,
+                };
+                ensure!(is_pcm, "unsupported WAVE format tag 0x{format_tag:04x}");
+                ensure!(
+                    matches!(channels, 1 | 2),
+                    "unsupported WAVE channel count {channels}"
+                );
+                ensure!(sample_rate > 0, "WAVE sample rate must be nonzero");
+                ensure!(
+                    matches!(bits_per_sample, 8 | 16 | 24 | 32),
+                    "unsupported WAVE bit depth {bits_per_sample}"
+                );
+                let min_align = channels * (bits_per_sample / 8);
+                ensure!(
+                    block_align >= min_align,
+                    "invalid WAVE block_align {block_align} (expected >= {min_align})"
+                );
+                fmt = Some((sample_rate, channels, bits_per_sample, block_align));
+            } else if chunk_id == b"data" {
+                let available = file_len.saturating_sub(payload_start);
+                data = Some((payload_start, chunk_size.min(available)));
+                if fmt.is_some() {
+                    break;
+                }
+            }
+
+            // RIFF chunks are padded to an even byte boundary.
+            let padded = chunk_size.saturating_add(chunk_size & 1);
+            pos = match payload_start.checked_add(padded) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+
+        let (sample_rate, channels, raw_bits_per_sample, block_align) =
+            fmt.context("WAVE stream missing fmt chunk")?;
+        let (data_offset, data_bytes) = data.context("WAVE stream missing data chunk")?;
+        let total_frames = data_bytes / u64::from(block_align);
+        let depth = if raw_bits_per_sample == 8 {
+            SampleDepth::Pcm8
+        } else {
+            SampleDepth::Pcm16
+        };
+
+        stream.seek(SeekFrom::Start(data_offset))?;
+
+        Ok(Self {
+            stream,
+            info: StreamInfo {
+                sample_rate,
+                channels,
+                depth,
+                total_frames,
+            },
+            raw_bits_per_sample,
+            block_align,
+            data_offset,
+            current_frame: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    fn seek_frame(&mut self, frame: u64) -> Result<()> {
+        let target = frame.min(self.info.total_frames);
+        let byte_offset = self
+            .data_offset
+            .saturating_add(target.saturating_mul(u64::from(self.block_align)));
+        self.stream
+            .seek(SeekFrom::Start(byte_offset))
+            .with_context(|| format!("seeking WAVE stream to frame {target}"))?;
+        self.current_frame = target;
+        Ok(())
+    }
+
+    fn read_frames(&mut self, out: &mut [[i16; 2]]) -> Result<usize> {
+        let remaining = self.info.total_frames.saturating_sub(self.current_frame);
+        let to_read = (out.len() as u64).min(remaining) as usize;
+        if to_read == 0 {
+            return Ok(0);
+        }
+        let align = usize::from(self.block_align);
+        let byte_len = to_read * align;
+        if self.scratch.len() < byte_len {
+            self.scratch.resize(byte_len, 0);
+        }
+        let mut filled = 0;
+        while filled < byte_len {
+            let n = self
+                .stream
+                .read(&mut self.scratch[filled..byte_len])
+                .context("reading WAVE PCM data")?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let frames_read = filled / align;
+        let channels = self.info.channels;
+        for (dst, raw) in out[..frames_read]
+            .iter_mut()
+            .zip(self.scratch[..frames_read * align].chunks_exact(align))
+        {
+            *dst = decode_wav_frame(raw, channels, self.raw_bits_per_sample);
+        }
+        self.current_frame += frames_read as u64;
+        Ok(frames_read)
+    }
+}
+
+#[inline]
+fn decode_wav_frame(raw: &[u8], channels: u16, bits_per_sample: u16) -> [i16; 2] {
+    match (bits_per_sample, channels) {
+        (8, 1) => {
+            let s = i16::from(raw[0]) - 128;
+            [s, s]
+        }
+        (8, _) => [i16::from(raw[0]) - 128, i16::from(raw[1]) - 128],
+        (16, 1) => {
+            let s = i16::from_le_bytes([raw[0], raw[1]]);
+            [s, s]
+        }
+        (16, _) => [
+            i16::from_le_bytes([raw[0], raw[1]]),
+            i16::from_le_bytes([raw[2], raw[3]]),
+        ],
+        (24, 1) => {
+            let s = i16::from_le_bytes([raw[1], raw[2]]);
+            [s, s]
+        }
+        (24, _) => [
+            i16::from_le_bytes([raw[1], raw[2]]),
+            i16::from_le_bytes([raw[4], raw[5]]),
+        ],
+        (32, 1) => {
+            let s = i16::from_le_bytes([raw[2], raw[3]]);
+            [s, s]
+        }
+        (32, _) => [
+            i16::from_le_bytes([raw[2], raw[3]]),
+            i16::from_le_bytes([raw[6], raw[7]]),
+        ],
+        _ => [0, 0],
+    }
+}

@@ -111,6 +111,11 @@ impl Scene {
         sounds.sort_unstable();
         for id in sounds {
             if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
+                // Native choice state activation (`0x441819`) stops before playing so rapid
+                // re-hover retriggers an already-playing hover SE from frame 0.
+                if audio.is_playing(sound.sound_id()) {
+                    audio.set_playback(sound.sound_id(), Playback::Stopped);
+                }
                 sound.playback = Playback::Playing;
                 audio.set_playback(sound.sound_id(), Playback::Playing);
                 sound.backend_playing = audio.is_playing(sound.sound_id());

@@ -1,6 +1,6 @@
 //! Host platform abstraction for clocks, audio, persistence, display profile, and window requests.
 
-use crate::sound::{AudioBackend, NullAudio};
+use crate::sound::{AudioBackend, NullAudio, SoftwareAudio};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,12 +152,20 @@ impl HeadlessHost {
         }
     }
 
-    pub fn with_audio(mut self, audio: Box<dyn AudioBackend>) -> Self {
+    pub fn with_audio(mut self, mut audio: Box<dyn AudioBackend>) -> Self {
+        audio.sync_clock_ms(self.guest_time_ms);
         self.audio = audio;
         self
     }
 
-    pub fn set_audio(&mut self, audio: Box<dyn AudioBackend>) {
+    /// Construct a deterministic headless host backed by [`SoftwareAudio`] for live stream timing,
+    /// Vorbis/WAVE decoding, mixing, and `SoundAmplitude`.
+    pub fn with_software_audio() -> Self {
+        Self::new().with_audio(Box::new(SoftwareAudio::new()))
+    }
+
+    pub fn set_audio(&mut self, mut audio: Box<dyn AudioBackend>) {
+        audio.sync_clock_ms(self.guest_time_ms);
         self.audio = audio;
     }
 
@@ -512,6 +520,52 @@ mod tests {
         assert_eq!(store.read_save(9999)?, None);
         // Deleting an absent slot is a no-op.
         store.delete_save(9999)?;
+        Ok(())
+    }
+
+    #[test]
+    fn headless_host_set_audio_syncs_clock_to_current_guest_time() -> Result<()> {
+        use crate::sound::{Category, Playback, SoundId, SoundSource};
+        use crate::vfs::Vfs;
+
+        let dir = tempfile::tempdir()?;
+        // Build a 1000 ms stereo 16-bit WAV at 44.1 kHz.
+        let pcm = vec![0u8; 44_100 * 4];
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + pcm.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        fs::write(dir.path().join("tone.wav"), &wav)?;
+        let vfs = Vfs::mount(dir.path())?;
+
+        let mut host = HeadlessHost::new();
+        host.set_guest_time_ms(5_000);
+        // Swapping in SoftwareAudio after guest_time_ms > 0 must sync its clock to 5_000 ms so
+        // advancing to 5_025 ms moves playback by 25 ms, not 5_025 ms!
+        host.set_audio(Box::new(SoftwareAudio::new()));
+        let id = SoundId(1);
+        host.audio_mut().create(
+            id,
+            &SoundSource {
+                category: Category::Bgm,
+                asset: Some(vfs.resolve(b"tone.wav")?),
+            },
+        )?;
+        host.audio_mut().set_playback(id, Playback::Playing);
+        host.audio_mut().advance_to(5_050);
+        assert!(host.audio().is_playing(id));
+        assert_eq!(host.audio().position_ms(id), 50);
+        assert_eq!(host.audio().remain_ms(id), 950);
         Ok(())
     }
 }

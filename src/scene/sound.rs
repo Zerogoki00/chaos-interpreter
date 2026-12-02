@@ -16,6 +16,11 @@ pub struct Sound {
     pub playback: Playback,
     pub(crate) backend_playing: bool,
     pub looping: bool,
+    /// Native `[sound + 0x140]`: set by `Request(..., CompulsorySuspend)` and cleared by
+    /// `Request(..., EntrustSuspend)`.
+    pub compulsory_suspend: bool,
+    /// Stream cursor position (ms) restored from a save snapshot and applied during `sync_all_audio`.
+    pub(crate) restored_position_ms: u64,
     pub(crate) volume_action: Option<Tween<1>>,
     pub(crate) pan_action: Option<Tween<1>>,
     pub(crate) frequency_action: Option<Tween<1>>,
@@ -24,6 +29,12 @@ pub struct Sound {
 impl Sound {
     pub fn sound_id(&self) -> SoundId {
         SoundId(self.node.id.0)
+    }
+
+    /// Native `0x43A6CB`: BGM keeps playing in overlay menus unless marked `CompulsorySuspend`;
+    /// SE and VOICE always suspend regardless of `EntrustSuspend`.
+    pub fn suspends_in_menu(&self) -> bool {
+        self.compulsory_suspend || matches!(self.category, Category::Se | Category::Voice)
     }
 
     pub(super) fn set_volume(&mut self, now: u64, duration: i32, volume: i32, ease: Ease) -> bool {

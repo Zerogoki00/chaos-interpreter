@@ -308,6 +308,27 @@ impl Scene {
         }
     }
 
+    pub(crate) fn snapshot_audio_positions(&mut self, audio: &dyn AudioBackend) {
+        for obj in self.objects.values_mut() {
+            if let Object::Sound(sound) = obj {
+                let id = sound.sound_id();
+                // Read position before `is_playing` so a concurrent real-time EOF cannot yield
+                // `Playing` paired with a post-EOF reset position of 0.
+                let pos = audio.position_ms(id);
+                if sound.playback == Playback::Playing
+                    && (sound.backend_playing || audio.tracks_playback())
+                    && !audio.is_playing(id)
+                {
+                    sound.playback = Playback::Stopped;
+                    sound.backend_playing = false;
+                    sound.restored_position_ms = 0;
+                } else {
+                    sound.restored_position_ms = pos;
+                }
+            }
+        }
+    }
+
     pub(crate) fn clear_all_audio(&self, audio: &mut dyn AudioBackend) {
         for obj in self.objects.values() {
             if let Object::Sound(sound) = obj {
@@ -317,6 +338,7 @@ impl Scene {
     }
 
     pub(crate) fn sync_all_audio(&mut self, audio: &mut dyn AudioBackend) -> Result<()> {
+        audio.sync_clock_ms(self.now);
         let mut created = Vec::new();
         for obj in self.objects.values_mut() {
             if let Object::Sound(sound) = obj {
@@ -339,7 +361,34 @@ impl Scene {
                 if let Some((start_ms, end_ms)) = sound.loop_points_ms {
                     audio.set_loop_point(id, start_ms, end_ms);
                 }
-                audio.set_playback(id, sound.playback);
+                let pos = sound.restored_position_ms;
+                let duration = audio.duration_ms(id);
+                match sound.playback {
+                    Playback::Playing => {
+                        if !sound.looping && duration > 0 && pos >= duration {
+                            sound.playback = Playback::Stopped;
+                            audio.set_playback(id, Playback::Stopped);
+                        } else {
+                            if pos > 0 {
+                                audio.seek_ms(id, pos);
+                            }
+                            audio.set_playback(id, Playback::Playing);
+                        }
+                    }
+                    Playback::Paused => {
+                        if pos > 0 {
+                            audio.seek_ms(id, pos);
+                        }
+                        audio.set_playback(id, Playback::Paused);
+                    }
+                    Playback::Stopped => {
+                        audio.set_playback(id, Playback::Stopped);
+                        if pos > 0 {
+                            audio.seek_ms(id, pos);
+                        }
+                    }
+                }
+                sound.restored_position_ms = 0;
                 sound.backend_playing = sound.playback == Playback::Playing && audio.is_playing(id);
                 if sound.playback == Playback::Playing
                     && audio.tracks_playback()
@@ -641,6 +690,8 @@ impl Scene {
                 playback: Playback::Stopped,
                 backend_playing: false,
                 looping: false,
+                compulsory_suspend: false,
+                restored_position_ms: 0,
                 volume_action: None,
                 pan_action: None,
                 frequency_action: None,
@@ -854,6 +905,38 @@ impl Scene {
         }
     }
 
+    pub(crate) fn set_stream(
+        &mut self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        ms: i32,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<()> {
+        if ms < 0 {
+            return Ok(());
+        }
+        let ms = ms as u64;
+        let now = self.now;
+        for id in self.selected(scope.manager, target) {
+            match self.objects.get_mut(&id) {
+                Some(Object::Sound(sound)) => {
+                    let duration = audio.duration_ms(sound.sound_id());
+                    // Native `0x4432FE` ignores seeks at or beyond `duration_ms`.
+                    // Non-tracking backends (e.g. `NullAudio`) report `duration == 0`, so still
+                    // forward `seek_ms` there.
+                    if !audio.tracks_playback() || ms < duration {
+                        audio.seek_ms(sound.sound_id(), ms);
+                    }
+                }
+                Some(Object::Movie(movie)) => {
+                    movie.seek_ms(ms, now)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_loop_point(
         &mut self,
         scope: SceneScope<'_>,
@@ -965,12 +1048,32 @@ impl Scene {
                 (b"Play" | b"Stop" | b"Pause" | b"Resume", Object::Movie(movie)) => {
                     movie.request(word, now)?;
                 }
-                (b"Play" | b"Resume", Object::Sound(sound)) => {
-                    sound.playback = Playback::Playing;
-                    audio.set_playback(sound.sound_id(), Playback::Playing);
-                    sound.backend_playing = audio.is_playing(sound.sound_id());
-                    if audio.tracks_playback() && !sound.backend_playing {
-                        sound.playback = Playback::Stopped;
+                (b"Play", Object::Sound(sound)) => {
+                    // Native `0x4609D0` only starts a stopped/fresh sound; Play on an already-
+                    // Playing or Paused sound is a no-op (Paused sounds require `Resume`,
+                    // `0x444E6B`). On real-time backends (e.g. `SdlAudio`), treat a track that
+                    // reached EOF since the last `advance_to_with` tick as stopped.
+                    let stopped = sound.playback == Playback::Stopped
+                        || (sound.playback == Playback::Playing
+                            && (sound.backend_playing || audio.tracks_playback())
+                            && !audio.is_playing(sound.sound_id()));
+                    if stopped {
+                        sound.playback = Playback::Playing;
+                        audio.set_playback(sound.sound_id(), Playback::Playing);
+                        sound.backend_playing = audio.is_playing(sound.sound_id());
+                        if audio.tracks_playback() && !sound.backend_playing {
+                            sound.playback = Playback::Stopped;
+                        }
+                    }
+                }
+                (b"Resume", Object::Sound(sound)) => {
+                    if sound.playback == Playback::Paused {
+                        sound.playback = Playback::Playing;
+                        audio.set_playback(sound.sound_id(), Playback::Playing);
+                        sound.backend_playing = audio.is_playing(sound.sound_id());
+                        if audio.tracks_playback() && !sound.backend_playing {
+                            sound.playback = Playback::Stopped;
+                        }
                     }
                 }
                 (b"Stop", Object::Sound(sound)) => {
@@ -979,12 +1082,24 @@ impl Scene {
                     audio.set_playback(sound.sound_id(), Playback::Stopped);
                 }
                 (b"Pause", Object::Sound(sound)) => {
-                    sound.playback = Playback::Paused;
-                    sound.backend_playing = false;
-                    audio.set_playback(sound.sound_id(), Playback::Paused);
+                    if sound.playback == Playback::Playing {
+                        if (sound.backend_playing || audio.tracks_playback())
+                            && !audio.is_playing(sound.sound_id())
+                        {
+                            sound.playback = Playback::Stopped;
+                            sound.backend_playing = false;
+                        } else {
+                            sound.playback = Playback::Paused;
+                            sound.backend_playing = false;
+                            audio.set_playback(sound.sound_id(), Playback::Paused);
+                        }
+                    }
                 }
-                (b"CompulsorySuspend" | b"EntrustSuspend", Object::Sound(_)) => {
-                    anyhow::bail!("sound request {} is pending", display_bytes(word))
+                (b"CompulsorySuspend", Object::Sound(sound)) => {
+                    sound.compulsory_suspend = true;
+                }
+                (b"EntrustSuspend", Object::Sound(sound)) => {
+                    sound.compulsory_suspend = false;
                 }
                 _ => {}
             }
@@ -1038,14 +1153,6 @@ impl Scene {
                             audio.set_frequency(sound.sound_id(), f);
                         }
                     }
-                    if sound.playback == Playback::Playing {
-                        if audio.is_playing(sound.sound_id()) {
-                            sound.backend_playing = true;
-                        } else if sound.backend_playing || audio.tracks_playback() {
-                            sound.backend_playing = false;
-                            sound.playback = Playback::Stopped;
-                        }
-                    }
                 }
                 Object::Movie(movie) => {
                     if let Err(cause) = movie.advance_to(now) {
@@ -1053,6 +1160,19 @@ impl Scene {
                     }
                 }
                 _ => {}
+            }
+        }
+        audio.advance_to(now);
+        for obj in self.objects.values_mut() {
+            if let Object::Sound(sound) = obj {
+                if sound.playback == Playback::Playing {
+                    if audio.is_playing(sound.sound_id()) {
+                        sound.backend_playing = true;
+                    } else if sound.backend_playing || audio.tracks_playback() {
+                        sound.backend_playing = false;
+                        sound.playback = Playback::Stopped;
+                    }
+                }
             }
         }
         // After a reveal to full opacity the native callback restores the sprite blitter.
@@ -1181,23 +1301,31 @@ impl Scene {
         audio: &dyn AudioBackend,
     ) -> ActionWaitState {
         let left = self.object_action_left(obj, mask);
-        if left > 0 {
-            return ActionWaitState::Active {
-                next_ms: Some(left),
-            };
-        }
+        let mut active = left > 0;
+        let mut next_ms = (left > 0).then_some(left);
         if mask.intersects(ActionMask::MEDIA) {
             match obj {
                 Object::Sound(sound) if audio.is_playing(sound.sound_id()) => {
-                    return ActionWaitState::Active { next_ms: None };
+                    active = true;
+                    if let Some(eof_ms) = audio.time_until_eof_ms(sound.sound_id()) {
+                        next_ms = Some(match next_ms {
+                            Some(cur) if sound.frequency_action.is_some() => cur.min(eof_ms),
+                            Some(cur) => cur.max(eof_ms),
+                            None => eof_ms,
+                        });
+                    }
                 }
                 Object::Process { active: true, .. } if mask == ActionMask::ALL => {
-                    return ActionWaitState::Active { next_ms: None };
+                    active = true;
                 }
                 _ => {}
             }
         }
-        ActionWaitState::Idle
+        if active {
+            ActionWaitState::Active { next_ms }
+        } else {
+            ActionWaitState::Idle
+        }
     }
 
     fn object_action_left(&self, obj: &Object, mask: ActionMask) -> u64 {
@@ -1278,23 +1406,76 @@ impl Scene {
         duration
     }
 
-    pub fn remain_time(&self, scope: SceneScope<'_>, target: &[u8]) -> u64 {
-        let target = qualify(scope, target);
-        self.action_left_mask(Some(scope.manager), &target, ActionMask::ALL)
+    fn object_remain_time(&self, obj: &Object, audio: &dyn AudioBackend) -> u64 {
+        if let Object::Sound(sound) = obj {
+            // Native `0x43B7B8` -> `0x461230`: for decoded streams, `RemainTime` reflects live
+            // stream remaining ms (`0` when stopped). When the backend reports no stream duration
+            // (e.g. `NullAudio` or `SILENT`), fall back to active sound tweens.
+            if audio.duration_ms(sound.sound_id()) > 0 {
+                return audio.remain_ms(sound.sound_id());
+            }
+        }
+        self.object_action_left(obj, ActionMask::ALL)
     }
 
-    pub fn duration_time(&self, scope: SceneScope<'_>, target: &[u8]) -> u64 {
+    fn object_duration_time(&self, obj: &Object, audio: &dyn AudioBackend) -> u64 {
+        if let Object::Sound(sound) = obj {
+            // Native `0x43B98E`: `DurationTime` returns the stream duration unconditionally,
+            // even while Stopped.
+            let dur = audio.duration_ms(sound.sound_id());
+            if dur > 0 {
+                return dur;
+            }
+        }
+        self.object_action_duration(obj)
+    }
+
+    pub fn remain_time(&self, scope: SceneScope<'_>, target: &[u8]) -> u64 {
+        self.remain_time_with(scope, target, &NullAudio)
+    }
+
+    pub fn remain_time_with(
+        &self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        audio: &dyn AudioBackend,
+    ) -> u64 {
         let target = qualify(scope, target);
         if !target.starts_with(b"@") && !target.contains(&b'*') {
             return self
                 .id_at(scope.manager, &target)
                 .and_then(|id| self.objects.get(&id))
-                .map_or(0, |obj| self.object_action_duration(obj));
+                .map_or(0, |obj| self.object_remain_time(obj, audio));
         }
         self.objects
             .values()
             .filter(|obj| self.matches(obj.node(), &target, Some(scope.manager)))
-            .map(|obj| self.object_action_duration(obj))
+            .map(|obj| self.object_remain_time(obj, audio))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn duration_time(&self, scope: SceneScope<'_>, target: &[u8]) -> u64 {
+        self.duration_time_with(scope, target, &NullAudio)
+    }
+
+    pub fn duration_time_with(
+        &self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        audio: &dyn AudioBackend,
+    ) -> u64 {
+        let target = qualify(scope, target);
+        if !target.starts_with(b"@") && !target.contains(&b'*') {
+            return self
+                .id_at(scope.manager, &target)
+                .and_then(|id| self.objects.get(&id))
+                .map_or(0, |obj| self.object_duration_time(obj, audio));
+        }
+        self.objects
+            .values()
+            .filter(|obj| self.matches(obj.node(), &target, Some(scope.manager)))
+            .map(|obj| self.object_duration_time(obj, audio))
             .max()
             .unwrap_or(0)
     }

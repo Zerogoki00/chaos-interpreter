@@ -1,8 +1,8 @@
 use anyhow::Result;
-use nss_emulator::host::{DiskSaveStore, Host, HostRequest, WallDateTime};
+use nss_emulator::host::{DiskSaveStore, HeadlessHost, Host, HostRequest, WallDateTime};
 use nss_emulator::script::vm::{Action, Step, Vm};
 use nss_emulator::script::ScriptContext;
-use nss_emulator::sound::{AudioBackend, NullAudio};
+use nss_emulator::sound::{AudioBackend, SoftwareAudio};
 use nss_emulator::vfs::{display_bytes, Vfs};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -10,19 +10,29 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Interactive host supplying real wall/monotonic clocks, atomic disk saves, and request forwarding for `play()`.
+/// Interactive host supplying real wall/monotonic clocks, live audio output, atomic disk saves,
+/// and request forwarding for `play()`.
 struct PlayerHost {
     started: Instant,
-    audio: NullAudio,
+    audio: Box<dyn AudioBackend>,
     saves: DiskSaveStore,
     requests: Rc<RefCell<Vec<HostRequest>>>,
 }
 
 impl PlayerHost {
+    #[cfg(test)]
     fn new(save_dir: PathBuf, requests: Rc<RefCell<Vec<HostRequest>>>) -> Self {
+        Self::with_audio(save_dir, requests, Box::new(SoftwareAudio::new()))
+    }
+
+    fn with_audio(
+        save_dir: PathBuf,
+        requests: Rc<RefCell<Vec<HostRequest>>>,
+        audio: Box<dyn AudioBackend>,
+    ) -> Self {
         Self {
             started: Instant::now(),
-            audio: NullAudio,
+            audio,
             saves: DiskSaveStore::new(save_dir),
             requests,
         }
@@ -45,11 +55,11 @@ impl Host for PlayerHost {
     }
 
     fn audio(&self) -> &dyn AudioBackend {
-        &self.audio
+        self.audio.as_ref()
     }
 
     fn audio_mut(&mut self) -> &mut dyn AudioBackend {
-        &mut self.audio
+        self.audio.as_mut()
     }
 
     fn save_exists(&self, slot: u32) -> bool {
@@ -175,7 +185,7 @@ fn print_position(vm: &Vm, reason: &str) {
 }
 
 pub fn run(context: &ScriptContext, vfs: Arc<Vfs>, limit: usize, trace: bool) -> Result<()> {
-    let mut vm = Vm::with_vfs(context, vfs);
+    let mut vm = Vm::with_host(context, vfs, Box::new(HeadlessHost::with_software_audio()));
     let mut remaining = limit;
     while remaining > 0 {
         remaining -= execute_ready(&mut vm, remaining, trace)?;
@@ -249,18 +259,42 @@ enum FrameStatus {
 }
 
 #[cfg(target_os = "linux")]
+fn open_player_audio(live_sdl: bool) -> (Box<dyn AudioBackend>, Option<String>) {
+    if live_sdl {
+        match nss_emulator::sound::SdlAudio::open() {
+            Ok(sdl) => {
+                let driver = sdl.driver_name().to_string();
+                return (Box::new(sdl), Some(driver));
+            }
+            Err(err) => {
+                eprintln!(
+                    "warning: failed to open SDL3 audio stream ({err:#}); falling back to silent software timing"
+                );
+            }
+        }
+    }
+    (Box::new(SoftwareAudio::new()), None)
+}
+
+#[cfg(target_os = "linux")]
+type AudioOpener = Box<dyn FnMut() -> (Box<dyn AudioBackend>, Option<String>)>;
+
+#[cfg(target_os = "linux")]
 struct PlayerSession<'a> {
     context: &'a ScriptContext,
     vfs: Arc<Vfs>,
     save_dir: PathBuf,
     trace: bool,
+    open_audio: AudioOpener,
+    audio_driver: Option<String>,
     requests: Rc<RefCell<Vec<HostRequest>>>,
-    vm: Vm,
+    vm: Option<Vm>,
     last_elapsed_ms: u64,
 }
 
 #[cfg(target_os = "linux")]
 impl<'a> PlayerSession<'a> {
+    #[cfg(test)]
     fn new(
         context: &'a ScriptContext,
         vfs: Arc<Vfs>,
@@ -268,11 +302,51 @@ impl<'a> PlayerSession<'a> {
         trace: bool,
         window: &mut dyn WindowControl,
     ) -> Result<Self> {
+        Self::build(
+            context,
+            vfs,
+            save_dir,
+            trace,
+            Box::new(|| open_player_audio(false)),
+            window,
+        )
+    }
+
+    fn with_live_audio(
+        context: &'a ScriptContext,
+        vfs: Arc<Vfs>,
+        save_dir: PathBuf,
+        trace: bool,
+        window: &mut dyn WindowControl,
+    ) -> Result<Self> {
+        Self::build(
+            context,
+            vfs,
+            save_dir,
+            trace,
+            Box::new(|| open_player_audio(true)),
+            window,
+        )
+    }
+
+    fn build(
+        context: &'a ScriptContext,
+        vfs: Arc<Vfs>,
+        save_dir: PathBuf,
+        trace: bool,
+        mut open_audio: AudioOpener,
+        window: &mut dyn WindowControl,
+    ) -> Result<Self> {
         let requests = Rc::new(RefCell::new(Vec::new()));
+        let (audio, audio_driver) = open_audio();
         let mut vm = Vm::with_host(
             context,
             Arc::clone(&vfs),
-            Box::new(PlayerHost::new(save_dir.clone(), Rc::clone(&requests))),
+            Box::new(PlayerHost::with_audio(
+                save_dir.clone(),
+                Rc::clone(&requests),
+                audio,
+            )),
         );
         if let Err(err) = vm.load_common() {
             eprintln!("warning: failed to load common variables: {err:#}");
@@ -283,30 +357,48 @@ impl<'a> PlayerSession<'a> {
             vfs,
             save_dir,
             trace,
+            open_audio,
+            audio_driver,
             requests,
-            vm,
+            vm: Some(vm),
             last_elapsed_ms: 0,
         })
     }
 
+    fn vm(&self) -> &Vm {
+        self.vm.as_ref().expect("active player VM")
+    }
+
+    fn vm_mut(&mut self) -> &mut Vm {
+        self.vm.as_mut().expect("active player VM")
+    }
+
     fn reset(&mut self, window: &mut dyn WindowControl) -> Result<()> {
-        let prev_full = self.vm.system().window_full;
-        let prev_cursor = self.vm.system().show_cursor;
-        let prev_aspect = self.vm.system().video_aspect_fixed;
-        self.vm = Vm::with_host(
+        let (prev_full, prev_cursor, prev_aspect) = {
+            let sys = self.vm().system();
+            (sys.window_full, sys.show_cursor, sys.video_aspect_fixed)
+        };
+        // Drop the previous VM (and its live `SdlAudio` stream) before opening a replacement
+        // audio stream so two audio devices are never open concurrently.
+        drop(self.vm.take());
+        let (audio, audio_driver) = (self.open_audio)();
+        self.audio_driver = audio_driver;
+        let mut vm = Vm::with_host(
             self.context,
             Arc::clone(&self.vfs),
-            Box::new(PlayerHost::new(
+            Box::new(PlayerHost::with_audio(
                 self.save_dir.clone(),
                 Rc::clone(&self.requests),
+                audio,
             )),
         );
-        if let Err(err) = self.vm.load_common() {
+        if let Err(err) = vm.load_common() {
             eprintln!("warning: failed to load common variables: {err:#}");
         }
+        self.vm = Some(vm);
         // Drop queued startup requests and apply exact window diffs against pre-Reset state.
         self.requests.borrow_mut().clear();
-        let next = self.vm.system();
+        let next = self.vm().system();
         if next.window_full != prev_full {
             window.set_fullscreen(next.window_full)?;
         }
@@ -327,21 +419,17 @@ impl<'a> PlayerSession<'a> {
     ) -> Result<FrameStatus> {
         let delta_ms = elapsed_ms.saturating_sub(self.last_elapsed_ms);
         self.last_elapsed_ms = elapsed_ms;
-        let next_guest_ms = self.vm.guest_time_ms().saturating_add(delta_ms);
+        let next_guest_ms = self.vm().guest_time_ms().saturating_add(delta_ms);
+        let trace = self.trace;
         // Keep pumping the window even when the guest enters a loop with no waits.
-        if !deliver_frame_input(
-            &mut self.vm,
-            next_guest_ms,
-            events,
-            512,
-            self.trace,
-            |point| window.warp_pointer(point),
-        )? {
+        if !deliver_frame_input(self.vm_mut(), next_guest_ms, events, 512, trace, |point| {
+            window.warp_pointer(point)
+        })? {
             return Ok(FrameStatus::Exit);
         }
         match handle_host_requests(&self.requests, Some(window), self.trace)? {
             HostAction::Continue => {
-                if self.vm.position().is_none() {
+                if self.vm().position().is_none() {
                     Ok(FrameStatus::Exit)
                 } else {
                     Ok(FrameStatus::Present)
@@ -369,14 +457,20 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bo
         gpu.device_name(),
         window.device_name()
     );
-    let mut session = PlayerSession::new(context, vfs, save_dir, trace, &mut window)?;
+    let mut session = PlayerSession::with_live_audio(context, vfs, save_dir, trace, &mut window)?;
+    if let Some(driver) = &session.audio_driver {
+        println!(
+            "Audio output via SDL3 ({driver}) at {} Hz stereo.",
+            nss_emulator::sound::MIXER_SAMPLE_RATE
+        );
+    }
     loop {
         let frame_start = Instant::now();
         let input = window.poll_input()?;
         let elapsed_ms = input.elapsed.as_millis() as u64;
         match session.step_frame(elapsed_ms, &input.events, &mut window)? {
             FrameStatus::Exit => {
-                if session.vm.position().is_none() {
+                if session.vm().position().is_none() {
                     println!("NSS execution complete.");
                 }
                 return Ok(());
@@ -384,7 +478,11 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bo
             FrameStatus::Reset => continue,
             FrameStatus::Present => {}
         }
-        let layers = session.vm.scene().expect("game VM owns its scene").layers();
+        let layers = session
+            .vm()
+            .scene()
+            .expect("game VM owns its scene")
+            .layers();
         window.present(gpu.compose(FRAME_CLEAR, &layers)?)?;
         std::thread::sleep(Duration::from_micros(16_667).saturating_sub(frame_start.elapsed()));
     }
@@ -887,13 +985,13 @@ chapter main {
             session.step_frame(260, &[], &mut win)?,
             FrameStatus::Present
         );
-        assert_eq!(session.vm.guest_time_ms(), 50);
+        assert_eq!(session.vm().guest_time_ms(), 50);
         // Frame 4 (t=276, delta=+16): guest clock advances monotonically from 50 -> 66 (no backwards error!).
         assert_eq!(
             session.step_frame(276, &[], &mut win)?,
             FrameStatus::Present
         );
-        assert_eq!(session.vm.guest_time_ms(), 66);
+        assert_eq!(session.vm().guest_time_ms(), 66);
         // Frame 5 (t=476, delta=+200 -> guest 266 >= 250): wakes Wait(200), sets cursor=false & aspect=2, calls Reset()!
         assert_eq!(session.step_frame(476, &[], &mut win)?, FrameStatus::Reset);
         // Reset reconciled scenario-only cursor=false -> true and aspect=2 -> 0, while keeping common fullscreen=true!
@@ -906,6 +1004,87 @@ chapter main {
             FrameStatus::Present
         );
         assert_eq!(session.step_frame(530, &[], &mut win)?, FrameStatus::Exit);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn player_session_reset_drops_previous_audio_backend_before_opening_replacement() -> Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct NoopWindow;
+        impl WindowControl for NoopWindow {
+            fn set_fullscreen(&mut self, _fullscreen: bool) -> Result<()> {
+                Ok(())
+            }
+            fn set_cursor_visible(&mut self, _visible: bool) -> Result<()> {
+                Ok(())
+            }
+            fn set_video_aspect_mode(&mut self, _mode: i32) -> Result<()> {
+                Ok(())
+            }
+            fn warp_pointer(&mut self, _point: (i32, i32)) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ExclusiveAudio {
+            active: Arc<AtomicUsize>,
+        }
+        impl Drop for ExclusiveAudio {
+            fn drop(&mut self) {
+                self.active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl AudioBackend for ExclusiveAudio {}
+
+        let dir = tempdir()?;
+        let save_dir = tempdir()?;
+        fs::write(
+            dir.path().join("reset.nss"),
+            b"\nchapter main {\n    if (#done == 0) { #done = 1; Save(0); Reset(); }\n    Exit();\n}\n",
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"reset.nss", b"main")?;
+        let mut win = NoopWindow;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let active_open = Arc::clone(&active);
+        let opens_open = Arc::clone(&opens);
+        let mut session = PlayerSession::build(
+            &ctx,
+            Arc::clone(&vfs),
+            save_dir.path().to_path_buf(),
+            false,
+            Box::new(move || {
+                let prev = active_open.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    prev, 0,
+                    "previous AudioBackend must be dropped before opening replacement"
+                );
+                opens_open.fetch_add(1, Ordering::SeqCst);
+                (
+                    Box::new(ExclusiveAudio {
+                        active: Arc::clone(&active_open),
+                    }),
+                    Some("exclusive-test".to_string()),
+                )
+            }),
+            &mut win,
+        )?;
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        assert_eq!(session.step_frame(0, &[], &mut win)?, FrameStatus::Reset);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        assert_eq!(session.step_frame(16, &[], &mut win)?, FrameStatus::Exit);
+        drop(session);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
         Ok(())
     }
 }

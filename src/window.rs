@@ -409,12 +409,12 @@ fn checked(success: bool) -> Result<()> {
 }
 
 #[cfg(test)]
+// SDL3 init/quit, hints, and EventPump are process-global, so tests using SDL3 serialize here.
+pub(crate) static SDL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    // SDL3 video hints and EventPump are process-global.
-    static SDL_LOCK: Mutex<()> = Mutex::new(());
 
     struct ResetVideoDriverHint;
 

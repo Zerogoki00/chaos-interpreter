@@ -4238,3 +4238,479 @@ function OnClickB() { $click_b += 1; }
     assert_eq!(r_confirm.variables.get(b"$done"), Some(&Value::Number(1.0)));
     Ok(())
 }
+
+fn synth_wav_16(sample_rate: u32, channels: u16, frames: &[[i16; 2]]) -> Vec<u8> {
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let mut pcm = Vec::with_capacity(frames.len() * usize::from(block_align));
+    for &[l, r] in frames {
+        pcm.extend_from_slice(&l.to_le_bytes());
+        if channels >= 2 {
+            pcm.extend_from_slice(&r.to_le_bytes());
+        }
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WAVEfmt ");
+    body.extend_from_slice(&16u32.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&channels.to_le_bytes());
+    body.extend_from_slice(&sample_rate.to_le_bytes());
+    body.extend_from_slice(&byte_rate.to_le_bytes());
+    body.extend_from_slice(&block_align.to_le_bytes());
+    body.extend_from_slice(&16u16.to_le_bytes());
+    body.extend_from_slice(b"data");
+    body.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    body.extend_from_slice(&pcm);
+    let mut wav = Vec::with_capacity(8 + body.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&body);
+    wav
+}
+
+#[test]
+fn software_audio_drives_remain_duration_passage_amplitude_set_stream_suspend_and_wait_play(
+) -> Result<()> {
+    use nss_emulator::host::HeadlessHost;
+
+    let root = tempdir()?;
+    // 400 ms mono voice: [0..200ms) = 4000, [200..400ms) = 12000.
+    let mut voice_frames = Vec::with_capacity(17_640);
+    voice_frames.extend(std::iter::repeat_n([4_000i16, 4_000i16], 8_820));
+    voice_frames.extend(std::iter::repeat_n([12_000i16, 12_000i16], 8_820));
+    fs::write(
+        root.path().join("voice.wav"),
+        synth_wav_16(44_100, 1, &voice_frames),
+    )?;
+    // 600 ms stereo BGM with constant amplitude 6000.
+    let bgm_frames = vec![[6_000i16, -6_000i16]; 26_460];
+    fs::write(
+        root.path().join("bgm.wav"),
+        synth_wav_16(44_100, 2, &bgm_frames),
+    )?;
+    fs::write(
+        root.path().join("clip.nut"),
+        include_bytes!("../fixtures/movie_timestamps.nut"),
+    )?;
+
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    CreateSound("bgm", BGM, "bgm");
+    CreateSound("voice", VOICE, "voice");
+    CreateColor("box", 1, 0, 0, 8, 8, WHITE);
+    CreateMovie("mv", 1, 0, 0, false, false, "clip.nut");
+
+    // DurationTime works even while Stopped; RemainTime is 0 while Stopped (native 0x461235).
+    $dur_stopped = DurationTime("voice");
+    $rem_stopped = RemainTime("voice");
+    $amp_stopped = SoundAmplitude("voice");
+
+    // CompulsorySuspend / EntrustSuspend toggle Sound::compulsory_suspend and safely skip non-sounds.
+    Request("*", CompulsorySuspend);
+    Request("bgm", Play);
+    SetLoop("bgm", true);
+    SetLoopPoint("bgm", 100, 400);
+
+    Request("voice", Play);
+    Request("voice", Disused);
+    $rem_0 = RemainTime("voice");
+    $amp_0 = SoundAmplitude("voice");
+
+    Wait(100);
+    $rem_100 = RemainTime("voice");
+    $pass_100 = PassageTime("voice");
+
+    // Valid SetStream seeks sound into the 12000-amplitude half; negative and >= duration are ignored.
+    SetStream("voice", 250);
+    $rem_seek = RemainTime("voice");
+    $pass_seek = PassageTime("voice");
+    $amp_seek = SoundAmplitude("voice");
+    SetStream("voice", -50);
+    SetStream("voice", 400);
+    SetStream("voice", 9999);
+    $pass_after_ignored = PassageTime("voice");
+
+    // Seek movie with SetStream as well.
+    SetStream("mv", 80);
+
+    // Accelerate voice to 2x speed: remaining 150 ms finishes in 75 ms and wakes WaitPlay!
+    SetFrequency("voice", 0, 2000, null);
+    WaitPlay("voice", null);
+    $woke_at = MilliTime();
+    $rem_eof = RemainTime("voice");
+    $amp_eof = SoundAmplitude("voice");
+
+    // Switch BGM back to EntrustSuspend and verify loop-point wrap via SetStream + Wait.
+    Request("bgm", EntrustSuspend);
+    SetStream("bgm", 350);
+    Wait(100);
+    $bgm_pos = PassageTime("bgm");
+}
+"#,
+    )?;
+
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    let mut steps = 0;
+    while steps < 500 {
+        steps += 1;
+        if vm.step()?.is_some() {
+            continue;
+        }
+        if let Some(deadline) = vm.next_deadline() {
+            vm.advance_to(deadline)?;
+        } else {
+            break;
+        }
+    }
+    assert!(vm.position().is_none(), "VM stalled at {:?}", vm.position());
+
+    assert_eq!(
+        vm.variables.get(b"$dur_stopped"),
+        Some(&Value::Number(400.0))
+    );
+    assert_eq!(vm.variables.get(b"$rem_stopped"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$amp_stopped"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$rem_0"), Some(&Value::Number(400.0)));
+    assert_eq!(vm.variables.get(b"$amp_0"), Some(&Value::Number(4_000.0)));
+    assert_eq!(vm.variables.get(b"$rem_100"), Some(&Value::Number(300.0)));
+    assert_eq!(vm.variables.get(b"$pass_100"), Some(&Value::Number(100.0)));
+    assert_eq!(vm.variables.get(b"$rem_seek"), Some(&Value::Number(150.0)));
+    assert_eq!(vm.variables.get(b"$pass_seek"), Some(&Value::Number(250.0)));
+    assert_eq!(
+        vm.variables.get(b"$amp_seek"),
+        Some(&Value::Number(12_000.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$pass_after_ignored"),
+        Some(&Value::Number(250.0))
+    );
+    // Woke at t = 100 (Wait) + 75 ms (150 ms remaining at 2x speed = 3307.5 output frames):
+    // floor(175 * 44.1) = 7717 leaves 0.5 output frame (1 source frame), so EOF completes on ms 176.
+    assert_eq!(vm.variables.get(b"$woke_at"), Some(&Value::Number(176.0)));
+    // Disused voice auto-pruned on EOF -> queries return 0 and object is removed.
+    assert_eq!(vm.variables.get(b"$rem_eof"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$amp_eof"), Some(&Value::Number(0.0)));
+    assert!(vm.scene().unwrap().sounds().get(b"voice").is_none());
+
+    // BGM seeked to 350 ms with loop points [100, 400), advanced 100 ms -> wrapped to 150 ms.
+    assert_eq!(vm.variables.get(b"$bgm_pos"), Some(&Value::Number(150.0)));
+    let bgm = vm.scene().unwrap().sounds().get(b"bgm").unwrap();
+    assert!(!bgm.compulsory_suspend);
+    assert!(!bgm.suspends_in_menu());
+    Ok(())
+}
+
+#[test]
+fn save_and_load_persists_audio_positions_compulsory_suspend_and_syncs_clock_on_rollback(
+) -> Result<()> {
+    use nss_emulator::host::HeadlessHost;
+    use nss_emulator::save::Snapshot;
+    use nss_emulator::scene::SceneScope;
+    use nss_emulator::sound::Playback;
+
+    let root = tempdir()?;
+    let bgm_frames = vec![[5_000i16, -5_000i16]; 44_100]; // 1000 ms stereo
+    let voice_frames = vec![[9_000i16, 9_000i16]; 22_050]; // 500 ms mono
+    fs::write(
+        root.path().join("bgm.wav"),
+        synth_wav_16(44_100, 2, &bgm_frames),
+    )?;
+    fs::write(
+        root.path().join("voice.wav"),
+        synth_wav_16(44_100, 1, &voice_frames),
+    )?;
+
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    CreateSound("bgm", BGM, "bgm");
+    CreateSound("voice", VOICE, "voice");
+    Request("bgm", CompulsorySuspend);
+    Request("bgm", Play);
+    SetLoop("bgm", true);
+    Request("voice", Play);
+
+    Wait(150);
+    Request("voice", Pause);
+    Wait(50);
+
+    // At t = 200 ms: bgm is Playing at 200 ms, voice is Paused at 150 ms.
+    Save(1);
+
+    if (#reloaded == 0) {
+        #reloaded = 1;
+        // Advance far ahead to t = 700 ms, then Load(1) jumps guest time backwards to 200 ms!
+        Wait(500);
+        Load(1, false);
+    }
+
+    $after_load_bgm_pos = PassageTime("bgm");
+    $after_load_voice_rem = RemainTime("voice");
+    $after_load_voice_pass = PassageTime("voice");
+
+    // Advance 50 ms after backward clock jump: audio clock MUST advance from 200 -> 250!
+    Request("voice", Resume);
+    Wait(50);
+    $bgm_pos_250 = PassageTime("bgm");
+    $voice_pos_250 = PassageTime("voice");
+    $voice_rem_250 = RemainTime("voice");
+}
+"#,
+    )?;
+
+    let mut vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    for _ in 0..500 {
+        if vm.step()?.is_some() {
+            continue;
+        }
+        if let Some(deadline) = vm.next_deadline() {
+            vm.advance_to(deadline)?;
+        } else {
+            break;
+        }
+    }
+    assert!(vm.position().is_none(), "VM stalled at {:?}", vm.position());
+
+    assert_eq!(
+        vm.variables.get(b"$after_load_bgm_pos"),
+        Some(&Value::Number(200.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_load_voice_rem"),
+        Some(&Value::Number(350.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_load_voice_pass"),
+        Some(&Value::Number(150.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$bgm_pos_250"),
+        Some(&Value::Number(250.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$voice_pos_250"),
+        Some(&Value::Number(200.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$voice_rem_250"),
+        Some(&Value::Number(300.0))
+    );
+    let bgm = vm.scene().unwrap().sounds().get(b"bgm").unwrap();
+    assert!(bgm.compulsory_suspend);
+    assert!(bgm.suspends_in_menu());
+    assert_eq!(bgm.playback, Playback::Playing);
+
+    // Verify snapshot rollback when audio creation fails restores the live VM's audio positions.
+    let bgm_id = vm
+        .scene()
+        .unwrap()
+        .sound_id(SceneScope::ROOT, b"bgm")
+        .unwrap();
+    let live_pos_before = vm.host().audio().position_ms(bgm_id);
+    assert_eq!(live_pos_before, 250);
+
+    // Corrupt a saved snapshot by replacing `bgm.wav` with invalid audio on disk, capture a bad
+    // snapshot referencing it, and verify restore fails transactionally leaving `bgm` at 250 ms.
+    let saved = vm.host().read_save(1)?.unwrap();
+    let mut bad_snapshot = Snapshot::from_json_bytes(&saved)?;
+    fs::write(root.path().join("corrupt.wav"), b"not a wav")?;
+    if let Some(scene) = &mut bad_snapshot.scene {
+        for obj in &mut scene.objects {
+            if let nss_emulator::save::SavedObjectPayload::Sound { path, .. } = &mut obj.payload {
+                if path.0 == b"voice" {
+                    path.0 = b"corrupt".to_vec();
+                }
+            }
+        }
+    }
+    assert!(vm.restore_snapshot(&bad_snapshot).is_err());
+    assert_eq!(vm.host().audio().position_ms(bgm_id), live_pos_before);
+    assert!(vm.host().audio().is_playing(bgm_id));
+
+    // Restoring a Playing non-looping sound whose saved position_ms >= duration_ms must stop at
+    // EOF rather than restarting from frame 0, while a Playing looping sound wraps to loop_start.
+    let mut eof_snapshot = Snapshot::from_json_bytes(&saved)?;
+    if let Some(scene) = &mut eof_snapshot.scene {
+        for obj in &mut scene.objects {
+            if let nss_emulator::save::SavedObjectPayload::Sound {
+                path,
+                playback,
+                looping,
+                loop_points_ms,
+                position_ms,
+                ..
+            } = &mut obj.payload
+            {
+                if path.0 == b"voice" {
+                    *playback = nss_emulator::save::SavedPlayback::Playing;
+                    *looping = false;
+                    *position_ms = 500; // == duration_ms
+                } else if path.0 == b"bgm" {
+                    *playback = nss_emulator::save::SavedPlayback::Playing;
+                    *looping = true;
+                    *loop_points_ms = Some((200, 1000));
+                    *position_ms = 1200; // > duration_ms
+                }
+            }
+        }
+    }
+    vm.restore_snapshot(&eof_snapshot)?;
+    let voice_after = vm.scene().unwrap().sounds().get(b"voice").unwrap();
+    let voice_id = voice_after.sound_id();
+    assert_eq!(voice_after.playback, Playback::Stopped);
+    assert!(!vm.host().audio().is_playing(voice_id));
+    assert_eq!(vm.host().audio().remain_ms(voice_id), 0);
+
+    let bgm_after = vm.scene().unwrap().sounds().get(b"bgm").unwrap();
+    let bgm_after_id = bgm_after.sound_id();
+    assert_eq!(bgm_after.playback, Playback::Playing);
+    assert!(vm.host().audio().is_playing(bgm_after_id));
+    assert_eq!(vm.host().audio().position_ms(bgm_after_id), 200);
+    Ok(())
+}
+
+#[test]
+fn native_play_is_noop_while_playing_or_paused_and_set_stream_before_play_seeks_start() -> Result<()>
+{
+    use nss_emulator::host::HeadlessHost;
+    use nss_emulator::sound::Playback;
+
+    let root = tempdir()?;
+    // 500 ms stereo WAV: [0..250ms) = 3,000, [250..500ms) = 15,000.
+    let mut frames = Vec::with_capacity(22_050);
+    frames.extend(std::iter::repeat_n([3_000i16, 3_000i16], 11_025));
+    frames.extend(std::iter::repeat_n([15_000i16, 15_000i16], 11_025));
+    fs::write(root.path().join("se.wav"), synth_wav_16(44_100, 2, &frames))?;
+
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    // 1. SetStream before Play (real game pattern in ch03_064 / ch10_214) starts at the sought offset.
+    CreateSound("s1", SE, "se");
+    SetStream("s1", 300);
+    Request("s1", Play);
+    $s1_pos0 = PassageTime("s1");
+    $s1_amp0 = SoundAmplitude("s1");
+
+    // 2. Request(Play) on an already-Playing sound is a native no-op (0x4609D0): does not restart!
+    Wait(50);
+    Request("s1", Play);
+    $s1_pos_after_replay = PassageTime("s1");
+
+    // 3. Request(Play) on a Paused sound is a native no-op (0x4609D0): stays Paused until Resume!
+    Request("s1", Pause);
+    Request("s1", Play);
+    Wait(50);
+    $s1_pos_still_paused = PassageTime("s1");
+    Request("s1", Resume);
+    Wait(50);
+    $s1_pos_after_resume = PassageTime("s1");
+
+    // 4. Choice re-hover retriggers a still-playing MouseOver SE from frame 0 (native 0x441819).
+    CreateChoice("btn");
+    CreateColor("btn/MouseUsual/hit", 1, 0, 0, 20, 20, WHITE);
+    CreateSound("btn/MouseOver/hover", SE, "se");
+    select {
+        case btn: {}
+    }
+}
+"#,
+    )?;
+
+    let mut vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    for _ in 0..200 {
+        if vm.step()?.is_some() {
+            continue;
+        }
+        if vm.waiting_for_choice() {
+            break;
+        }
+        if let Some(deadline) = vm.next_deadline() {
+            vm.advance_to(deadline)?;
+        } else {
+            break;
+        }
+    }
+    assert!(vm.waiting_for_choice());
+    assert_eq!(vm.variables.get(b"$s1_pos0"), Some(&Value::Number(300.0)));
+    assert_eq!(
+        vm.variables.get(b"$s1_amp0"),
+        Some(&Value::Number(15_000.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$s1_pos_after_replay"),
+        Some(&Value::Number(350.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$s1_pos_still_paused"),
+        Some(&Value::Number(350.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$s1_pos_after_resume"),
+        Some(&Value::Number(400.0))
+    );
+
+    // Hover button -> advance 120 ms (hover SE still playing at 120 ms) -> leave -> hover again ->
+    // hover SE must retrigger from 0 ms!
+    let now = vm.guest_time_ms();
+    vm.pointer(Some((5, 5)));
+    let hover_id = vm
+        .scene()
+        .unwrap()
+        .sounds()
+        .get(b"btn/MouseOver/hover")
+        .unwrap()
+        .sound_id();
+    assert!(vm.host().audio().is_playing(hover_id));
+    vm.advance_to(now + 120)?;
+    assert_eq!(vm.host().audio().position_ms(hover_id), 120);
+    vm.pointer(None);
+    vm.pointer(Some((5, 5)));
+    assert!(vm.host().audio().is_playing(hover_id));
+    assert_eq!(vm.host().audio().position_ms(hover_id), 0);
+
+    // Advance only the backend past `hover`'s 500 ms duration (simulating a real-time SdlAudio
+    // EOF before `Scene::advance_to_with` reconciles playback), and verify `Snapshot::capture`
+    // records Stopped with position_ms = 0 instead of Playing @ 0.
+    assert_eq!(
+        vm.scene()
+            .unwrap()
+            .sounds()
+            .get(b"btn/MouseOver/hover")
+            .unwrap()
+            .playback,
+        Playback::Playing
+    );
+    vm.host_mut().audio_mut().advance_to(now + 700);
+    assert!(!vm.host().audio().is_playing(hover_id));
+    let snap = nss_emulator::save::Snapshot::capture(&vm, None)?;
+    let hover_saved = snap
+        .scene
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .find_map(|o| match &o.payload {
+            nss_emulator::save::SavedObjectPayload::Sound {
+                playback,
+                position_ms,
+                ..
+            } if o.node.name.0 == b"btn/MouseOver/hover" => Some((*playback, *position_ms)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(hover_saved, (nss_emulator::save::SavedPlayback::Stopped, 0));
+    Ok(())
+}

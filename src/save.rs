@@ -22,7 +22,7 @@ use crate::script::vm::{
     Activation, Chapter, Process, Selection, Value, Variables, Vm, Wait, Wake,
 };
 use crate::script::FrameId;
-use crate::sound::{find_asset, Category, Playback};
+use crate::sound::{find_asset, AudioBackend, Category, Playback};
 use crate::vfs::display_bytes;
 use anyhow::{bail, ensure, Context, Result};
 use flate2::read::ZlibDecoder;
@@ -611,6 +611,8 @@ pub enum SavedObjectPayload {
         packed_alpha: bool,
         clock: SavedMovieClock,
         last_copy: u64,
+        #[serde(default)]
+        seek_offset_ms: u64,
     },
     Sound {
         category: SavedCategory,
@@ -621,6 +623,10 @@ pub enum SavedObjectPayload {
         loop_points_ms: Option<(i32, i32)>,
         playback: SavedPlayback,
         looping: bool,
+        #[serde(default)]
+        compulsory_suspend: bool,
+        #[serde(default)]
+        position_ms: u64,
         volume_action: Option<SavedTween1>,
         pan_action: Option<SavedTween1>,
         frequency_action: Option<SavedTween1>,
@@ -835,7 +841,11 @@ impl Snapshot {
                 .collect(),
         };
 
-        let scene = vm.scene.as_ref().map(capture_scene).transpose()?;
+        let scene = vm
+            .scene
+            .as_ref()
+            .map(|scene| capture_scene(scene, vm.host.audio()))
+            .transpose()?;
 
         Ok(Self {
             schema_version: SCHEMA_VERSION,
@@ -1181,8 +1191,10 @@ impl Snapshot {
         };
 
         // 7. Transactionally sync audio BEFORE mutating any VM fields: if syncing the restored
-        //    scene fails, restore the old scene's audio and return `Err` with `vm` untouched.
-        if let Some(old_scene) = &vm.scene {
+        //    scene fails, restore the old scene's audio (including live positions and clock)
+        //    and return `Err` with `vm` untouched.
+        if let Some(old_scene) = &mut vm.scene {
+            old_scene.snapshot_audio_positions(vm.host.audio());
             old_scene.clear_all_audio(vm.host.audio_mut());
         }
         if let Some(new_scene) = &mut restored_scene {
@@ -1483,7 +1495,7 @@ fn restore_image_source(saved: &SavedImageSource, vfs: &crate::vfs::Vfs) -> Resu
     }
 }
 
-fn capture_scene(scene: &Scene) -> Result<SavedScene> {
+fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> {
     let mut objects = Vec::with_capacity(scene.objects.len());
     for obj in scene.objects.values() {
         let node = capture_node(obj.node());
@@ -1502,20 +1514,36 @@ fn capture_scene(scene: &Scene) -> Result<SavedScene> {
                 packed_alpha: m.packed_alpha,
                 clock: m.clock.into(),
                 last_copy: m.last_copy,
+                seek_offset_ms: m.seek_offset_ms,
             },
-            Object::Sound(s) => SavedObjectPayload::Sound {
-                category: s.category.into(),
-                path: GuestBytes(s.guest_path.clone()),
-                volume: s.volume,
-                pan: s.pan,
-                frequency: s.frequency,
-                loop_points_ms: s.loop_points_ms,
-                playback: s.playback.into(),
-                looping: s.looping,
-                volume_action: s.volume_action.map(Into::into),
-                pan_action: s.pan_action.map(Into::into),
-                frequency_action: s.frequency_action.map(Into::into),
-            },
+            Object::Sound(s) => {
+                // Read position before `is_playing` so a real-time backend EOF cannot save
+                // `Playing` paired with a post-EOF reset position of 0.
+                let raw_pos = audio.position_ms(s.sound_id());
+                let finished_on_backend = s.playback == Playback::Playing
+                    && (s.backend_playing || audio.tracks_playback())
+                    && !audio.is_playing(s.sound_id());
+                let (playback, position_ms) = if finished_on_backend {
+                    (Playback::Stopped, 0)
+                } else {
+                    (s.playback, raw_pos)
+                };
+                SavedObjectPayload::Sound {
+                    category: s.category.into(),
+                    path: GuestBytes(s.guest_path.clone()),
+                    volume: s.volume,
+                    pan: s.pan,
+                    frequency: s.frequency,
+                    loop_points_ms: s.loop_points_ms,
+                    playback: playback.into(),
+                    looping: s.looping,
+                    compulsory_suspend: s.compulsory_suspend,
+                    position_ms,
+                    volume_action: s.volume_action.map(Into::into),
+                    pan_action: s.pan_action.map(Into::into),
+                    frequency_action: s.frequency_action.map(Into::into),
+                }
+            }
             Object::Font(f) => SavedObjectPayload::Font {
                 face: GuestBytes(f.face.clone()),
                 size: f.size,
@@ -1652,6 +1680,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 packed_alpha,
                 clock,
                 last_copy,
+                seek_offset_ms,
             } => {
                 ensure!(
                     *last_copy <= saved.now,
@@ -1678,6 +1707,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     *looping,
                     (*clock).into(),
                     *last_copy,
+                    *seek_offset_ms,
                     saved.now,
                 )?;
                 Object::Movie(Box::new(movie))
@@ -1691,6 +1721,8 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 loop_points_ms,
                 playback,
                 looping,
+                compulsory_suspend,
+                position_ms,
                 volume_action,
                 pan_action,
                 frequency_action,
@@ -1715,6 +1747,8 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     playback: (*playback).into(),
                     backend_playing: false,
                     looping: *looping,
+                    compulsory_suspend: *compulsory_suspend,
+                    restored_position_ms: *position_ms,
                     volume_action: volume_action
                         .as_ref()
                         .map(|t| validate_tween1(t, saved.now))

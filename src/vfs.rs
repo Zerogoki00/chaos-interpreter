@@ -307,6 +307,14 @@ impl Seek for AssetStream {
 }
 
 impl AssetStream {
+    /// Total byte length of the underlying loose file or stored archive member.
+    pub fn byte_len(&self) -> io::Result<u64> {
+        match self {
+            Self::Loose(file) => file.metadata().map(|meta| meta.len()),
+            Self::Packed(stream) => Ok(stream.len()),
+        }
+    }
+
     /// Translate the original slot callback's signed offset for an end-relative seek.
     pub fn seek_guest_end(&mut self, offset: i32) -> io::Result<u64> {
         let offset = i64::from(offset);

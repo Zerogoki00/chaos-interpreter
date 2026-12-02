@@ -512,7 +512,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetStream,
         name: b"SetStream",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetTone,
@@ -954,7 +954,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.status == CommandStatus::Pending)
             .count();
-        assert_eq!((implemented, pending), (42, 39));
+        assert_eq!((implemented, pending), (43, 38));
     }
 
     #[test]
