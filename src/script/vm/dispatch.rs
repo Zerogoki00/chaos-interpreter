@@ -3,10 +3,11 @@ use super::super::expression::{evaluate_statement, test_condition, variable};
 use super::super::source::{closing_brace, comment, space, spaces, width};
 use super::context::Activation;
 use super::read_text::script_basename;
-use super::scheduler::Wait;
+use super::scheduler::{parse_duration, Wait};
 use super::select;
 use super::{
-    Action, CommandStatus, Frame, FrameId, Kind, Step, Value, Variables, Vm, VmEvalContext,
+    Action, CommandOutcome, CommandStatus, Frame, FrameId, Kind, Step, Value, Variables, Vm,
+    VmEvalContext, WaitKind,
 };
 use crate::scene::SceneScope;
 use crate::vfs::display_bytes;
@@ -182,7 +183,43 @@ impl Vm {
         let name = &s[pc..end];
         let next = spaces(s, end);
         match name {
-            b"if" | b"while" => {
+            b"if" => {
+                let (expr, after_cond) = scan_condition_expr(s, next)?;
+                let body = trivia(s, after_cond);
+                let is_braced = s.get(body) == Some(&b'{');
+                let after_body = if is_braced {
+                    closing_brace(s, body)? + 1
+                } else {
+                    skip_branch_body(s, body)?
+                };
+                let (taken, system_writes) = {
+                    let ctx_state = self.overlay.as_ref().unwrap_or(&self.gameplay);
+                    let top = ctx_state.processes[ctx_state.running].stack.last().unwrap();
+                    let ctx = VmEvalContext {
+                        scene: ctx_state.scene.as_ref(),
+                        host: self.host.as_ref(),
+                        backlog: &self.backlog,
+                        scope: SceneScope::new(top.chapter.instance, top.prefix.as_deref()),
+                        file_path: &self.sources.files[id.slot].path,
+                    };
+                    test_condition(&expr, &mut self.variables, &ctx)?
+                };
+                self.apply_system_hooks(&system_writes);
+                let ctx_state = self.active_ctx_mut();
+                let top = ctx_state.processes[ctx_state.running]
+                    .stack
+                    .last_mut()
+                    .unwrap();
+                if taken {
+                    top.pc = if is_braced { body + 1 } else { body };
+                } else if let Some(other) = after_else(s, after_body) {
+                    top.pc = other;
+                } else {
+                    top.pc = after_body;
+                }
+                Ok(Action::Branch(taken))
+            }
+            b"while" => {
                 let (expr, body) = condition(s, next)?;
                 let close = closing_brace(s, body)?;
                 let (taken, system_writes) = {
@@ -204,20 +241,14 @@ impl Vm {
                     .last_mut()
                     .unwrap();
                 top.pc = if taken { body + 1 } else { close + 1 };
-                if name == b"while" {
-                    top.active_loop = taken.then_some((pc, close));
-                    if !taken
-                        && top
-                            .selecting
-                            .as_ref()
-                            .is_some_and(|(s, _)| pc < s.pc && close > s.close)
-                    {
-                        top.selecting = None;
-                    }
-                } else if !taken {
-                    if let Some(other) = after_else(s, close + 1) {
-                        top.pc = other;
-                    }
+                top.active_loop = taken.then_some((pc, close));
+                if !taken
+                    && top
+                        .selecting
+                        .as_ref()
+                        .is_some_and(|(s, _)| pc < s.pc && close > s.close)
+                {
+                    top.selecting = None;
                 }
                 Ok(Action::Branch(taken))
             }
@@ -324,7 +355,43 @@ impl Vm {
                 self.return_frame()?;
                 Ok(Action::Return)
             }
-            b"call_chapter" | b"call_scene" => self.enter_chapter_or_scene(name, s, next),
+            b"call_chapter" | b"call_scene" | b"call_cut" | b"call" | b"shift_scene"
+            | b"shift_cut" => self.enter_control_transfer(name, s, next),
+            b"wait" => {
+                let (token, resume) = keyword_token(s, next);
+                let has_scene = self.active_ctx().scene.is_some();
+                if has_scene && !token.is_empty() && token.iter().all(u8::is_ascii_digit) {
+                    let raw = parse_duration(token);
+                    let mult = self.play_speed_multiplier();
+                    let ms = if (mult - 1.0).abs() < f64::EPSILON || raw == 0 {
+                        raw
+                    } else {
+                        ((raw as f64) / mult).floor() as u64
+                    };
+                    self.apply_outcome(CommandOutcome::Wait(WaitKind::Time { ms }), resume)?;
+                } else {
+                    let ctx_state = self.active_ctx_mut();
+                    ctx_state.processes[ctx_state.running]
+                        .stack
+                        .last_mut()
+                        .unwrap()
+                        .pc = resume;
+                }
+                Ok(Action::Command {
+                    name: b"wait".to_vec(),
+                    args: vec![token.to_vec()],
+                })
+            }
+            b"debugmessage" => {
+                let resume = debugmessage_end(s, next);
+                let ctx_state = self.active_ctx_mut();
+                ctx_state.processes[ctx_state.running]
+                    .stack
+                    .last_mut()
+                    .unwrap()
+                    .pc = resume;
+                Ok(Action::Skip)
+            }
             b"break" => {
                 let ctx_state = self.active_ctx_mut();
                 let top = ctx_state.processes[ctx_state.running]
@@ -406,34 +473,35 @@ impl Vm {
             return Ok(action);
         }
 
-        let (chapter, target) = {
-            let ctx_state = self.active_ctx();
-            let process = &ctx_state.processes[ctx_state.running];
-            let active = process.stack.last().unwrap();
-            let chapter = active.chapter;
-            let target = chapter
-                .slots()
-                .find_map(|slot| {
-                    self.sources.files[slot]
-                        .frames
-                        .iter()
-                        .enumerate()
-                        .find_map(|(frame, f)| {
-                            let id = FrameId { slot, frame };
-                            (f.kind == Kind::Function
-                                && f.name == name
-                                && !ctx_state
-                                    .processes
-                                    .iter()
-                                    .any(|p| p.busy(chapter, id, f.end)))
-                            .then_some(id)
+        let (chapter, target) =
+            {
+                let ctx_state = self.active_ctx();
+                let process = &ctx_state.processes[ctx_state.running];
+                let active = process.stack.last().unwrap();
+                let chapter = active.chapter;
+                let target =
+                    self.sources
+                        .chapter_slots(chapter)
+                        .into_iter()
+                        .find_map(|slot| {
+                            self.sources.files[slot].frames.iter().enumerate().find_map(
+                                |(frame, f)| {
+                                    let id = FrameId { slot, frame };
+                                    (f.kind == Kind::Function
+                                        && f.name == name
+                                        && !ctx_state
+                                            .processes
+                                            .iter()
+                                            .any(|p| p.busy(chapter, id, f.end)))
+                                    .then_some(id)
+                                },
+                            )
                         })
-                })
-                .with_context(|| {
-                    format!("unresolved or busy function {:?}", display_bytes(name))
-                })?;
-            (chapter, target)
-        };
+                        .with_context(|| {
+                            format!("unresolved or busy function {:?}", display_bytes(name))
+                        })?;
+                (chapter, target)
+            };
 
         let callee_formals = self.sources.files[target.slot].frames[target.frame]
             .formals
@@ -531,18 +599,189 @@ pub(super) fn trivia(s: &[u8], mut p: usize) -> usize {
     }
 }
 
-fn condition(s: &[u8], p: usize) -> Result<(Vec<u8>, usize)> {
+fn keyword_token(s: &[u8], start: usize) -> (&[u8], usize) {
+    let mut end = start;
+    while end < s.len() && !space(s, end) && !matches!(s[end], b';' | b'}') {
+        end += width(s, end);
+    }
+    let resume = end + usize::from(s.get(end) == Some(&b';'));
+    (&s[start..end], spaces(s, resume))
+}
+
+fn debugmessage_end(s: &[u8], start: usize) -> usize {
+    let mut cur = start;
+    let mut quoted = false;
+    let mut backslash = false;
+    while cur < s.len() {
+        if !quoted {
+            match s[cur] {
+                b';' | b'\n' => return spaces(s, cur + 1),
+                b'}' => return cur,
+                _ => {}
+            }
+        }
+        if s[cur] == b'"' && !backslash {
+            quoted = !quoted;
+            backslash = false;
+        } else {
+            backslash = quoted && s[cur] == b'\\';
+        }
+        cur += width(s, cur);
+    }
+    cur
+}
+
+fn scan_condition_expr(s: &[u8], start: usize) -> Result<(Vec<u8>, usize)> {
     ensure!(
-        s.get(p) == Some(&b'('),
+        s.get(start) == Some(&b'('),
         "expected a parenthesized condition"
     );
-    let (expr, next) = statement(s, p);
+    let mut p = start;
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut backslash = false;
+    let mut expr = Vec::new();
+    let mut closed = false;
+    while p < s.len() {
+        let len = width(s, p);
+        let b = s[p];
+        if b == b'"' && !backslash {
+            quoted = !quoted;
+            backslash = false;
+        } else {
+            backslash = quoted && b == b'\\';
+        }
+        if !quoted {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    expr.push(b')');
+                    p += 1;
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if quoted || !space(s, p) {
+            expr.extend_from_slice(&s[p..p + len]);
+        }
+        p += len;
+    }
+    ensure!(closed, "unclosed condition parenthesis");
+    // Native `0x42D2B0` tolerates extra trailing `)` after a balanced condition
+    // (e.g. `sys_backlog.nss:65,73,82`).
+    loop {
+        let after_ws = spaces(s, p);
+        if s.get(after_ws) == Some(&b')') {
+            expr.push(b')');
+            p = after_ws + 1;
+        } else {
+            break;
+        }
+    }
+    // If an unparenthesized infix operator continues the condition (e.g. `(a) && (b)` or
+    // `(a) < 5`), consume the rest of the expression up to `;`, `{`, or `\n` matching `0x45DD40`,
+    // while ignoring comments (`//`, `/*`) and unbraced unary statements (`++`, `--`).
+    let after_ws = spaces(s, p);
+    let is_infix_op = match s.get(after_ws..) {
+        Some(
+            [b'&', b'&', ..]
+            | [b'|', b'|', ..]
+            | [b'=', b'=', ..]
+            | [b'!', b'=', ..]
+            | [b'<', b'=', ..]
+            | [b'>', b'=', ..]
+            | [b'<', ..]
+            | [b'>', ..]
+            | [b'*', ..]
+            | [b'%', ..],
+        ) => true,
+        Some([b'+', next_b, ..]) if *next_b != b'+' => true,
+        Some([b'-', next_b, ..]) if *next_b != b'-' => true,
+        Some([b'/', next_b, ..]) if *next_b != b'/' && *next_b != b'*' => true,
+        _ => false,
+    };
+    if is_infix_op {
+        let (tail, next) = statement(s, after_ws);
+        expr.extend_from_slice(&tail);
+        p = next;
+    }
+    Ok((expr, p))
+}
+
+fn condition(s: &[u8], p: usize) -> Result<(Vec<u8>, usize)> {
+    let (expr, next) = scan_condition_expr(s, p)?;
     let open = trivia(s, next);
     ensure!(
         s.get(open) == Some(&b'{'),
         "expected a braced conditional or loop"
     );
     Ok((expr, open))
+}
+
+fn is_if_keyword(s: &[u8], p: usize) -> bool {
+    let Some(rest) = s.get(p..).and_then(|tail| tail.strip_prefix(b"if")) else {
+        return false;
+    };
+    rest.starts_with(b"(") || space(s, p + 2)
+}
+
+fn skip_branch_body(s: &[u8], start: usize) -> Result<usize> {
+    let p = trivia(s, start);
+    if s.get(p) == Some(&b'{') {
+        return Ok(closing_brace(s, p)? + 1);
+    }
+    if is_if_keyword(s, p) {
+        let (_, after_cond) = scan_condition_expr(s, trivia(s, p + 2))?;
+        let end = skip_branch_body(s, after_cond)?;
+        if let Some(other) = after_else(s, end) {
+            return skip_else(s, other);
+        }
+        return Ok(end);
+    }
+    if s.get(p..).is_some_and(|t| {
+        t.strip_prefix(b"while")
+            .is_some_and(|r| r.starts_with(b"(") || space(s, p + 5))
+    }) {
+        let (_, open) = condition(s, trivia(s, p + 5))?;
+        return Ok(closing_brace(s, open)? + 1);
+    }
+    if s.get(p..).is_some_and(|t| {
+        t.strip_prefix(b"select")
+            .is_some_and(|r| r.starts_with(b"{") || space(s, p + 6))
+    }) {
+        let open = trivia(s, p + 6);
+        if s.get(open) == Some(&b'{') {
+            return Ok(closing_brace(s, open)? + 1);
+        }
+    }
+    // Unbraced single-statement branch: scan to unquoted `;`, `\n`, or enclosing `}`.
+    let mut cur = p;
+    let mut quoted = false;
+    let mut backslash = false;
+    while cur < s.len() {
+        if !quoted {
+            if let Some(after_comment) = comment(s, cur) {
+                cur = after_comment;
+                continue;
+            }
+            match s[cur] {
+                b';' | b'\n' => return Ok(cur + 1),
+                b'}' => return Ok(cur),
+                _ => {}
+            }
+        }
+        if s[cur] == b'"' && !backslash {
+            quoted = !quoted;
+            backslash = false;
+        } else {
+            backslash = quoted && s[cur] == b'\\';
+        }
+        cur += width(s, cur);
+    }
+    Ok(cur)
 }
 
 fn after_else(s: &[u8], p: usize) -> Option<usize> {
@@ -553,16 +792,16 @@ fn after_else(s: &[u8], p: usize) -> Option<usize> {
 
 fn skip_else(s: &[u8], mut p: usize) -> Result<usize> {
     loop {
-        let open = if s[p..].starts_with(b"if") {
-            condition(s, spaces(s, p + 2))?.1
+        p = trivia(s, p);
+        if is_if_keyword(s, p) {
+            let (_, after_cond) = scan_condition_expr(s, trivia(s, p + 2))?;
+            let end = skip_branch_body(s, after_cond)?;
+            match after_else(s, end) {
+                Some(next) => p = next,
+                None => return Ok(end),
+            }
         } else {
-            p
-        };
-        ensure!(s.get(open) == Some(&b'{'), "expected a braced else");
-        let end = closing_brace(s, open)? + 1;
-        match after_else(s, end) {
-            Some(next) => p = next,
-            None => return Ok(end),
+            return skip_branch_body(s, p);
         }
     }
 }

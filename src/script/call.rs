@@ -4,7 +4,7 @@ use super::vm::Action;
 use super::Frame;
 use crate::scene::{ColorArgs, FadeArgs, FontArgs, TextureArgs};
 use crate::vfs::display_bytes;
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 
 /// Unique identifier for each of the 81 native NSS command spellings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,7 +124,7 @@ pub struct CommandSpec {
 }
 
 use ArgMode::{Ordinary as O, OutVar as V, PointList as P, String as S, Target as T};
-use CommandStatus::{Implemented as Impl, Pending as Pend};
+use CommandStatus::Implemented as Impl;
 
 /// All 81 native NSS command spellings, sorted strictly in ASCII byte order for binary search.
 /// Operand modes and target qualifications are verified against `../nss_analysis/04_builtin_commands.md`
@@ -152,13 +152,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateAnimation,
         name: b"CreateAnimation",
         args: &[T, O, O, O, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateBacklog,
         name: b"CreateBacklog",
         args: &[T, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateCamera,
@@ -200,7 +200,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateFrame,
         name: b"CreateFrame",
         args: &[T, O, O, O, S, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateMask,
@@ -230,7 +230,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateScrollbar,
         name: b"CreateScrollbar",
         args: &[T, O, O, O, O, O, O, O, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateSound,
@@ -242,7 +242,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CreateStencil,
         name: b"CreateStencil",
         args: &[T, O, O, O, S, O],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::CreateText,
@@ -266,13 +266,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::CursorPosition,
         name: b"CursorPosition",
         args: &[V, V],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::DateTime,
         name: b"DateTime",
         args: &[V, V, V, V, V, V],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Delete,
@@ -356,7 +356,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::LoadNPT,
         name: b"LoadNPT",
         args: &[S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::LoadText,
@@ -446,7 +446,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetComposite,
         name: b"SetComposite",
         args: &[T, O, O, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetFont,
@@ -500,7 +500,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::SetScrollbar,
         name: b"SetScrollbar",
         args: &[T, T],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::SetShade,
@@ -542,7 +542,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::System,
         name: b"System",
         args: &[S, S, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Wait,
@@ -608,7 +608,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: CommandId::WriteFile,
         name: b"WriteFile",
         args: &[S, S],
-        status: Pend,
+        status: Impl,
     },
     CommandSpec {
         id: CommandId::Zoom,
@@ -705,7 +705,9 @@ pub(super) fn arguments(s: &[u8], open: usize) -> Result<(&[u8], usize)> {
         .iter()
         .rposition(|&b| b == b')')
         .context("missing call terminator")?;
-    ensure!(length < 512, "call arguments exceed 511 bytes");
+    // Native `sub_410D80` copied into a fixed 512-byte stack buffer (failing silently on
+    // overflow), which the installed Russian translation exceeds on 548-byte `LoadFont` rosters
+    // in `nss/sys_save.nss` and `nss/sys_load.nss`. Slicing directly avoids truncating or failing.
     let bytes = &s[start..start + length];
     Ok((bytes, start + length + 1))
 }
@@ -954,7 +956,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.status == CommandStatus::Pending)
             .count();
-        assert_eq!((implemented, pending), (69, 12));
+        assert_eq!((implemented, pending), (81, 0));
     }
 
     #[test]

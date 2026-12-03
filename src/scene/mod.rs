@@ -17,6 +17,7 @@ pub(crate) mod text;
 mod texture;
 pub(crate) mod time;
 mod tree;
+mod ui;
 
 use crate::config::SystemConfig;
 use crate::font::{FontEngine, FontStyle};
@@ -57,6 +58,11 @@ pub(crate) use texture::LoadedImage;
 pub use texture::{Texture, TextureArgs, TextureSource};
 pub use time::ActionMask;
 pub(crate) use time::{Ease, Tween};
+pub(crate) use ui::bresenham_points;
+pub use ui::{
+    BacklogLayout, BacklogView, BacklogVoiceButton, Scrollbar, ScrollbarOrientation, ScrollbarStep,
+    UiInteraction,
+};
 
 /// Callback reading a user-writable save-store file (e.g. `#SYSTEM_save_path/0001/thum.npf`).
 pub type UserFileReader<'a> = &'a dyn Fn(&[u8]) -> Result<Option<Vec<u8>>>;
@@ -165,6 +171,8 @@ pub(crate) enum Object {
     Cube(Box<Cube>),
     Camera(Camera),
     Effect(Box<LensEffect>),
+    Scrollbar(Box<Scrollbar>),
+    Backlog(Box<BacklogView>),
 }
 
 impl Object {
@@ -180,6 +188,8 @@ impl Object {
             Self::Cube(c) => &c.node,
             Self::Camera(c) => &c.node,
             Self::Effect(e) => &e.node,
+            Self::Scrollbar(s) => &s.node,
+            Self::Backlog(b) => &b.node,
             Self::Image { node, .. }
             | Self::Mask { node, .. }
             | Self::Choice { node, .. }
@@ -200,6 +210,8 @@ impl Object {
             Self::Cube(c) => &mut c.node,
             Self::Camera(c) => &mut c.node,
             Self::Effect(e) => &mut e.node,
+            Self::Scrollbar(s) => &mut s.node,
+            Self::Backlog(b) => &mut b.node,
             Self::Image { node, .. }
             | Self::Mask { node, .. }
             | Self::Choice { node, .. }
@@ -216,6 +228,7 @@ pub struct Scene {
     pub(crate) active_font: FontStyle,
     pub(crate) line_icon_frames: Vec<ImageSurface>,
     pub(crate) page_icon_frames: Vec<ImageSurface>,
+    pub(crate) voice_icon_frames: Vec<ImageSurface>,
     pub(crate) text_icon: Option<ActiveTextIcon>,
     pub(crate) text_erase: bool,
     pub(crate) foreground_movie: Option<ForegroundMovie>,
@@ -231,6 +244,7 @@ pub struct Scene {
     /// Fractional sub-millisecond remainder for `action_now`.
     pub(crate) action_frac: f64,
     pub(crate) focus: Option<ObjectId>,
+    pub(crate) dragging_scrollbar: Option<ObjectId>,
     pub(crate) events: Vec<ProcessEvent>,
     pub(crate) links: HashMap<(ObjectId, Vec<u8>), ObjectId>,
     pub(crate) transitions: HashMap<ObjectId, Transition>,
@@ -255,6 +269,7 @@ impl Scene {
         let active_font = FontStyle::from_config(&config);
         let line_icon_frames = text::load_icon_frames(&vfs, config.icon_line.as_ref());
         let page_icon_frames = text::load_icon_frames(&vfs, config.icon_page.as_ref());
+        let voice_icon_frames = text::load_icon_frames(&vfs, config.icon_voice.as_ref());
         Self {
             vfs,
             config,
@@ -262,6 +277,7 @@ impl Scene {
             active_font,
             line_icon_frames,
             page_icon_frames,
+            voice_icon_frames,
             text_icon: None,
             text_erase: false,
             foreground_movie: None,
@@ -274,6 +290,7 @@ impl Scene {
             action_now: 0,
             action_frac: 0.0,
             focus: None,
+            dragging_scrollbar: None,
             events: Vec::new(),
             links: HashMap::new(),
             transitions: HashMap::new(),
@@ -511,6 +528,8 @@ impl Scene {
             Object::Image { image, .. } | Object::Mask { image, .. } => {
                 Some((image.surface.width, image.surface.height))
             }
+            Object::Scrollbar(bar) => Some((bar.surface.width, bar.surface.height)),
+            Object::Backlog(bv) => Some((bv.surface.width, bv.surface.height)),
             _ => None,
         }
     }
@@ -527,6 +546,8 @@ impl Scene {
             Object::Image { image, .. } | Object::Mask { image, .. } => {
                 Some((image.surface.width, image.surface.height))
             }
+            Object::Scrollbar(bar) => Some((bar.surface.width, bar.surface.height)),
+            Object::Backlog(bv) => Some((bv.surface.width, bv.surface.height)),
             Object::Window(w) => Some((w.width, w.height)),
             Object::Cube(_) => Some((
                 crate::render::FRAME_WIDTH as i32,

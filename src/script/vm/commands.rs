@@ -6,12 +6,13 @@ use super::{
     Action, BoundArgs, Chapter, CommandId, CommandOutcome, CommandSpec, FrameId, Value, Variables,
     Vm, WaitKind,
 };
-use crate::host::is_under_save_path;
+use crate::host::{is_under_save_path, HostRequest};
 use crate::image::{encode_npsi, ImageSurface};
 use crate::save::Snapshot;
-use crate::scene::{decimal, integer_token, ActionMask, ForegroundMovie, RelativeInt, SceneScope};
-use crate::vfs::display_bytes;
-use anyhow::{bail, Result};
+use crate::scene::{
+    decimal, integer_token, ActionMask, BacklogLayout, ForegroundMovie, RelativeInt, SceneScope,
+};
+use anyhow::Result;
 use std::sync::Arc;
 
 impl Vm {
@@ -313,16 +314,19 @@ impl Vm {
                     })
                 });
                 let target_frame = active_match.or_else(|| {
-                    chapter.slots().find_map(|slot| {
-                        self.sources.files[slot].frames.iter().enumerate().find_map(
-                            |(frame_idx, f)| {
-                                (f.name == frame_name).then_some(FrameId {
-                                    slot,
-                                    frame: frame_idx,
-                                })
-                            },
-                        )
-                    })
+                    self.sources
+                        .chapter_slots(chapter)
+                        .into_iter()
+                        .find_map(|slot| {
+                            self.sources.files[slot].frames.iter().enumerate().find_map(
+                                |(frame_idx, f)| {
+                                    (f.name == frame_name).then_some(FrameId {
+                                        slot,
+                                        frame: frame_idx,
+                                    })
+                                },
+                            )
+                        })
                 });
                 if let Some(fid) = target_frame {
                     let file = Arc::clone(&self.sources.files[fid.slot]);
@@ -435,10 +439,22 @@ impl Vm {
                 let Action::Request { target, verb } = action else {
                     unreachable!()
                 };
-                let (scene, host) = self.active_scene_and_host_mut();
-                scene
-                    .unwrap()
-                    .request(scope, target, bound.get(1), host.audio_mut())?;
+                let ui = {
+                    let host = &mut self.host;
+                    let backlog = &mut self.backlog;
+                    let scene = match self.overlay.as_mut() {
+                        Some(ov) => ov.scene.as_mut().unwrap(),
+                        None => self.gameplay.scene.as_mut().unwrap(),
+                    };
+                    scene.request_with_backlog(
+                        scope,
+                        target,
+                        bound.get(1),
+                        backlog,
+                        host.audio_mut(),
+                    )?
+                };
+                self.apply_ui_interaction(ui);
                 if matches!(verb.as_slice(), b"Enter" | b"PushText") {
                     self.tick_texts()?;
                 }
@@ -545,6 +561,16 @@ impl Vm {
             }
             CommandId::ClearBacklog => {
                 self.backlog.clear();
+                let host = &mut self.host;
+                let backlog = &mut self.backlog;
+                let scene = match self.overlay.as_mut() {
+                    Some(ov) => ov.scene.as_mut(),
+                    None => self.gameplay.scene.as_mut(),
+                };
+                if let Some(scene) = scene {
+                    scene.stop_backlog_replays(host.audio_mut());
+                    scene.sync_backlog_views(backlog);
+                }
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetBacklog => {
@@ -553,6 +579,10 @@ impl Vm {
                     let text = bound.get_or_empty(0);
                     self.backlog.push(text, bound.get(1), bound.get(2));
                     self.set_last_text_from_bytes(text);
+                    let backlog = &mut self.backlog;
+                    if let Some(scene) = self.gameplay.scene.as_mut() {
+                        scene.sync_backlog_views(backlog);
+                    }
                 }
                 Ok(CommandOutcome::Continue)
             }
@@ -718,11 +748,224 @@ impl Vm {
                 let Action::Command { name, args } = action else {
                     unreachable!()
                 };
-                let (scene, host) = self.active_scene_and_host_mut();
-                scene
-                    .unwrap()
-                    .execute_command_in(scope, name, args, host.audio_mut())?;
+                {
+                    let (scene, host) = self.active_scene_and_host_mut();
+                    scene
+                        .unwrap()
+                        .execute_command_in(scope, name, args, host.audio_mut())?;
+                }
                 self.reconcile_inline_workers();
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::CreateScrollbar => {
+                let preloaded = self.preload_user_files(&[bound.get_or_empty(8)])?;
+                let reader = |p: &[u8]| -> Result<Option<Vec<u8>>> {
+                    Ok(preloaded
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == p)
+                        .map(|(_, v)| v.clone()))
+                };
+                let (scene, host) = self.active_scene_and_host_mut();
+                scene.unwrap().create_scrollbar(
+                    scope,
+                    bound.get_or_empty(0),
+                    bound.get_or_empty(1),
+                    bound.get_or_empty(2),
+                    bound.get_or_empty(3),
+                    bound.get_or_empty(4),
+                    bound.get_or_empty(5),
+                    bound.get_or_empty(6),
+                    bound.get_or_empty(7),
+                    bound.get_or_empty(8),
+                    Some(&reader),
+                    host.audio_mut(),
+                )?;
+                self.reconcile_inline_workers();
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::SetScrollbar => {
+                let backlog = &mut self.backlog;
+                let scene = match self.overlay.as_mut() {
+                    Some(ov) => ov.scene.as_mut().unwrap(),
+                    None => self.gameplay.scene.as_mut().unwrap(),
+                };
+                scene.set_scrollbar(scope, bound.get_or_empty(0), bound.get_or_empty(1), backlog);
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::CreateBacklog => {
+                let defaults = BacklogLayout::default();
+                let read_i32 = |var: &[u8], fallback: i32| match self.variables.get(var) {
+                    Some(Value::Number(n)) if n.is_finite() => *n as i32,
+                    _ => fallback,
+                };
+                let layout = BacklogLayout {
+                    row_max: read_i32(b"$SYSTEM_backlog_row_max", defaults.row_max),
+                    voice_icon_x: read_i32(b"$SYSTEM_backlog_voice_icon_x", defaults.voice_icon_x),
+                    position_x: read_i32(b"$SYSTEM_backlog_position_x", defaults.position_x),
+                    position_y: read_i32(b"$SYSTEM_backlog_position_y", defaults.position_y),
+                    row_interval: read_i32(b"$SYSTEM_backlog_row_interval", defaults.row_interval),
+                    character_width: read_i32(
+                        b"$SYSTEM_backlog_character_width",
+                        defaults.character_width,
+                    ),
+                };
+                let host = &mut self.host;
+                let backlog = &mut self.backlog;
+                let scene = match self.overlay.as_mut() {
+                    Some(ov) => ov.scene.as_mut().unwrap(),
+                    None => self.gameplay.scene.as_mut().unwrap(),
+                };
+                scene.create_backlog(
+                    scope,
+                    bound.get_or_empty(0),
+                    bound.get_or_empty(1),
+                    layout,
+                    backlog,
+                    host.audio_mut(),
+                )?;
+                self.reconcile_inline_workers();
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::CreateAnimation => {
+                let preloaded = self.preload_user_files(&[bound.get_or_empty(4)])?;
+                let reader = |p: &[u8]| -> Result<Option<Vec<u8>>> {
+                    Ok(preloaded
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == p)
+                        .map(|(_, v)| v.clone()))
+                };
+                let gallery = {
+                    let (scene, host) = self.active_scene_and_host_mut();
+                    scene.unwrap().create_animation(
+                        scope,
+                        bound.get_or_empty(0),
+                        bound.get_or_empty(1),
+                        bound.get_or_empty(2),
+                        bound.get_or_empty(3),
+                        bound.get_or_empty(4),
+                        Some(&reader),
+                        host.audio_mut(),
+                    )?
+                };
+                if let Some(flag) = gallery {
+                    let _ = self.variables.set(&flag, Value::Number(1.0));
+                }
+                self.reconcile_inline_workers();
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::CreateFrame => {
+                let preloaded = self.preload_user_files(&[bound.get_or_empty(5)])?;
+                let reader = |p: &[u8]| -> Result<Option<Vec<u8>>> {
+                    Ok(preloaded
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == p)
+                        .map(|(_, v)| v.clone()))
+                };
+                let gallery = {
+                    let (scene, host) = self.active_scene_and_host_mut();
+                    scene.unwrap().create_frame(
+                        scope,
+                        bound.get_or_empty(0),
+                        bound.get_or_empty(1),
+                        bound.get_or_empty(2),
+                        bound.get_or_empty(3),
+                        bound.get_or_empty(4),
+                        bound.get_or_empty(5),
+                        Some(&reader),
+                        host.audio_mut(),
+                    )?
+                };
+                if let Some(flag) = gallery {
+                    let _ = self.variables.set(&flag, Value::Number(1.0));
+                }
+                self.reconcile_inline_workers();
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::CreateStencil => {
+                let preloaded = self.preload_user_files(&[bound.get_or_empty(4)])?;
+                let reader = |p: &[u8]| -> Result<Option<Vec<u8>>> {
+                    Ok(preloaded
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == p)
+                        .map(|(_, v)| v.clone()))
+                };
+                let (scene, host) = self.active_scene_and_host_mut();
+                scene.unwrap().create_stencil(
+                    scope,
+                    bound.get_or_empty(0),
+                    bound.get_or_empty(1),
+                    bound.get_or_empty(2),
+                    bound.get_or_empty(3),
+                    bound.get_or_empty(4),
+                    bound.get(5),
+                    Some(&reader),
+                    host.audio_mut(),
+                )?;
+                self.reconcile_inline_workers();
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::SetComposite => {
+                let preloaded = self.preload_user_files(&[bound.get_or_empty(3)])?;
+                let reader = |p: &[u8]| -> Result<Option<Vec<u8>>> {
+                    Ok(preloaded
+                        .iter()
+                        .find(|(k, _)| k.as_slice() == p)
+                        .map(|(_, v)| v.clone()))
+                };
+                let (scene, _) = self.active_scene_and_host_mut();
+                scene.unwrap().set_composite(
+                    scope,
+                    bound.get_or_empty(0),
+                    bound.get_or_empty(1),
+                    bound.get_or_empty(2),
+                    bound.get_or_empty(3),
+                    Some(&reader),
+                )?;
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::LoadNPT => Ok(CommandOutcome::Continue),
+            CommandId::DateTime => {
+                let dt = self.host.wall_datetime();
+                let fields = [dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second];
+                for (idx, value) in fields.into_iter().enumerate() {
+                    if let Some(name) = bound.get(idx) {
+                        if variable(name) {
+                            let _ = self.variables.set(name, Value::Number(f64::from(value)));
+                        }
+                    }
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::CursorPosition => {
+                let (cx, cy) = self.active_ctx().last_cursor;
+                if let Some(name) = bound.get(0) {
+                    if variable(name) {
+                        let _ = self.variables.set(name, Value::Number(f64::from(cx)));
+                    }
+                }
+                if let Some(name) = bound.get(1) {
+                    if variable(name) {
+                        let _ = self.variables.set(name, Value::Number(f64::from(cy)));
+                    }
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::WriteFile => {
+                let path = bound.get_or_empty(0);
+                let text = bound.get_or_empty(1);
+                if !path.is_empty() {
+                    self.host.write_user_file(path, text)?;
+                }
+                Ok(CommandOutcome::Continue)
+            }
+            CommandId::System => {
+                let op = bound.get_or_empty(0);
+                if let Some(target) = op.strip_prefix(b"OPEN:") {
+                    if !target.is_empty() {
+                        self.host
+                            .on_request(HostRequest::OpenExternal(target.to_vec()));
+                    }
+                }
                 Ok(CommandOutcome::Continue)
             }
             CommandId::CreateCamera
@@ -794,7 +1037,6 @@ impl Vm {
                 }
                 Ok(CommandOutcome::Continue)
             }
-            _ => bail!("native handler {} is pending", display_bytes(spec.name)),
         }
     }
 

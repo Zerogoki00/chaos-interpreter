@@ -283,7 +283,7 @@ fn a_failed_chapter_index_can_be_retried_at_the_calling_byte() -> Result<()> {
 }
 
 #[test]
-fn worker_can_call_a_local_chapter_and_parks_before_opening_an_external_one() -> Result<()> {
+fn worker_can_call_local_and_external_chapters_and_retries_invalid_child() -> Result<()> {
     let dir = tempdir()?;
     let source = br#"
 chapter main {
@@ -296,36 +296,45 @@ function Task() { call_chapter @->Local; call_chapter child.nss; $past=1; }
 "#;
     fs::write(dir.path().join("root.nss"), source)?;
     let child = dir.path().join("child.nss");
-    fs::write(&child, b"chapter main {")?;
+    fs::write(&child, b"\nchapter main {")?;
     let vfs = Vfs::mount(dir.path())?;
     let ctx = ScriptContext::load(&vfs, b"root.nss", b"main")?;
     let mut vm = Vm::with_vfs(&ctx, vfs);
     let call = b"call_chapter child.nss";
     let pc = source.windows(call.len()).position(|w| w == call).unwrap();
-    let check = |error: anyhow::Error| {
-        let message = format!("{error:#}");
-        assert!(
-            message.contains(&format!("root.nss / Task at byte {pc}")),
-            "{message}"
-        );
-        assert!(
-            message.contains("external call_chapter from a worker is pending"),
-            "{message}"
-        );
-    };
+    let mut saw_error = false;
     for _ in 0..20 {
         if let Err(error) = vm.step() {
-            check(error);
-            fs::write(&child, b"chapter main { $entered=1; }")?;
-            check(vm.step().unwrap_err());
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(&format!("root.nss / Task at byte {pc}")),
+                "{message}"
+            );
             assert_eq!(vm.variables.get(b"$local"), Some(&Value::Number(1.0)));
             assert!(
                 vm.variables.get(b"$entered").is_none() && vm.variables.get(b"$past").is_none()
             );
-            return Ok(());
+            saw_error = true;
+            break;
         }
     }
-    bail!("worker did not reach its external chapter call")
+    assert!(saw_error, "worker did not reach its external chapter call");
+
+    // Repair child.nss and retry at the parked call_chapter PC; child scene objects must clean up on return.
+    fs::write(
+        &child,
+        b"\nchapter main { CreateColor(\"wbox\", 1, 0, 0, 8, 8, RED); $entered=1; }\n",
+    )?;
+    for _ in 0..30 {
+        if vm.step()?.is_none() {
+            break;
+        }
+    }
+    assert_eq!(vm.variables.get(b"$local"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$entered"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$past"), Some(&Value::Number(1.0)));
+    assert!(vm.scene().unwrap().rectangle(b"wbox").is_none());
+    Ok(())
 }
 
 #[test]

@@ -32,6 +32,11 @@ pub enum WindowKey {
     Down,
     Left,
     Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Tab,
     Confirm,
     Auto,
     TextErase,
@@ -44,6 +49,10 @@ pub enum InputEvent {
     PointerMoved(Option<(i32, i32)>),
     /// Primary button press. A press in a letterbox bar has no native position.
     PointerPressed(Option<(i32, i32)>),
+    /// Primary button release.
+    PointerReleased(Option<(i32, i32)>),
+    /// Vertical mouse wheel delta (`> 0` = scroll up, `< 0` = scroll down).
+    MouseWheel(i32),
     /// Right mouse button press (native `0x459DB0`: cancel skip / close backlog / menu / `$SYSTEM_r_button_down`).
     RightClick,
     KeyPressed(WindowKey),
@@ -248,6 +257,7 @@ impl GameWindow {
                     win_event: WindowEvent::FocusLost,
                     ..
                 } if window_id == id => {
+                    events.push(InputEvent::PointerReleased(None));
                     events.push(InputEvent::PointerMoved(None));
                     InputEvent::SkipHold(false)
                 }
@@ -261,11 +271,21 @@ impl GameWindow {
                     y,
                     ..
                 } if window_id == id => InputEvent::PointerPressed(self.native_point(x, y)?),
+                Event::MouseButtonUp {
+                    window_id,
+                    mouse_btn: MouseButton::Left,
+                    x,
+                    y,
+                    ..
+                } if window_id == id => InputEvent::PointerReleased(self.native_point(x, y)?),
                 Event::MouseButtonDown {
                     window_id,
                     mouse_btn: MouseButton::Right,
                     ..
                 } if window_id == id => InputEvent::RightClick,
+                Event::MouseWheel { window_id, y, .. } if window_id == id && y != 0.0 => {
+                    InputEvent::MouseWheel(if y > 0.0 { 1 } else { -1 })
+                }
                 Event::KeyDown {
                     window_id,
                     keycode: Some(Keycode::Escape),
@@ -293,6 +313,11 @@ impl GameWindow {
                     Some(Keycode::Down) => WindowKey::Down,
                     Some(Keycode::Left) => WindowKey::Left,
                     Some(Keycode::Right) => WindowKey::Right,
+                    Some(Keycode::PageUp) => WindowKey::PageUp,
+                    Some(Keycode::PageDown) => WindowKey::PageDown,
+                    Some(Keycode::Home) => WindowKey::Home,
+                    Some(Keycode::End) => WindowKey::End,
+                    Some(Keycode::Tab) => WindowKey::Tab,
                     Some(Keycode::Return | Keycode::KpEnter) => WindowKey::Confirm,
                     Some(Keycode::A) => WindowKey::Auto,
                     Some(Keycode::H | Keycode::Space) => WindowKey::TextErase,
@@ -619,6 +644,76 @@ mod tests {
             };
             assert!(SDL_PushEvent(&mut rclick_ev));
 
+            let mut lup_ev = SDL_Event {
+                button: SDL_MouseButtonEvent {
+                    r#type: SDL_EventType::MOUSE_BUTTON_UP,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    button: sdl3::sys::mouse::SDL_BUTTON_LEFT as u8,
+                    down: false,
+                    clicks: 1,
+                    x: 100.0,
+                    y: 100.0,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut lup_ev));
+
+            let mut wheel_up = SDL_Event {
+                wheel: sdl3::sys::events::SDL_MouseWheelEvent {
+                    r#type: SDL_EventType::MOUSE_WHEEL,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    y: 1.0,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut wheel_up));
+
+            let mut wheel_down = SDL_Event {
+                wheel: sdl3::sys::events::SDL_MouseWheelEvent {
+                    r#type: SDL_EventType::MOUSE_WHEEL,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    y: -1.0,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut wheel_down));
+
+            for (scancode, key) in [
+                (
+                    sdl3::sys::scancode::SDL_Scancode::PAGEUP,
+                    sdl3::sys::keycode::SDLK_PAGEUP,
+                ),
+                (
+                    sdl3::sys::scancode::SDL_Scancode::PAGEDOWN,
+                    sdl3::sys::keycode::SDLK_PAGEDOWN,
+                ),
+                (
+                    sdl3::sys::scancode::SDL_Scancode::HOME,
+                    sdl3::sys::keycode::SDLK_HOME,
+                ),
+                (
+                    sdl3::sys::scancode::SDL_Scancode::END,
+                    sdl3::sys::keycode::SDLK_END,
+                ),
+                (
+                    sdl3::sys::scancode::SDL_Scancode::TAB,
+                    sdl3::sys::keycode::SDLK_TAB,
+                ),
+            ] {
+                let mut ev = SDL_Event {
+                    key: SDL_KeyboardEvent {
+                        r#type: SDL_EventType::KEY_DOWN,
+                        windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                        scancode,
+                        key,
+                        down: true,
+                        repeat: false,
+                        ..Default::default()
+                    },
+                };
+                assert!(SDL_PushEvent(&mut ev));
+            }
+
             let mut quit_ev = SDL_Event {
                 quit: SDL_QuitEvent {
                     r#type: SDL_EventType::QUIT,
@@ -637,6 +732,14 @@ mod tests {
                 InputEvent::KeyPressed(WindowKey::TextErase),
                 InputEvent::KeyPressed(WindowKey::Confirm),
                 InputEvent::RightClick,
+                InputEvent::PointerReleased(Some((100, 100))),
+                InputEvent::MouseWheel(1),
+                InputEvent::MouseWheel(-1),
+                InputEvent::KeyPressed(WindowKey::PageUp),
+                InputEvent::KeyPressed(WindowKey::PageDown),
+                InputEvent::KeyPressed(WindowKey::Home),
+                InputEvent::KeyPressed(WindowKey::End),
+                InputEvent::KeyPressed(WindowKey::Tab),
                 InputEvent::Quit,
             ]
         );

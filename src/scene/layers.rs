@@ -45,6 +45,8 @@ impl Scene {
             Object::Movie(m) => Some((m.surface().width, m.surface().height)),
             Object::Text(t) => Some((t.surface.width, t.surface.height)),
             Object::Rectangle(r) => Some((r.surface.width, r.surface.height)),
+            Object::Scrollbar(bar) => Some((bar.surface.width, bar.surface.height)),
+            Object::Backlog(bv) => Some((bv.surface.width, bv.surface.height)),
             _ => None,
         }) else {
             return LazySpans::default();
@@ -209,6 +211,14 @@ impl Scene {
                 let image = &text.surface;
                 Some(bgra_source(image, chip))
             }
+            Object::Scrollbar(bar) => {
+                let image = &bar.surface;
+                Some(bgra_source(image, chip))
+            }
+            Object::Backlog(bv) => {
+                let image = &bv.surface;
+                Some(bgra_source(image, chip))
+            }
             Object::Rectangle(rect) => {
                 let fill = &rect.surface;
                 let (w, h) = match chip {
@@ -227,7 +237,7 @@ impl Scene {
         }
     }
 
-    fn window_clip_of(&self, node: &Node) -> Option<Rect> {
+    pub(super) fn window_clip_of(&self, node: &Node) -> Option<Rect> {
         let mut cursor = node.parent;
         let mut clip: Option<(i32, i32, i32, i32)> = None;
         while let Some(id) = cursor {
@@ -356,6 +366,8 @@ impl Scene {
                         | Object::Text(_)
                         | Object::Cube(_)
                         | Object::Effect(_)
+                        | Object::Scrollbar(_)
+                        | Object::Backlog(_)
                 ) && n.opacity != 0
                     && !n.erased
                     && !(self.text_erase && n.hideable)

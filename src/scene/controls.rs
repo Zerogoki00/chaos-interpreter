@@ -1,8 +1,9 @@
 use super::node::segment_matches;
 use super::{
     decimal, integer_token, sprite_position, ColorArgs, ColorRect, Ease, Kind, Object,
-    ProcessEvent, RelativeInt, Scene, SceneScope, Sound, Window,
+    ProcessEvent, RelativeInt, Scene, SceneScope, ScrollbarStep, Sound, UiInteraction, Window,
 };
+use crate::backlog::Backlog;
 use crate::sound::{AudioBackend, Category, Playback, SoundId, SoundSource};
 use anyhow::{ensure, Context, Result};
 
@@ -394,6 +395,7 @@ impl Scene {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn request(
         &mut self,
         scope: SceneScope<'_>,
@@ -401,6 +403,19 @@ impl Scene {
         verb: Option<&[u8]>,
         audio: &mut dyn AudioBackend,
     ) -> Result<()> {
+        let mut dummy_backlog = Backlog::new();
+        let _ = self.request_with_backlog(scope, target, verb, &mut dummy_backlog, audio)?;
+        Ok(())
+    }
+
+    pub(crate) fn request_with_backlog(
+        &mut self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        verb: Option<&[u8]>,
+        backlog: &mut Backlog,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<UiInteraction> {
         // Native `0x43D860` recurses on `Request` only for `@alias` targets (`0x43DAD2`),
         // skipping recursion in the non-`@` path (`0x43DE2C`).
         let ids = if target.starts_with(b"@") {
@@ -409,7 +424,7 @@ impl Scene {
             self.selected(scope.manager, target)
         };
         if ids.is_empty() {
-            return Ok(());
+            return Ok(UiInteraction::default());
         }
         let word = verb
             .context("missing Request argument 2")?
@@ -417,7 +432,31 @@ impl Scene {
             .next()
             .unwrap_or_default();
         let now = self.now;
+        let mut interaction = UiInteraction::default();
         for id in ids {
+            // Native `0x4448B0`: scrollbar-specific verbs enable the scrollbar and execute the step.
+            if matches!(self.objects.get(&id), Some(Object::Scrollbar(_))) {
+                let step = match word {
+                    b"Increment" => Some(ScrollbarStep::Increment),
+                    b"Decrement" => Some(ScrollbarStep::Decrement),
+                    b"Next" => Some(ScrollbarStep::Next),
+                    b"Prev" => Some(ScrollbarStep::Prev),
+                    _ => None,
+                };
+                if let Some(step) = step {
+                    let res = self.step_scrollbar(id, step, true, true, false, backlog);
+                    if res.close_backlog {
+                        interaction.close_backlog = true;
+                    }
+                    if res.woke_scrollbar.is_some() {
+                        interaction.woke_scrollbar = res.woke_scrollbar;
+                    }
+                    if res.consumed {
+                        interaction.consumed = true;
+                    }
+                    continue;
+                }
+            }
             let Some(obj) = self.objects.get_mut(&id) else {
                 continue;
             };
@@ -457,6 +496,16 @@ impl Scene {
                         cube.node.smoothing = true;
                     }
                 }
+                (b"Smoothing", Object::Scrollbar(bar)) => {
+                    if bar.node.mode == crate::render::BlendMode::Normal {
+                        bar.node.smoothing = true;
+                    }
+                }
+                (b"Smoothing", Object::Backlog(bv)) => {
+                    if bv.node.mode == crate::render::BlendMode::Normal {
+                        bv.node.smoothing = true;
+                    }
+                }
                 (b"UnSmoothing", Object::Texture(texture)) => {
                     texture.node.smoothing = false;
                 }
@@ -468,6 +517,12 @@ impl Scene {
                 }
                 (b"UnSmoothing", Object::Cube(cube)) => {
                     cube.node.smoothing = false;
+                }
+                (b"UnSmoothing", Object::Scrollbar(bar)) => {
+                    bar.node.smoothing = false;
+                }
+                (b"UnSmoothing", Object::Backlog(bv)) => {
+                    bv.node.smoothing = false;
                 }
                 (b"NoLog", Object::Text(text)) => {
                     text.log_enabled = false;
@@ -567,6 +622,6 @@ impl Scene {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(interaction)
     }
 }

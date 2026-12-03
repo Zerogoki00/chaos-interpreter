@@ -8,6 +8,7 @@ pub(crate) const STATES: [&[u8]; 4] = [b"MouseUsual", b"MouseOver", b"MouseLeave
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InteractiveKind {
     Choice,
+    Scrollbar,
 }
 
 /// Currently focused interactive target in the scene.
@@ -46,6 +47,7 @@ impl Object {
     pub(crate) fn interactive_kind(&self) -> Option<InteractiveKind> {
         match self {
             Self::Choice { .. } => Some(InteractiveKind::Choice),
+            Self::Scrollbar(_) => Some(InteractiveKind::Scrollbar),
             _ => None,
         }
     }
@@ -183,7 +185,7 @@ impl Scene {
         }
     }
 
-    fn focus_in(
+    pub(super) fn focus_in(
         &mut self,
         managers: &[u64],
         choice: Option<ObjectId>,
@@ -227,11 +229,16 @@ impl Scene {
         None
     }
 
-    fn interactive_hit_children(&self, target: FocusTarget) -> Vec<&Node> {
+    pub(super) fn interactive_hit_children(&self, target: FocusTarget) -> Vec<&Node> {
         match target.kind {
             InteractiveKind::Choice => self
                 .node(target.id)
                 .map_or_else(Vec::new, |choice| self.default_hit_children(choice)),
+            InteractiveKind::Scrollbar => self
+                .node(target.id)
+                .filter(|n| n.opacity != 0 && !n.erased && self.choice_visible(n))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -324,6 +331,14 @@ impl Scene {
         self.navigate_in(&[SceneScope::ROOT.manager], direction, &mut NullAudio)
     }
 
+    pub(super) fn is_visible_target(&self, managers: &[u64], target: FocusTarget) -> bool {
+        self.node(target.id).is_some_and(|n| {
+            managers.contains(&n.manager)
+                && (target.kind == InteractiveKind::Choice
+                    || (n.opacity != 0 && !n.erased && self.choice_visible(n)))
+        })
+    }
+
     pub(crate) fn navigate_in(
         &mut self,
         managers: &[u64],
@@ -333,17 +348,15 @@ impl Scene {
         let direction = direction.to_ascii_uppercase();
         let origin = self
             .focused_target()
-            .filter(|t| {
-                self.node(t.id)
-                    .is_some_and(|n| managers.contains(&n.manager))
-            })
+            .filter(|&t| self.is_visible_target(managers, t))
             .or_else(|| {
                 self.objects.values().find_map(|obj| {
                     let kind = obj.interactive_kind()?;
-                    let node = obj.node();
-                    managers
-                        .contains(&node.manager)
-                        .then_some(FocusTarget { id: node.id, kind })
+                    let target = FocusTarget {
+                        id: obj.node().id,
+                        kind,
+                    };
+                    self.is_visible_target(managers, target).then_some(target)
                 })
             })?;
         let target = self
@@ -351,7 +364,12 @@ impl Scene {
             .into_iter()
             .find_map(|n| self.links.get(&(n.id, direction.clone())))
             .and_then(|&id| self.node(id))
-            .filter(|n| managers.contains(&n.manager));
+            .filter(|n| {
+                managers.contains(&n.manager)
+                    && self
+                        .interactive_owner_of(n)
+                        .is_some_and(|t| self.is_visible_target(managers, t))
+            });
         if let Some(target) = target {
             let owner = self.interactive_owner_of(target)?;
             let (w, h) = self.dimensions(target);

@@ -244,6 +244,11 @@ impl Scene {
                     }
                 }
                 Object::Movie(movie) if movie.has_audio => audio.remove(movie.sound_id()),
+                Object::Backlog(bv) => {
+                    if let Some(sid) = bv.replay_sound_id {
+                        audio.remove(sid);
+                    }
+                }
                 _ => {}
             }
             self.transitions.remove(&id);
@@ -264,12 +269,32 @@ impl Scene {
             if self.focus == Some(gone) {
                 self.focus = None;
             }
+            if self.dragging_scrollbar == Some(gone) {
+                self.dragging_scrollbar = None;
+            }
+            for obj in self.objects.values_mut() {
+                if let Object::Scrollbar(bar) = obj {
+                    if bar.bound_backlog == Some(gone) {
+                        bar.bound_backlog = None;
+                    }
+                }
+            }
         } else if !removed.is_empty() {
             let gone: HashSet<ObjectId> = removed.iter().copied().collect();
             self.links
                 .retain(|(from, _), to| !gone.contains(from) && !gone.contains(to));
             if self.focus.is_some_and(|id| gone.contains(&id)) {
                 self.focus = None;
+            }
+            if self.dragging_scrollbar.is_some_and(|id| gone.contains(&id)) {
+                self.dragging_scrollbar = None;
+            }
+            for obj in self.objects.values_mut() {
+                if let Object::Scrollbar(bar) = obj {
+                    if bar.bound_backlog.is_some_and(|id| gone.contains(&id)) {
+                        bar.bound_backlog = None;
+                    }
+                }
             }
         }
     }

@@ -42,6 +42,9 @@ pub enum Action {
     Call(FrameId),
     CallChapter(FrameId),
     CallScene(FrameId),
+    CallCut(FrameId),
+    ShiftScene(FrameId),
+    ShiftCut(FrameId),
     Return,
     Skip,
     Command {
@@ -144,6 +147,12 @@ impl EvalContext for VmEvalContext<'_> {
         Ok(self
             .scene
             .map_or(0, |scene| scene.text_strlen(self.scope, target) as i32))
+    }
+
+    fn scrollbar_value(&self, target: &[u8]) -> Result<f64> {
+        Ok(self
+            .scene
+            .map_or(0.0, |scene| scene.scrollbar_value(self.scope, target)))
     }
 
     fn sound_amplitude(&self, target: &[u8], class: Option<&[u8]>) -> Result<u32> {

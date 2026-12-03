@@ -251,9 +251,164 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Result<Option<ImageSurface>> {
         return png::decode(bytes);
     }
     if bytes.starts_with(b"BM") {
-        bail!("BMP texture decoding is pending");
+        return decode_bmp(bytes).map(Some);
     }
     Ok(None)
+}
+
+/// Decode an uncompressed Windows BMP (`0x404F20`: 24-bit BGR, 8-bit palettized, and 32-bit BGRA).
+fn decode_bmp(bytes: &[u8]) -> Result<ImageSurface> {
+    ensure!(
+        bytes.len() >= 54 && bytes.starts_with(b"BM"),
+        "reading BMP header: truncated file"
+    );
+    let data_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let height_raw = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
+    let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+    ensure!(
+        dib_size >= 40 && width > 0 && height_raw != 0 && width <= 16_384,
+        "reading BMP header: invalid dimensions ({width}x{height_raw})"
+    );
+    let top_down = height_raw < 0;
+    let height = height_raw
+        .checked_abs()
+        .context("reading BMP header: invalid height")?;
+    ensure!(
+        height <= 16_384,
+        "reading BMP header: invalid height {height}"
+    );
+    ensure!(
+        compression == 0,
+        "reading BMP header: unsupported compression {compression}"
+    );
+    ensure!(
+        data_offset <= bytes.len(),
+        "reading BMP header: pixel offset {data_offset} past EOF"
+    );
+    let w = width as usize;
+    let h = height as usize;
+    let padded_width = (i64::from(width) + 3) & !3;
+    match bpp {
+        24 => {
+            // Native `0x404FD5`: 4-byte aligned 3-bytes-per-pixel rows, alpha forced to 0xFF.
+            let src_stride = (w * 3 + 3) & !3;
+            let needed = src_stride
+                .checked_mul(h)
+                .and_then(|n| data_offset.checked_add(n))
+                .context("reading BMP pixels: size overflow")?;
+            ensure!(
+                bytes.len() >= needed,
+                "reading BMP pixels: expected {needed} bytes, got {}",
+                bytes.len()
+            );
+            let mut surface = ImageSurface::allocate(width, height, padded_width, false)?;
+            for dst_y in 0..h {
+                let src_y = if top_down { dst_y } else { h - 1 - dst_y };
+                let srow = data_offset + src_y * src_stride;
+                let drow = dst_y * surface.stride;
+                for x in 0..w {
+                    let sp = srow + x * 3;
+                    let dp = drow + x * 4;
+                    surface.pixels[dp] = bytes[sp];
+                    surface.pixels[dp + 1] = bytes[sp + 1];
+                    surface.pixels[dp + 2] = bytes[sp + 2];
+                    surface.pixels[dp + 3] = 255;
+                }
+            }
+            Ok(surface)
+        }
+        8 => {
+            // Native `0x404F69` / `0x405080`: 256-entry BGRA palette starting at byte 54.
+            let palette_offset = 14usize + dib_size as usize;
+            let palette_end = data_offset.min(bytes.len());
+            ensure!(
+                palette_end >= palette_offset + 4,
+                "reading BMP palette: truncated palette"
+            );
+            let palette = &bytes[palette_offset..palette_end];
+            let entries = palette.len() / 4;
+            let src_stride = (w + 3) & !3;
+            let needed = src_stride
+                .checked_mul(h)
+                .and_then(|n| data_offset.checked_add(n))
+                .context("reading BMP pixels: size overflow")?;
+            ensure!(
+                bytes.len() >= needed,
+                "reading BMP pixels: expected {needed} bytes, got {}",
+                bytes.len()
+            );
+            let mut surface = ImageSurface::allocate(width, height, padded_width, false)?;
+            for dst_y in 0..h {
+                let src_y = if top_down { dst_y } else { h - 1 - dst_y };
+                let srow = data_offset + src_y * src_stride;
+                let drow = dst_y * surface.stride;
+                for x in 0..w {
+                    let idx = usize::from(bytes[srow + x]);
+                    let dp = drow + x * 4;
+                    if idx < entries {
+                        let p = idx * 4;
+                        surface.pixels[dp] = palette[p];
+                        surface.pixels[dp + 1] = palette[p + 1];
+                        surface.pixels[dp + 2] = palette[p + 2];
+                        surface.pixels[dp + 3] = 255;
+                    } else {
+                        surface.pixels[dp..dp + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+            }
+            Ok(surface)
+        }
+        32 => {
+            let src_stride = w * 4;
+            let needed = src_stride
+                .checked_mul(h)
+                .and_then(|n| data_offset.checked_add(n))
+                .context("reading BMP pixels: size overflow")?;
+            ensure!(
+                bytes.len() >= needed,
+                "reading BMP pixels: expected {needed} bytes, got {}",
+                bytes.len()
+            );
+            let mut any_nonzero_alpha = false;
+            let mut any_partial_alpha = false;
+            let mut surface = ImageSurface::allocate(width, height, padded_width, false)?;
+            for dst_y in 0..h {
+                let src_y = if top_down { dst_y } else { h - 1 - dst_y };
+                let srow = data_offset + src_y * src_stride;
+                let drow = dst_y * surface.stride;
+                let dst_slice = &mut surface.pixels[drow..drow + src_stride];
+                dst_slice.copy_from_slice(&bytes[srow..srow + src_stride]);
+                for px in dst_slice.as_chunks::<4>().0 {
+                    if px[3] != 0 {
+                        any_nonzero_alpha = true;
+                    }
+                    if px[3] < 255 {
+                        any_partial_alpha = true;
+                    }
+                }
+            }
+            if !any_nonzero_alpha {
+                // Standard Windows 32-bit BI_RGB BGRX BMPs leave the 4th byte as 0; treat as opaque.
+                for dst_y in 0..h {
+                    let drow = dst_y * surface.stride;
+                    for px in surface.pixels[drow..drow + src_stride]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        px[3] = 255;
+                    }
+                }
+                surface.has_alpha = false;
+            } else {
+                surface.has_alpha = any_partial_alpha;
+            }
+            Ok(surface)
+        }
+        other => bail!("reading BMP header: unsupported bit depth {other}"),
+    }
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<ImageSurface> {
@@ -402,6 +557,109 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("reading NPSI header"));
+        Ok(())
+    }
+
+    fn build_bmp(width: i32, height_raw: i32, bpp: u16, palette: &[u8], payload: &[u8]) -> Vec<u8> {
+        let data_offset = 54 + palette.len();
+        let file_size = data_offset + payload.len();
+        let mut out = vec![0u8; 54];
+        out[0..2].copy_from_slice(b"BM");
+        out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+        out[10..14].copy_from_slice(&(data_offset as u32).to_le_bytes());
+        out[14..18].copy_from_slice(&40u32.to_le_bytes());
+        out[18..22].copy_from_slice(&width.to_le_bytes());
+        out[22..26].copy_from_slice(&height_raw.to_le_bytes());
+        out[26..28].copy_from_slice(&1u16.to_le_bytes());
+        out[28..30].copy_from_slice(&bpp.to_le_bytes());
+        out.extend_from_slice(palette);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn bmp_decodes_24bit_8bit_and_32bit_matching_native() -> Result<()> {
+        // 1. 24-bit bottom-up BMP with odd width (3x2, stride 12 with 3 bytes row padding).
+        let mut payload_24 = Vec::new();
+        // Bottom row (y = 1): B,G,R for 3 pixels + 3 padding bytes.
+        payload_24.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 0xAA, 0xBB, 0xCC]);
+        // Top row (y = 0):
+        payload_24.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 0xDD, 0xEE, 0xFF]);
+        let bmp24 = build_bmp(3, 2, 24, &[], &payload_24);
+        let s24 = decode_image(&bmp24)?.expect("decoded 24-bit BMP");
+        assert_eq!((s24.width, s24.height, s24.stride), (3, 2, 12));
+        assert!(!s24.has_alpha);
+        assert_eq!(
+            s24.pixels,
+            [
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, // row 0
+                1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, // row 1
+            ]
+        );
+
+        // 2. 24-bit top-down BMP (negative height).
+        let bmp24_td = build_bmp(3, -2, 24, &[], &payload_24);
+        let s24_td = decode_image(&bmp24_td)?.expect("decoded top-down 24-bit BMP");
+        assert_eq!(&s24_td.pixels[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&s24_td.pixels[12..16], &[10, 20, 30, 255]);
+
+        // 3. 8-bit palettized bottom-up BMP (2x2, 4-byte padded rows).
+        let palette = [11, 22, 33, 0, 44, 55, 66, 0];
+        let payload_8 = [1, 0, 0, 0, 0, 1, 0, 0];
+        let bmp8 = build_bmp(2, 2, 8, &palette, &payload_8);
+        let s8 = decode_image(&bmp8)?.expect("decoded 8-bit BMP");
+        assert_eq!((s8.width, s8.height), (2, 2));
+        assert!(!s8.has_alpha);
+        assert_eq!(
+            s8.pixels,
+            [
+                11, 22, 33, 255, 44, 55, 66, 255, // top row
+                44, 55, 66, 255, 11, 22, 33, 255, // bottom row
+            ]
+        );
+
+        // 4. 32-bit BGRA BMP preserves real alpha, while all-zero-alpha BGRX is treated as opaque.
+        let payload_32 = [5, 6, 7, 128, 8, 9, 10, 255];
+        let bmp32 = build_bmp(2, -1, 32, &[], &payload_32);
+        let s32 = decode_image(&bmp32)?.expect("decoded 32-bit BMP");
+        assert!(s32.has_alpha);
+        assert_eq!(s32.pixels, payload_32);
+
+        let payload_bgrx = [1, 2, 3, 0, 4, 5, 6, 0];
+        let bmp32_bgrx = build_bmp(2, -1, 32, &[], &payload_bgrx);
+        let s32_bgrx = decode_image(&bmp32_bgrx)?.expect("decoded 32-bit BGRX BMP");
+        assert!(!s32_bgrx.has_alpha);
+        assert_eq!(s32_bgrx.pixels, [1, 2, 3, 255, 4, 5, 6, 255]);
+
+        // 5. Truncated and unsupported bit-depth BMPs error cleanly.
+        assert!(decode_image(b"BM")
+            .unwrap_err()
+            .to_string()
+            .contains("reading BMP header"));
+        let bmp16 = build_bmp(2, 2, 16, &[], &[0; 16]);
+        assert!(decode_image(&bmp16)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported bit depth 16"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the analyzed game installation"]
+    fn installed_config_bmps_decode_cleanly() -> Result<()> {
+        let root = std::env::var_os("NSS_GAME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let vfs = crate::vfs::Vfs::mount(&root)?;
+        for (path, w, h) in [
+            (b"cg/sys/config/url.bmp".as_slice(), 145, 26),
+            (b"cg/sys/config/qr.bmp".as_slice(), 50, 50),
+        ] {
+            let bytes = vfs.resolve(path)?.read_all()?;
+            let surface = decode_image(&bytes)?.expect("decoded installed BMP");
+            assert_eq!((surface.width, surface.height), (w, h));
+            assert!(!surface.has_alpha);
+        }
         Ok(())
     }
 }

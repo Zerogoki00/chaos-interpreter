@@ -311,6 +311,8 @@ pub struct SavedBacklog {
 pub struct SavedChapter {
     pub instance: u64,
     pub root_path: GuestBytes,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_file_paths: Vec<GuestBytes>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,6 +337,8 @@ pub struct SavedActivation {
     pub frame_name: GuestBytes,
     pub pc: usize,
     pub prefix: Option<GuestBytes>,
+    #[serde(default)]
+    pub owns_group: Option<bool>,
     pub active_loop: Option<(usize, usize)>,
     pub selecting: Option<SavedSelecting>,
 }
@@ -399,6 +403,8 @@ pub struct SavedVm {
     pub running: usize,
     pub next_process: usize,
     pub pointer_position: Option<(i32, i32)>,
+    #[serde(default)]
+    pub last_cursor: (i32, i32),
     #[serde(default)]
     pub needs_present_process_sync: bool,
 }
@@ -1214,6 +1220,23 @@ pub struct SavedFontGlyph {
     pub handle: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedScrollbarOrientation {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBacklogLayout {
+    pub row_max: i32,
+    pub voice_icon_x: i32,
+    pub position_x: i32,
+    pub position_y: i32,
+    pub row_interval: i32,
+    pub character_width: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedObjectPayload {
@@ -1341,6 +1364,22 @@ pub enum SavedObjectPayload {
         height: u32,
         curvature: f64,
         distance: f64,
+    },
+    Scrollbar {
+        source: SavedImageSource,
+        orientation: SavedScrollbarOrientation,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        position: usize,
+        enabled: bool,
+        #[serde(default)]
+        bound_backlog: Option<u64>,
+    },
+    Backlog {
+        layout: SavedBacklogLayout,
+        font_style: SavedFontStyle,
     },
 }
 

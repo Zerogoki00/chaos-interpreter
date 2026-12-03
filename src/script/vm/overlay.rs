@@ -75,6 +75,7 @@ impl Vm {
         let body = self.sources.files[entry_id.slot].frames[entry_id.frame].body;
         let mut ctx = ExecutionContext::new(entry_id, body, chapter, overlay_scene, true);
         ctx.pointer_position = self.gameplay.pointer_position;
+        ctx.last_cursor = self.gameplay.last_cursor;
         self.overlay = Some(ctx);
         let _ = self.variables.set(b"$SYSTEM_intrude", Value::Number(1.0));
         Ok(true)
@@ -86,6 +87,12 @@ impl Vm {
         let Some(mut overlay) = self.overlay.take() else {
             return;
         };
+        for process in &overlay.processes {
+            self.sources.remove_extra_slots(process.chapter.instance);
+            for act in &process.stack {
+                self.sources.remove_extra_slots(act.chapter.instance);
+            }
+        }
         if let Some(scene) = overlay.scene.as_mut() {
             scene.clear_all_audio(self.host.audio_mut());
             scene.clear_inactive_focus(&[]);
@@ -94,6 +101,7 @@ impl Vm {
             process.stop();
             process.inline_owner = None;
         }
+        self.sync_backlog_enabled();
         let _ = self.variables.set(b"$SYSTEM_intrude", Value::Number(0.0));
         self.video_capture = None;
         if let Some(gameplay_scene) = self.gameplay.scene.as_mut() {
@@ -114,30 +122,26 @@ impl Vm {
             let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
             return Ok(());
         }
-        let backlog_open = matches!(
-            self.variables.get(b"$SYSTEM_backlog_enable"),
-            Some(Value::Number(n)) if *n != 0.0
-        );
+        let live_flag = |name: &[u8], cached: bool| match self.variables.get(name) {
+            Some(Value::Number(n)) => *n != 0.0,
+            Some(Value::Text(s)) => !s.is_empty(),
+            None => cached,
+        };
+        let backlog_open = self.backlog.enabled() || live_flag(b"$SYSTEM_backlog_enable", false);
+        let backlog_locked = live_flag(b"$SYSTEM_backlog_lock", self.system.backlog_lock);
+        let menu_locked = live_flag(b"$SYSTEM_menu_lock", self.system.menu_lock);
         if backlog_open {
-            if !self.system.backlog_lock {
+            if !backlog_locked {
                 let _ = self
                     .variables
                     .set(b"$SYSTEM_backlog_enable", Value::Number(0.0));
             }
         } else if self.overlay.is_none() {
-            if !self.system.menu_lock
-                && !self.system.script_menu.is_empty()
-                && !self.waiting_for_movie()
-            {
+            if !menu_locked && !self.system.script_menu.is_empty() && !self.waiting_for_movie() {
                 let script = self.system.script_menu.clone();
                 let _ = self.open_overlay(&script, false)?;
             }
-        } else if !self.system.menu_lock
-            && matches!(
-                self.variables.get(b"$SYSTEM_menu_enable"),
-                Some(Value::Number(n)) if *n != 0.0
-            )
-        {
+        } else if !menu_locked && live_flag(b"$SYSTEM_menu_enable", false) {
             let _ = self
                 .variables
                 .set(b"$SYSTEM_menu_enable", Value::Number(0.0));

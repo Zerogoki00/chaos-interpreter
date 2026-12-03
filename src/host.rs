@@ -365,8 +365,20 @@ impl Host for HeadlessHost {
     fn delete_save(&mut self, slot: u32) -> Result<()> {
         self.saves.remove(&slot);
         self.save_data.remove(&slot);
-        let thum = format!("save/{slot:04}/thum.npf");
-        self.files.remove(thum.as_bytes());
+        let mut base = normalize_user_path(&self.save_path());
+        while base.ends_with(b"/") {
+            base.pop();
+        }
+        let mut save_dir_prefix = Vec::with_capacity(base.len() + 6);
+        if !base.is_empty() {
+            save_dir_prefix.extend_from_slice(&base);
+            save_dir_prefix.push(b'/');
+        }
+        save_dir_prefix.extend_from_slice(format!("{slot:04}/").as_bytes());
+        let bare_dir_prefix = format!("{slot:04}/");
+        self.files.retain(|k, _| {
+            !k.starts_with(save_dir_prefix.as_slice()) && !k.starts_with(bare_dir_prefix.as_bytes())
+        });
         Ok(())
     }
 
@@ -460,8 +472,13 @@ impl DiskSaveStore {
 
     pub fn delete_save(&self, slot: u32) -> Result<()> {
         remove_optional(&self.slot_path(slot))?;
-        let thum = self.root.join(format!("{slot:04}")).join("thum.npf");
-        remove_optional(&thum)
+        let slot_dir = self.root.join(format!("{slot:04}"));
+        match fs::remove_dir_all(&slot_dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err)
+                .with_context(|| format!("deleting save slot directory {}", slot_dir.display())),
+        }
     }
 
     pub fn write_common(&self, bytes: &[u8]) -> Result<()> {

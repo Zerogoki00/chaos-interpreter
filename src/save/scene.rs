@@ -8,12 +8,14 @@ use crate::image::{decode_image, ImageSurface};
 use crate::movie::MovieDecoder;
 use crate::render::{QuadCornersMode, Rect};
 use crate::scene::{
+    bresenham_points,
     text::{layout_create_text, layout_text, load_text_surface_size},
-    ActiveTextIcon, BezierMove, BezierSegment, BlurState, Camera, ColorRect, Cube, DrawEffectState,
-    Ease, Font, FontGlyph, ForegroundMovie, Kind as SceneKind, LensEffect, LoadedImage,
-    ManagerIndex, Movie, Node, Object, ObjectId, Scene, ShakeState, SolidSurface, SplitKind,
-    SplitShard, SplitState, SurfaceFilter, Text, TextSource, TextVoice, Texture, TextureSource,
-    Transition, Tween, WaveKind, WaveState, Window, CHOICE_STATES,
+    ActiveTextIcon, BacklogLayout, BacklogView, BezierMove, BezierSegment, BlurState, Camera,
+    ColorRect, Cube, DrawEffectState, Ease, Font, FontGlyph, ForegroundMovie, Kind as SceneKind,
+    LensEffect, LoadedImage, ManagerIndex, Movie, Node, Object, ObjectId, Scene, Scrollbar,
+    ScrollbarOrientation, ShakeState, SolidSurface, SplitKind, SplitShard, SplitState,
+    SurfaceFilter, Text, TextSource, TextVoice, Texture, TextureSource, Transition, Tween,
+    WaveKind, WaveState, Window, CHOICE_STATES,
 };
 use crate::sound::{find_asset, AudioBackend, Category, Playback, SoundId};
 use crate::vfs::{display_bytes, Vfs};
@@ -913,6 +915,35 @@ pub(super) fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<S
                 curvature: lens.curvature,
                 distance: lens.distance,
             },
+            Object::Scrollbar(bar) => SavedObjectPayload::Scrollbar {
+                source: capture_image_source(
+                    &bar.source,
+                    bar.source_path.as_deref(),
+                    &bar.surface,
+                )?,
+                orientation: match bar.orientation {
+                    ScrollbarOrientation::Horizontal => SavedScrollbarOrientation::Horizontal,
+                    ScrollbarOrientation::Vertical => SavedScrollbarOrientation::Vertical,
+                },
+                x1: bar.x1,
+                y1: bar.y1,
+                x2: bar.x2,
+                y2: bar.y2,
+                position: bar.position,
+                enabled: bar.enabled,
+                bound_backlog: bar.bound_backlog.map(|id| id.0),
+            },
+            Object::Backlog(bv) => SavedObjectPayload::Backlog {
+                layout: SavedBacklogLayout {
+                    row_max: bv.layout.row_max,
+                    voice_icon_x: bv.layout.voice_icon_x,
+                    position_x: bv.layout.position_x,
+                    position_y: bv.layout.position_y,
+                    row_interval: bv.layout.row_interval,
+                    character_width: bv.layout.character_width,
+                },
+                font_style: SavedFontStyle::from(&bv.font_style),
+            },
         };
         objects.push(SavedObject { node, payload });
     }
@@ -1487,6 +1518,69 @@ pub(super) fn restore_scene(
                     *distance,
                 )))
             }
+            SavedObjectPayload::Scrollbar {
+                source,
+                orientation,
+                x1,
+                y1,
+                x2,
+                y2,
+                position,
+                enabled,
+                bound_backlog,
+            } => {
+                let image = restore_image_source(source, &vfs)?;
+                let points = bresenham_points(*x1, *y1, *x2, *y2);
+                let extent = points.len().saturating_sub(1);
+                let clamped_pos = (*position).min(extent);
+                let node = restore_node(&entry.node, SceneKind::Scrollbar, true, action_now)?;
+                Object::Scrollbar(Box::new(Scrollbar {
+                    node,
+                    source: image.source,
+                    source_path: image.source_path,
+                    surface: image.surface,
+                    orientation: match orientation {
+                        SavedScrollbarOrientation::Horizontal => ScrollbarOrientation::Horizontal,
+                        SavedScrollbarOrientation::Vertical => ScrollbarOrientation::Vertical,
+                    },
+                    x1: *x1,
+                    y1: *y1,
+                    x2: *x2,
+                    y2: *y2,
+                    points,
+                    position: clamped_pos,
+                    enabled: *enabled,
+                    bound_backlog: bound_backlog.map(ObjectId),
+                }))
+            }
+            SavedObjectPayload::Backlog { layout, font_style } => {
+                let node = restore_node(&entry.node, SceneKind::Backlog, true, action_now)?;
+                let surface = ImageSurface::allocate(
+                    crate::render::FRAME_WIDTH as i32,
+                    crate::render::FRAME_HEIGHT as i32,
+                    i64::from(crate::render::FRAME_WIDTH),
+                    true,
+                )?;
+                Object::Backlog(Box::new(BacklogView {
+                    node,
+                    layout: BacklogLayout {
+                        row_max: layout.row_max.clamp(1, 17),
+                        voice_icon_x: layout.voice_icon_x,
+                        position_x: layout.position_x,
+                        position_y: layout.position_y,
+                        row_interval: layout.row_interval,
+                        character_width: layout.character_width,
+                    },
+                    font_style: FontStyle::from(font_style),
+                    surface,
+                    visible_voices: Vec::new(),
+                    visible_row_count: 0,
+                    hovered_row: None,
+                    pressed_row: None,
+                    replay_sound_id: None,
+                    replay_suspended: false,
+                }))
+            }
         };
 
         if let Some(chip) = object.node().chip {
@@ -1495,6 +1589,8 @@ pub(super) fn restore_scene(
                 Object::Movie(m) => Some((m.surface().width, m.surface().height)),
                 Object::Text(t) => Some((t.surface.width, t.surface.height)),
                 Object::Rectangle(r) => Some((r.surface.width, r.surface.height)),
+                Object::Scrollbar(bar) => Some((bar.surface.width, bar.surface.height)),
+                Object::Backlog(bv) => Some((bv.surface.width, bv.surface.height)),
                 _ => None,
             };
             if let Some((sw, sh)) = dims {
@@ -1591,11 +1687,27 @@ pub(super) fn restore_scene(
         }
     }
 
+    for obj in objects.values() {
+        if let Object::Scrollbar(bar) = obj {
+            if let Some(bv_id) = bar.bound_backlog {
+                ensure!(
+                    matches!(objects.get(&bv_id), Some(Object::Backlog(_))),
+                    "snapshot scrollbar {} bound_backlog {} does not reference a Backlog object",
+                    bar.node.id.0,
+                    bv_id.0
+                );
+            }
+        }
+    }
+
     let focus = saved.focus.map(ObjectId);
     if let Some(fid) = focus {
         ensure!(
-            matches!(objects.get(&fid), Some(Object::Choice { .. })),
-            "snapshot focus {} does not reference a Choice object",
+            matches!(
+                objects.get(&fid),
+                Some(Object::Choice { .. } | Object::Scrollbar(_))
+            ),
+            "snapshot focus {} does not reference an interactive Choice or Scrollbar object",
             fid.0
         );
     }

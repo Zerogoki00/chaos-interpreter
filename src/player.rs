@@ -310,20 +310,31 @@ fn deliver_frame_input(
                 }
             }
             InputEvent::PointerMoved(point) => vm.pointer(point),
-            InputEvent::PointerPressed(point) => vm.click(point),
+            InputEvent::PointerPressed(point) => vm.pointer_press(point),
+            InputEvent::PointerReleased(point) => vm.pointer_release(point),
+            InputEvent::MouseWheel(delta) => vm.mouse_wheel(delta)?,
             InputEvent::RightClick => vm.right_click()?,
             InputEvent::KeyPressed(key) => match key {
-                WindowKey::Up | WindowKey::Down | WindowKey::Left | WindowKey::Right => {
+                WindowKey::Up
+                | WindowKey::Down
+                | WindowKey::Left
+                | WindowKey::Right
+                | WindowKey::Tab => {
                     let direction: &[u8] = match key {
                         WindowKey::Up => b"UP",
                         WindowKey::Down => b"DOWN",
                         WindowKey::Left => b"LEFT",
+                        WindowKey::Tab => b"TAB",
                         _ => b"RIGHT",
                     };
                     if let Some(point) = vm.navigate(direction) {
                         warp(point)?;
                     }
                 }
+                WindowKey::PageUp => vm.page_key(nss_emulator::scene::ScrollbarStep::Prev)?,
+                WindowKey::PageDown => vm.page_key(nss_emulator::scene::ScrollbarStep::Next)?,
+                WindowKey::Home => vm.page_key(nss_emulator::scene::ScrollbarStep::Home)?,
+                WindowKey::End => vm.page_key(nss_emulator::scene::ScrollbarStep::End)?,
                 WindowKey::Confirm => vm.confirm(),
                 WindowKey::Auto => vm.toggle_auto(),
                 WindowKey::TextErase => vm.toggle_text_erase(),
@@ -622,6 +633,15 @@ fn format_step(vm: &Vm, step: Step) -> String {
         ),
         Action::CallScene(callee) => {
             format!("call_scene {}", display_bytes(&vm.frame(callee).name))
+        }
+        Action::CallCut(callee) => {
+            format!("call_cut {}", display_bytes(&vm.frame(callee).name))
+        }
+        Action::ShiftScene(callee) => {
+            format!("shift_scene {}", display_bytes(&vm.frame(callee).name))
+        }
+        Action::ShiftCut(callee) => {
+            format!("shift_cut {}", display_bytes(&vm.frame(callee).name))
         }
         Action::Branch(taken) => format!("branch {taken}"),
         Action::Return => "return".into(),

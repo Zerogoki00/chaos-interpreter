@@ -40,6 +40,11 @@ impl Scene {
                 Object::Sound(sound) => audio.remove(sound.sound_id()),
                 Object::Text(text) if text.voice_audio_active => audio.remove(text.sound_id()),
                 Object::Movie(movie) if movie.has_audio => audio.remove(movie.sound_id()),
+                Object::Backlog(bv) => {
+                    if let Some(sid) = bv.replay_sound_id {
+                        audio.remove(sid);
+                    }
+                }
                 _ => {}
             }
         }
@@ -85,6 +90,13 @@ impl Scene {
                 Object::Movie(movie) => {
                     movie.suspend_for_overlay(audio);
                 }
+                Object::Backlog(bv) => {
+                    if let Some(sid) = bv.replay_sound_id {
+                        if !bv.replay_suspended && audio.pause_if_playing(sid) {
+                            bv.replay_suspended = true;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -120,6 +132,12 @@ impl Scene {
                 }
                 Object::Movie(movie) => {
                     movie.resume_from_overlay(audio);
+                }
+                Object::Backlog(bv) if bv.replay_suspended => {
+                    bv.replay_suspended = false;
+                    if let Some(sid) = bv.replay_sound_id {
+                        audio.set_playback(sid, Playback::Playing);
+                    }
                 }
                 _ => {}
             }

@@ -51,15 +51,20 @@ impl Snapshot {
             .map(|&ch| SavedChapter {
                 instance: ch.instance,
                 root_path: GuestBytes(vm.sources.root_path_of(ch).to_vec()),
+                extra_file_paths: vm
+                    .sources
+                    .extra_file_paths(ch.instance)
+                    .into_iter()
+                    .map(GuestBytes)
+                    .collect(),
             })
             .collect();
 
         let mut processes = Vec::with_capacity(gp.processes.len());
         for (proc_idx, process) in gp.processes.iter().enumerate() {
-            let entry_slot = process
-                .entry
-                .slot
-                .checked_sub(process.chapter.first)
+            let entry_slot = vm
+                .sources
+                .slot_offset(process.chapter, process.entry.slot)
                 .context("process entry slot outside chapter range")?;
             let entry_name = vm.sources.files[process.entry.slot].frames[process.entry.frame]
                 .name
@@ -67,10 +72,9 @@ impl Snapshot {
             let stack_len = process.stack.len();
             let mut stack = Vec::with_capacity(stack_len);
             for (act_idx, act) in process.stack.iter().enumerate() {
-                let chapter_slot = act
-                    .id
-                    .slot
-                    .checked_sub(act.chapter.first)
+                let chapter_slot = vm
+                    .sources
+                    .slot_offset(act.chapter, act.id.slot)
                     .context("activation slot outside chapter range")?;
                 let frame_name = vm.sources.files[act.id.slot].frames[act.id.frame]
                     .name
@@ -87,6 +91,7 @@ impl Snapshot {
                     frame_name: GuestBytes(frame_name),
                     pc,
                     prefix: act.prefix.as_deref().map(GuestBytes::from),
+                    owns_group: Some(act.owns_group),
                     active_loop: act.active_loop,
                     selecting: act.selecting.as_ref().map(|(sel, choice)| SavedSelecting {
                         selection: SavedSelection {
@@ -118,8 +123,8 @@ impl Snapshot {
             .locals
             .iter()
             .filter_map(|(&(instance, frame_id), values)| {
-                let ch = chapter_map.get(&instance)?;
-                let chapter_slot = frame_id.slot.checked_sub(ch.first)?;
+                let &ch = chapter_map.get(&instance)?;
+                let chapter_slot = vm.sources.slot_offset(ch, frame_id.slot)?;
                 Some(SavedLocal {
                     chapter_instance: instance,
                     chapter_slot,
@@ -209,6 +214,7 @@ impl Snapshot {
                 running: gp.running,
                 next_process,
                 pointer_position: gp.pointer_position,
+                last_cursor: gp.last_cursor,
                 needs_present_process_sync: gp.needs_present_process_sync,
             },
             scene,

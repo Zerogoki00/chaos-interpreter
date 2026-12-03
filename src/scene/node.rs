@@ -31,6 +31,8 @@ pub(crate) enum Kind {
     Cube,
     Camera,
     Effect,
+    Scrollbar,
+    Backlog,
 }
 
 /// Shared identity and transform in the guest scene tree. Names contain the full guest path.
@@ -133,6 +135,8 @@ impl Node {
                 | Kind::Text
                 | Kind::Cube
                 | Kind::Effect
+                | Kind::Scrollbar
+                | Kind::Backlog
         )
     }
 

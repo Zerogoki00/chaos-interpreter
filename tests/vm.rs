@@ -157,18 +157,6 @@ fn unsupported_compound_expressions_park_without_partial_writes() -> Result<()> 
         ("$n+=+-2", "multiple unary prefixes"),
         ("$n+=(true)", "nonterminal boolean"),
         ("$n+=true*2", "nonterminal boolean"),
-        (
-            "$r=(($n+=2)==7)",
-            "equality with a compound assignment operand",
-        ),
-        (
-            "$r=($fresh+=2==2)",
-            "equality with a compound assignment operand",
-        ),
-        (
-            "$r=($n==($n+=2))",
-            "equality with a compound assignment operand",
-        ),
     ] {
         let script = format!("\nchapter main {{\n{statement};\n}}\n");
         let ctx = context(script.as_bytes())?;
@@ -520,13 +508,14 @@ chapter main {
 }
 
 #[test]
-fn pending_handler_reports_file_frame_and_pc() -> Result<()> {
-    let ctx = context(b"\nchapter main { CreateFrame(); }\n")?;
+fn unresolved_call_reports_file_frame_and_pc() -> Result<()> {
+    let ctx = context(b"\nchapter main { UnknownCmd(); }\n")?;
     let mut vm = Vm::new(&ctx);
     let message = format!("{:#}", vm.step().unwrap_err());
     assert!(
         message.contains("test.nss / main at byte 16")
-            && message.contains("native handler CreateFrame")
+            && message.contains("unresolved or busy function"),
+        "{message}"
     );
     Ok(())
 }
@@ -791,7 +780,7 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
     let vfs = Vfs::mount(root.path())?;
     for (source, reason) in [
         ("png", "reading PNG header"),
-        ("bmp", "BMP texture decoding is pending"),
+        ("bmp", "reading BMP header"),
         ("npsi", "reading NPSI header"),
         ("truncated", "reading JPEG header"),
     ] {
@@ -2602,13 +2591,13 @@ chapter main {
     assert!(vm.variables.get(b"$SYSTEM_sound_bgm").is_none());
 
     // Direct3D HAL disabled rejects `SYSTEM_video_aspect_fixed = 1` without emitting a request,
-    // and pending intrinsics park without emitting hooks.
+    // and failing compound expressions park without emitting hooks.
     let hal_ctx = context(
         br#"
 chapter main {
     $hal = EnableDirect3DHAL();
     $SYSTEM_video_aspect_fixed = 1;
-    $park = ($SYSTEM_window_full += 1) + ScrollbarValue("box");
+    $park = ($SYSTEM_window_full += 1) + (1 / 0);
 }
 "#,
     )?;
@@ -2626,8 +2615,8 @@ chapter main {
     );
     hal_vm.step()?.unwrap(); // $hal = EnableDirect3DHAL()
     hal_vm.step()?.unwrap(); // $SYSTEM_video_aspect_fixed = 1
-    let pending_err = format!("{:#}", hal_vm.step().unwrap_err());
-    assert!(pending_err.contains("expression intrinsic ScrollbarValue is pending"));
+    let div_err = format!("{:#}", hal_vm.step().unwrap_err());
+    assert!(div_err.contains("division by zero"), "{div_err}");
     assert_eq!(hal_vm.variables.get(b"$hal"), Some(&Value::Number(0.0)));
     assert_eq!(
         hal_vm.variables.get(b"$SYSTEM_video_aspect_fixed"),
@@ -2667,8 +2656,11 @@ fn command_table_public_api_covers_all_81_commands_and_modes() {
     assert_eq!(COMMANDS.len(), 81);
     let dt = lookup_command(b"DateTime").unwrap();
     assert_eq!(dt.id, CommandId::DateTime);
-    assert_eq!(dt.status, CommandStatus::Pending);
+    assert_eq!(dt.status, CommandStatus::Implemented);
     assert_eq!(dt.args, &[ArgMode::OutVar; 6]);
+    assert!(COMMANDS
+        .iter()
+        .all(|spec| spec.status == CommandStatus::Implemented));
 
     let bm = lookup_command(b"BezierMove").unwrap();
     assert_eq!(bm.id, CommandId::BezierMove);

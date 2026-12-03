@@ -3,8 +3,8 @@ use super::select::Selection;
 use super::{Activation, Chapter, FrameId, Value, Vm};
 use crate::host::HostRequest;
 use crate::scene::{
-    decimal, integer_token, ActionMask, ActionWaitState, ObjectId, ProcessEvent, Scene, TextEvent,
-    TextTickParams,
+    decimal, integer_token, ActionMask, ActionWaitState, ObjectId, ProcessEvent, Scene,
+    ScrollbarStep, TextEvent, TextTickParams, UiInteraction,
 };
 use crate::script::Kind;
 use crate::sound::AudioBackend;
@@ -448,6 +448,12 @@ impl Vm {
                 }
             }
         }
+        if self.backlog.dirty {
+            let backlog = &mut self.backlog;
+            if let Some(scene) = self.gameplay.scene.as_mut() {
+                scene.sync_backlog_views(backlog);
+            }
+        }
         Ok(())
     }
 
@@ -492,8 +498,9 @@ impl Vm {
             .and_then(find_in_slot)
             .or_else(|| {
                 let wanted = source_file?;
-                chapter
-                    .slots()
+                self.sources
+                    .chapter_slots(chapter)
+                    .into_iter()
                     .find(|&slot| script_basename(&self.sources.files[slot].path) == wanted)
                     .and_then(find_in_slot)
                     .or_else(|| {
@@ -507,7 +514,12 @@ impl Vm {
                             .and_then(find_in_slot)
                     })
             })
-            .or_else(|| chapter.slots().find_map(find_in_slot));
+            .or_else(|| {
+                self.sources
+                    .chapter_slots(chapter)
+                    .into_iter()
+                    .find_map(find_in_slot)
+            });
         let Some(entry) = found else {
             if let Some(scene) = self.active_ctx_mut().scene.as_mut() {
                 scene.complete_text_inline(text_id, clock_ms);
@@ -527,20 +539,70 @@ impl Vm {
         Ok(())
     }
 
-    /// Retire any inline `{...}` workers whose owning `Text` object no longer exists in the scene.
+    /// Synchronize `Backlog::enabled` whenever neither `gameplay.scene` nor `overlay.scene`
+    /// contains a live `Object::Backlog` view (`0x403F80` / `0x404588`).
+    pub(crate) fn sync_backlog_enabled(&mut self) {
+        let has_backlog = self
+            .gameplay
+            .scene
+            .as_ref()
+            .is_some_and(Scene::has_backlog_view)
+            || self
+                .overlay
+                .as_ref()
+                .and_then(|ov| ov.scene.as_ref())
+                .is_some_and(Scene::has_backlog_view);
+        if !has_backlog {
+            self.backlog.set_enabled(false);
+        }
+    }
+
+    /// Retire any inline `{...}` workers whose owning `Text` object no longer exists in the scene,
+    /// and clear stale `Backlog::enabled` if the last `BacklogView` was removed or replaced.
     pub(super) fn reconcile_inline_workers(&mut self) {
-        let ctx = self.active_ctx_mut();
-        let Some(scene) = &ctx.scene else {
-            return;
+        let doomed: Vec<usize> = {
+            let ctx = self.active_ctx();
+            ctx.scene.as_ref().map_or_else(Vec::new, |scene| {
+                ctx.processes
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter_map(|(i, p)| {
+                        let owner = p.inline_owner?;
+                        scene.node(owner).is_none().then_some(i)
+                    })
+                    .collect()
+            })
         };
-        for i in 1..ctx.processes.len() {
-            if let Some(owner) = ctx.processes[i].inline_owner {
-                if scene.node(owner).is_none() {
-                    ctx.processes[i].stop();
-                    ctx.processes[i].inline_owner = None;
-                    ctx.processes[i].prefix = None;
+        for i in doomed {
+            self.cleanup_worker_external_chapters(i);
+            let ctx = self.active_ctx_mut();
+            ctx.processes[i].stop();
+            ctx.processes[i].inline_owner = None;
+            ctx.processes[i].prefix = None;
+        }
+        self.sync_backlog_enabled();
+    }
+
+    /// Clean up any external chapters still active on worker `i`'s call stack before resetting or
+    /// retiring that worker.
+    fn cleanup_worker_external_chapters(&mut self, i: usize) {
+        let external: Vec<Chapter> = {
+            let ctx = self.active_ctx();
+            let Some(p) = ctx.processes.get(i) else {
+                return;
+            };
+            let base = p.chapter;
+            let mut chapters = Vec::new();
+            for act in p.stack.iter().rev() {
+                if act.chapter != base && !chapters.contains(&act.chapter) {
+                    chapters.push(act.chapter);
                 }
             }
+            chapters
+        };
+        for chapter in external {
+            self.cleanup_chapter_tree(chapter);
         }
     }
 
@@ -625,16 +687,19 @@ impl Vm {
             ctx.clock_ms = ctx.clock_ms.saturating_add(dt);
             ctx.clock_ms
         };
-        {
+        let advance_res = {
             let (scene, host) = self.active_scene_and_host_mut();
             if let Some(scene) = scene {
                 scene.text_erase = text_erase;
-                scene.advance_to_scaled(ctx_ms, mult, ms, host.audio_mut())?;
+                scene.advance_to_scaled(ctx_ms, mult, ms, host.audio_mut())
             } else {
                 host.audio_mut().sync_clock_ms(ms);
+                Ok(())
             }
-        }
+        };
         self.reconcile_inline_workers();
+        self.sync_backlog_enabled();
+        advance_res?;
         if self
             .active_ctx()
             .scene
@@ -706,8 +771,100 @@ impl Vm {
             .any(|p| !p.paused && matches!(p.wait, Some(Wait::Choice(_))))
     }
 
+    pub(super) fn apply_ui_interaction(&mut self, ui: UiInteraction) {
+        if let Some(point) = ui.warp_cursor {
+            let ctx = self.active_ctx_mut();
+            ctx.pointer_position = Some(point);
+            ctx.last_cursor = point;
+        }
+        if ui.close_backlog {
+            self.backlog.set_enabled(false);
+            let _ = self
+                .variables
+                .set(b"$SYSTEM_backlog_enable", Value::Number(0.0));
+            self.wake_choice_waits();
+        } else if let Some((manager, name)) = ui.woke_scrollbar {
+            for process in self
+                .active_ctx_mut()
+                .processes
+                .iter_mut()
+                .filter(|p| !p.paused)
+            {
+                let Some(Wait::Choice(selection)) = process.wait else {
+                    continue;
+                };
+                let top = process.stack.last_mut().unwrap();
+                if top.chapter.instance != manager {
+                    continue;
+                }
+                top.pc = selection.body + 1;
+                top.selecting = Some((selection, Some(name.clone())));
+                process.wait = None;
+            }
+        }
+    }
+
+    /// Launch `SystemConfig::backlog_script` (`sys_backlog.nss`) from gameplay mode when
+    /// unlocked (`0x402530(38)` + `0x466D80`).
+    pub fn open_backlog_from_gameplay(&mut self) -> Result<bool> {
+        let live_flag = |name: &[u8], cached: bool| match self.variables.get(name) {
+            Some(Value::Number(n)) => *n != 0.0,
+            Some(Value::Text(s)) => !s.is_empty(),
+            None => cached,
+        };
+        if self.is_overlay_active()
+            || live_flag(b"$SYSTEM_menu_enable", false)
+            || live_flag(b"$SYSTEM_backlog_lock", self.system.backlog_lock)
+            || live_flag(b"$SYSTEM_menu_lock", self.system.menu_lock)
+            || self.system.skip != 0
+            || self.waiting_for_movie()
+            || self.config.backlog_script.is_empty()
+        {
+            return Ok(false);
+        }
+        let script = self.config.backlog_script.clone();
+        self.open_overlay(&script, true)
+    }
+
+    /// Last known cursor coordinate in the active execution context (returned by `CursorPosition`).
+    pub fn last_cursor(&self) -> (i32, i32) {
+        self.active_ctx().last_cursor
+    }
+
     pub fn pointer(&mut self, point: Option<(i32, i32)>) {
-        self.active_ctx_mut().pointer_position = point;
+        {
+            let ctx = self.active_ctx_mut();
+            ctx.pointer_position = point;
+            if let Some(pt) = point {
+                ctx.last_cursor = pt;
+            }
+        }
+        if let Some((x, y)) = point {
+            let ui = {
+                let backlog = &mut self.backlog;
+                let scene = match self.overlay.as_mut() {
+                    Some(ov) => ov.scene.as_mut(),
+                    None => self.gameplay.scene.as_mut(),
+                };
+                scene
+                    .map(|scene| scene.pointer_drag_ui(x, y, backlog))
+                    .unwrap_or_default()
+            };
+            if ui.consumed {
+                self.apply_ui_interaction(ui);
+                return;
+            }
+        }
+        {
+            let backlog = &mut self.backlog;
+            let scene = match self.overlay.as_mut() {
+                Some(ov) => ov.scene.as_mut(),
+                None => self.gameplay.scene.as_mut(),
+            };
+            if let Some(scene) = scene {
+                scene.update_backlog_hover(point, backlog);
+            }
+        }
         let managers = self.choice_managers();
         if !managers.is_empty() {
             let (scene, host) = self.active_scene_and_host_mut();
@@ -719,32 +876,227 @@ impl Vm {
         }
     }
 
-    pub fn navigate(&mut self, direction: &[u8]) -> Option<(i32, i32)> {
-        let managers = self.choice_managers();
-        let center = if !managers.is_empty() {
-            let center = {
-                let (scene, host) = self.active_scene_and_host_mut();
-                scene.and_then(|scene| scene.navigate_in(&managers, direction, host.audio_mut()))
-            };
-            let applied = self.apply_process_events();
-            debug_assert!(applied.is_ok());
-            center
-        } else {
-            None
-        };
-        if let Some(point) = center {
-            self.active_ctx_mut().pointer_position = Some(point);
+    /// Handle primary mouse button press: interrupts movies, replays backlog voices, starts
+    /// scrollbar drags or track steps, confirms hovered choices, or advances text/WaitKey.
+    pub fn pointer_press(&mut self, point: Option<(i32, i32)>) {
+        {
+            let ctx = self.active_ctx_mut();
+            ctx.pointer_position = point;
+            if let Some(pt) = point {
+                ctx.last_cursor = pt;
+            }
         }
-        center
+        if self.try_interrupt_foreground_movie() {
+            return;
+        }
+        if let Some((x, y)) = point {
+            let managers = self.choice_managers();
+            let ui = {
+                let host = &mut self.host;
+                let backlog = &mut self.backlog;
+                let scene = match self.overlay.as_mut() {
+                    Some(ov) => ov.scene.as_mut(),
+                    None => self.gameplay.scene.as_mut(),
+                };
+                match scene {
+                    Some(scene) => scene
+                        .pointer_press_ui(&managers, x, y, backlog, host.audio_mut())
+                        .unwrap_or_default(),
+                    None => UiInteraction::default(),
+                }
+            };
+            if ui.consumed {
+                self.apply_ui_interaction(ui);
+                let applied = self.apply_process_events();
+                debug_assert!(applied.is_ok());
+                return;
+            }
+            self.pointer(Some((x, y)));
+            self.confirm();
+        } else {
+            self.pointer(None);
+            self.key_pressed();
+        }
+    }
+
+    /// Handle primary mouse button release (ends scrollbar dragging and backlog voice press highlight).
+    pub fn pointer_release(&mut self, point: Option<(i32, i32)>) {
+        if let Some(pt) = point {
+            let ctx = self.active_ctx_mut();
+            ctx.pointer_position = Some(pt);
+            ctx.last_cursor = pt;
+        }
+        let backlog = &mut self.backlog;
+        let scene = match self.overlay.as_mut() {
+            Some(ov) => ov.scene.as_mut(),
+            None => self.gameplay.scene.as_mut(),
+        };
+        if let Some(scene) = scene {
+            scene.pointer_release_ui(backlog);
+        }
+    }
+
+    /// Handle vertical mouse wheel ticks (`delta > 0` = scroll up, `delta < 0` = scroll down),
+    /// matching native `0x459C90`:
+    /// 1. Cancel active skip or text-erase.
+    /// 2. Wheel-up in gameplay without an enabled vertical scrollbar opens the backlog overlay.
+    /// 3. Enabled vertical scrollbars step `|delta|` ticks.
+    /// 4. Wheel-down in gameplay without a scrollbar advances dialogue / `WaitKey`.
+    pub fn mouse_wheel(&mut self, delta: i32) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        if self.system.skip != 0 {
+            self.system.skip = 0;
+            let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
+            return Ok(());
+        }
+        if self.system.text_erase {
+            self.system.text_erase = false;
+            self.set_scene_text_erase(false);
+            let _ = self
+                .variables
+                .set(b"$SYSTEM_text_erase", Value::Number(0.0));
+            return Ok(());
+        }
+        let managers = self.choice_managers();
+        let has_vbar = !managers.is_empty()
+            && self
+                .active_ctx()
+                .scene
+                .as_ref()
+                .is_some_and(|scene| scene.has_enabled_vertical_scrollbar(&managers));
+        if delta > 0
+            && !self.is_overlay_active()
+            && !has_vbar
+            && self.open_backlog_from_gameplay()?
+        {
+            return Ok(());
+        }
+        if has_vbar {
+            let step = if delta > 0 {
+                ScrollbarStep::Decrement
+            } else {
+                ScrollbarStep::Increment
+            };
+            for _ in 0..delta.unsigned_abs() {
+                let ui = {
+                    let backlog = &mut self.backlog;
+                    let scene = match self.overlay.as_mut() {
+                        Some(ov) => ov.scene.as_mut(),
+                        None => self.gameplay.scene.as_mut(),
+                    };
+                    scene
+                        .map(|scene| scene.wheel_or_page_ui(&managers, step, true, backlog))
+                        .unwrap_or_default()
+                };
+                let closed = ui.close_backlog;
+                self.apply_ui_interaction(ui);
+                if closed {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        if delta < 0 && !self.is_overlay_active() {
+            let menu_enable = matches!(
+                self.variables.get(b"$SYSTEM_menu_enable"),
+                Some(Value::Number(n)) if *n != 0.0
+            );
+            let menu_locked = match self.variables.get(b"$SYSTEM_menu_lock") {
+                Some(Value::Number(n)) => *n != 0.0,
+                Some(Value::Text(s)) => !s.is_empty(),
+                None => self.system.menu_lock,
+            };
+            if !menu_enable && !menu_locked {
+                self.key_pressed();
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle `PageUp` (`Prev`), `PageDown` (`Next`), `Home`, or `End` navigation keys.
+    pub fn page_key(&mut self, step: ScrollbarStep) -> Result<()> {
+        let managers = self.choice_managers();
+        let has_vbar = !managers.is_empty()
+            && self
+                .active_ctx()
+                .scene
+                .as_ref()
+                .is_some_and(|scene| scene.has_enabled_vertical_scrollbar(&managers));
+        if step == ScrollbarStep::Prev
+            && !self.is_overlay_active()
+            && !has_vbar
+            && self.open_backlog_from_gameplay()?
+        {
+            return Ok(());
+        }
+        if !managers.is_empty() {
+            let ui = {
+                let backlog = &mut self.backlog;
+                let scene = match self.overlay.as_mut() {
+                    Some(ov) => ov.scene.as_mut(),
+                    None => self.gameplay.scene.as_mut(),
+                };
+                scene
+                    .map(|scene| scene.wheel_or_page_ui(&managers, step, false, backlog))
+                    .unwrap_or_default()
+            };
+            self.apply_ui_interaction(ui);
+        }
+        Ok(())
+    }
+
+    pub fn navigate(&mut self, direction: &[u8]) -> Option<(i32, i32)> {
+        if !self.is_overlay_active() && !self.waiting_for_choice() {
+            if direction.eq_ignore_ascii_case(b"UP") {
+                let _ = self.open_backlog_from_gameplay();
+                return None;
+            }
+            if direction.eq_ignore_ascii_case(b"DOWN") {
+                if self.system.skip != 0 {
+                    self.system.skip = 0;
+                    let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
+                } else if self.system.text_erase {
+                    self.system.text_erase = false;
+                    self.set_scene_text_erase(false);
+                    let _ = self
+                        .variables
+                        .set(b"$SYSTEM_text_erase", Value::Number(0.0));
+                } else if self.system.text_auto {
+                    self.system.text_auto = false;
+                    let _ = self.variables.set(b"$SYSTEM_text_auto", Value::Number(0.0));
+                } else {
+                    self.key_pressed();
+                }
+                return None;
+            }
+        }
+        let managers = self.choice_managers();
+        if managers.is_empty() {
+            return None;
+        }
+        let ui = {
+            let host = &mut self.host;
+            let backlog = &mut self.backlog;
+            let scene = match self.overlay.as_mut() {
+                Some(ov) => ov.scene.as_mut(),
+                None => self.gameplay.scene.as_mut(),
+            };
+            scene
+                .map(|scene| scene.navigate_ui(&managers, direction, backlog, host.audio_mut()))
+                .unwrap_or_default()
+        };
+        let applied = self.apply_process_events();
+        debug_assert!(applied.is_ok());
+        let warp = ui.warp_cursor;
+        self.apply_ui_interaction(ui);
+        warp
     }
 
     pub fn click(&mut self, point: Option<(i32, i32)>) {
-        self.pointer(point);
-        if point.is_some() {
-            self.confirm();
-        } else {
-            self.key_pressed();
-        }
+        self.pointer_press(point);
+        self.pointer_release(point);
     }
 
     fn try_interrupt_foreground_movie(&mut self) -> bool {
@@ -979,6 +1331,12 @@ impl Vm {
 
     pub(crate) fn teardown_all_contexts(&mut self) {
         if let Some(mut overlay) = self.overlay.take() {
+            for process in &overlay.processes {
+                self.sources.remove_extra_slots(process.chapter.instance);
+                for act in &process.stack {
+                    self.sources.remove_extra_slots(act.chapter.instance);
+                }
+            }
             if let Some(scene) = overlay.scene.as_mut() {
                 if let Some(mut fg) = scene.foreground_movie.take() {
                     fg.stop(self.host.audio_mut());
@@ -989,6 +1347,12 @@ impl Vm {
             for process in &mut overlay.processes {
                 process.stop();
                 process.inline_owner = None;
+            }
+        }
+        for process in &self.gameplay.processes {
+            self.sources.remove_extra_slots(process.chapter.instance);
+            for act in &process.stack {
+                self.sources.remove_extra_slots(act.chapter.instance);
             }
         }
         let _ = self.variables.set(b"$SYSTEM_intrude", Value::Number(0.0));
@@ -1007,6 +1371,7 @@ impl Vm {
                 scene.set_process_active(id, false);
             }
         }
+        self.sync_backlog_enabled();
     }
 
     pub(super) fn apply_process_events(&mut self) -> Result<()> {
@@ -1087,6 +1452,7 @@ impl Vm {
                     let Some(i) = self.worker(id) else {
                         continue;
                     };
+                    self.cleanup_worker_external_chapters(i);
                     let entry = self.active_ctx().processes[i].entry;
                     let begin = self.sources.files[entry.slot].frames[entry.frame].begin;
                     let ctx = self.active_ctx_mut();
@@ -1102,6 +1468,7 @@ impl Vm {
                 }
                 ProcessEvent::Stop { id } => {
                     if let Some(i) = self.worker(id) {
+                        self.cleanup_worker_external_chapters(i);
                         let ctx = self.active_ctx_mut();
                         ctx.processes[i].stop();
                         if let Some(scene) = &mut ctx.scene {
@@ -1139,6 +1506,7 @@ impl Vm {
     }
 
     fn retire_worker(&mut self, i: usize) {
+        self.cleanup_worker_external_chapters(i);
         let ctx = self.active_ctx_mut();
         let oid = ctx.processes[i].object_id;
         let inline_owner = ctx.processes[i].inline_owner.take();

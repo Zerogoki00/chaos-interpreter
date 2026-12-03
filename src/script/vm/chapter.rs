@@ -2,7 +2,7 @@ use super::{Action, Activation, FrameId, Kind, ScriptContext, ScriptFile, Vm};
 use crate::scene::SceneScope;
 use crate::script::source::{space, spaces, width};
 use crate::vfs::{normalize_guest_path, AssetKey, Vfs};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -25,6 +25,8 @@ impl Chapter {
 pub(crate) struct Sources {
     pub files: Vec<Arc<ScriptFile>>,
     roots: HashMap<AssetKey, Range<usize>>,
+    /// Additional file slots attached to a chapter instance by file-qualified `call_scene` / `shift_scene`.
+    extra_slots: HashMap<u64, Vec<usize>>,
     initial_root_path: Vec<u8>,
     initial_slots: Range<usize>,
     pub(crate) next_instance: u64,
@@ -42,6 +44,7 @@ impl Sources {
             Self {
                 files: root.files.clone(),
                 roots: HashMap::new(),
+                extra_slots: HashMap::new(),
                 initial_root_path: normalize_guest_path(&root.files[0].path),
                 initial_slots: slots,
                 next_instance: 1,
@@ -58,6 +61,52 @@ impl Sources {
                 .insert(asset.cache_key(), sources.initial_slots.clone());
         }
         (sources, chapter)
+    }
+
+    /// All file slots visible within `chapter`, starting with its base root/include slots and
+    /// followed by any extra slots loaded via file-qualified `call_scene` / `shift_scene`.
+    pub(crate) fn chapter_slots(&self, chapter: Chapter) -> Vec<usize> {
+        let mut out: Vec<usize> = chapter.slots().collect();
+        if let Some(extra) = self.extra_slots.get(&chapter.instance) {
+            out.extend_from_slice(extra);
+        }
+        out
+    }
+
+    /// Convert an absolute `slot` index into a chapter-relative slot offset (covering base + extra slots).
+    pub(crate) fn slot_offset(&self, chapter: Chapter, slot: usize) -> Option<usize> {
+        if chapter.slots().contains(&slot) {
+            return Some(slot - chapter.first);
+        }
+        let base_len = chapter.end - chapter.first;
+        self.extra_slots
+            .get(&chapter.instance)?
+            .iter()
+            .position(|&s| s == slot)
+            .map(|pos| base_len + pos)
+    }
+
+    pub(crate) fn extra_file_paths(&self, instance: u64) -> Vec<Vec<u8>> {
+        self.extra_slots
+            .get(&instance)
+            .map(|slots| slots.iter().map(|&s| self.files[s].path.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_extra_slots(&mut self, instance: u64, slots: Vec<usize>) {
+        if slots.is_empty() {
+            self.extra_slots.remove(&instance);
+        } else {
+            self.extra_slots.insert(instance, slots);
+        }
+    }
+
+    pub(crate) fn remove_extra_slots(&mut self, instance: u64) {
+        self.extra_slots.remove(&instance);
+    }
+
+    pub(crate) fn clear_all_extra_slots(&mut self) {
+        self.extra_slots.clear();
     }
 
     pub(crate) fn open(
@@ -110,6 +159,50 @@ impl Sources {
         )))
     }
 
+    /// Load or reuse `path` (and its includes) inside the existing `chapter` for file-qualified
+    /// `call_scene` / `shift_scene` (`0x463C50` -> `0x45BDE0`), returning the loaded root file's slot.
+    pub(crate) fn open_scene_file(
+        &mut self,
+        vfs: Option<&Vfs>,
+        chapter: Chapter,
+        path: &[u8],
+    ) -> Result<Option<usize>> {
+        let norm = normalize_guest_path(path);
+        for slot in self.chapter_slots(chapter) {
+            if normalize_guest_path(&self.files[slot].path) == norm {
+                return Ok(Some(slot));
+            }
+        }
+        let Some(vfs) = vfs else {
+            if norm == self.initial_root_path {
+                return Ok(Some(self.initial_slots.start));
+            }
+            bail!("file-qualified scene transfer requires a mounted game");
+        };
+        let Some(asset) = vfs.find(path)? else {
+            return Ok(None);
+        };
+        let key = asset.cache_key();
+        let range = if let Some(existing) = self.roots.get(&key) {
+            existing.clone()
+        } else {
+            let files = ScriptContext::read_files(vfs, path, asset)?;
+            let range = self.files.len()..self.files.len() + files.len();
+            self.files.extend(files);
+            self.roots.insert(key, range.clone());
+            range
+        };
+        let root_slot = range.start;
+        let existing_slots = self.chapter_slots(chapter);
+        let extra = self.extra_slots.entry(chapter.instance).or_default();
+        for s in range {
+            if !existing_slots.contains(&s) && !extra.contains(&s) {
+                extra.push(s);
+            }
+        }
+        Ok(Some(root_slot))
+    }
+
     pub(crate) fn root_path_of(&self, chapter: Chapter) -> &[u8] {
         &self.files[chapter.first].path
     }
@@ -145,7 +238,7 @@ impl Sources {
     }
 
     pub fn process_frame(&self, chapter: Chapter, name: &[u8]) -> Option<FrameId> {
-        chapter.slots().find_map(|slot| {
+        self.chapter_slots(chapter).into_iter().find_map(|slot| {
             let frame = self.files[slot]
                 .frames
                 .iter()
@@ -156,113 +249,254 @@ impl Sources {
 }
 
 impl Vm {
-    pub(super) fn enter_chapter_or_scene(
+    pub(super) fn enter_control_transfer(
         &mut self,
         keyword: &[u8],
         s: &[u8],
         start: usize,
     ) -> Result<Action> {
-        let (operand, resume) = target_token(s, start);
-        let expanded = self.variables.get(operand).map(|value| value.token());
-        let operand = expanded.as_deref().unwrap_or(operand);
+        let is_bare_call = keyword == b"call";
+        let (raw_operand, resume) = if is_bare_call {
+            bare_call_token(s, start)
+        } else {
+            target_token(s, start)
+        };
+        let expanded = if is_bare_call {
+            None
+        } else {
+            self.variables.get(raw_operand).map(|value| value.token())
+        };
+        let operand = expanded.as_deref().unwrap_or(raw_operand);
         let (path, label) = operand
             .windows(2)
             .position(|bytes| bytes == b"->")
             .map_or((operand, &[][..]), |i| (&operand[..i], &operand[i + 2..]));
-        let (running, caller_slot, local, caller_prefix) = {
+
+        let (running, caller_slot, local, caller_prefix, parent_prefix, caller_owns_group) = {
             let ctx = self.active_ctx();
             let process = &ctx.processes[ctx.running];
-            let caller = process.stack.last().unwrap();
+            let stack = &process.stack;
+            let caller = stack.last().unwrap();
+            let parent_prefix = stack
+                .len()
+                .checked_sub(2)
+                .and_then(|idx| stack[idx].prefix.clone());
             (
                 ctx.running,
                 caller.id.slot,
                 caller.chapter,
                 caller.prefix.clone(),
+                parent_prefix,
+                caller.owns_group,
             )
         };
-        let scene_call = keyword == b"call_scene";
-        let destination = if scene_call {
-            ensure!(
-                path.starts_with(b"@"),
-                "file-qualified call_scene is pending"
-            );
-            let name = if label.is_empty() { b"Main" } else { label };
-            self.sources.files[caller_slot]
-                .frames
-                .iter()
-                .position(|f| f.kind == Kind::Scene && f.name == name)
-                .map(|frame| {
-                    (
-                        FrameId {
-                            slot: caller_slot,
-                            frame,
-                        },
-                        local,
-                    )
+
+        let destination = match keyword {
+            b"call_chapter" => {
+                if path.starts_with(b"@") {
+                    self.sources
+                        .chapter_slots(local)
+                        .into_iter()
+                        .find_map(|slot| {
+                            let frame = self.sources.files[slot]
+                                .frames
+                                .iter()
+                                .position(|f| f.kind == Kind::Chapter && f.name == label)?;
+                            Some((FrameId { slot, frame }, local))
+                        })
+                } else if path.is_empty() {
+                    None
+                } else {
+                    self.sources.open(
+                        self.vfs.as_deref(),
+                        path,
+                        if label.is_empty() { b"main" } else { label },
+                    )?
+                }
+            }
+            b"call_scene" | b"shift_scene" => {
+                let target_slot = if path.starts_with(b"@") {
+                    Some(caller_slot)
+                } else if path.is_empty() {
+                    None
+                } else {
+                    self.sources
+                        .open_scene_file(self.vfs.as_deref(), local, path)?
+                };
+                let name = if label.is_empty() { b"Main" } else { label };
+                target_slot.and_then(|slot| {
+                    self.sources.files[slot]
+                        .frames
+                        .iter()
+                        .position(|f| f.kind == Kind::Scene && f.name == name)
+                        .map(|frame| (FrameId { slot, frame }, local))
                 })
-        } else if path.starts_with(b"@") {
-            local.slots().find_map(|slot| {
-                let frame = self.sources.files[slot]
-                    .frames
-                    .iter()
-                    .position(|f| f.kind == Kind::Chapter && f.name == label)?;
-                Some((FrameId { slot, frame }, local))
-            })
-        } else if path.is_empty() {
-            None
-        } else {
-            ensure!(
-                running == 0,
-                "external call_chapter from a worker is pending"
-            );
-            self.sources.open(
-                self.vfs.as_deref(),
-                path,
-                if label.is_empty() { b"main" } else { label },
-            )?
+            }
+            b"call_cut" | b"call" | b"shift_cut" => {
+                if operand.is_empty() {
+                    None
+                } else {
+                    self.sources.files[caller_slot]
+                        .frames
+                        .iter()
+                        .position(|f| f.kind == Kind::Cut && f.name == operand)
+                        .map(|frame| {
+                            (
+                                FrameId {
+                                    slot: caller_slot,
+                                    frame,
+                                },
+                                local,
+                            )
+                        })
+                }
+            }
+            _ => unreachable!(),
         };
+
         let Some((id, chapter)) = destination else {
             let ctx = self.active_ctx_mut();
             ctx.processes[ctx.running].stack.last_mut().unwrap().pc = resume;
             return Ok(Action::Skip);
         };
+
         let (frame_name, frame_body) = {
             let frame = &self.sources.files[id.slot].frames[id.frame];
             (frame.name.clone(), frame.body)
         };
-        let prefix = if scene_call {
-            let name = self.active_ctx().processes[running].qualify(frame_name);
-            let scope = SceneScope::new(local.instance, caller_prefix.as_deref());
-            let (scene, host) = self.active_scene_and_host_mut();
-            if let Some(scene) = scene {
-                scene.execute_command_in(
-                    scope,
-                    b"CreateName",
-                    std::slice::from_ref(&name),
-                    host.audio_mut(),
-                )?;
+
+        match keyword {
+            b"call_chapter" => {
+                let activation = Activation::new(id, frame_body, chapter, None);
+                let ctx = self.active_ctx_mut();
+                let process = &mut ctx.processes[running];
+                process.stack.last_mut().unwrap().pc = resume;
+                process.stack.push(activation);
+                if running == 0 {
+                    ctx.needs_present_process_sync = true;
+                }
+                Ok(Action::CallChapter(id))
             }
-            Some(Rc::from(name))
-        } else {
-            None
-        };
-        let activation = Activation::new(id, frame_body, chapter, prefix);
-        let ctx = self.active_ctx_mut();
-        let process = &mut ctx.processes[running];
-        process.stack.last_mut().unwrap().pc = resume;
-        process.stack.push(activation);
-        if running == 0 {
-            ctx.needs_present_process_sync = true;
+            b"call_scene" | b"call_cut" => {
+                let qualified = qualify_with_prefix(caller_prefix.as_deref(), &frame_name);
+                let scope = SceneScope::new(local.instance, caller_prefix.as_deref());
+                let (scene, host) = self.active_scene_and_host_mut();
+                let mut created = false;
+                if let Some(scene) = scene {
+                    scene.execute_command_in(
+                        scope,
+                        b"CreateName",
+                        std::slice::from_ref(&qualified),
+                        host.audio_mut(),
+                    )?;
+                    created = true;
+                }
+                if created {
+                    self.reconcile_inline_workers();
+                }
+                let activation =
+                    Activation::new_grouped(id, frame_body, chapter, Some(Rc::from(qualified)));
+                let ctx = self.active_ctx_mut();
+                let process = &mut ctx.processes[running];
+                process.stack.last_mut().unwrap().pc = resume;
+                process.stack.push(activation);
+                if running == 0 {
+                    ctx.needs_present_process_sync = true;
+                }
+                Ok(if keyword == b"call_scene" {
+                    Action::CallScene(id)
+                } else {
+                    Action::CallCut(id)
+                })
+            }
+            b"call" => {
+                // Native `0x464430`: `call` enters a same-file cut without creating or owning a
+                // scene group, inheriting `caller.prefix` verbatim.
+                let activation = Activation::new(id, frame_body, chapter, caller_prefix);
+                let ctx = self.active_ctx_mut();
+                let process = &mut ctx.processes[running];
+                process.stack.last_mut().unwrap().pc = resume;
+                process.stack.push(activation);
+                if running == 0 {
+                    ctx.needs_present_process_sync = true;
+                }
+                Ok(Action::CallCut(id))
+            }
+            b"shift_scene" | b"shift_cut" => {
+                // Native `0x464660` / `0x4649A0`: tail transfer deletes the current frame's owned
+                // scene group (never deleting an unowned worker process or enclosing scene's group),
+                // creates the new target's scene group under the effective parent prefix, and
+                // replaces the top activation on the stack.
+                let mut deleted = false;
+                if caller_owns_group {
+                    if let Some(del_target) = caller_prefix.as_deref() {
+                        let scope = SceneScope::new(local.instance, caller_prefix.as_deref());
+                        let (scene, host) = self.active_scene_and_host_mut();
+                        if let Some(scene) = scene {
+                            scene.execute_command_in(
+                                scope,
+                                b"Delete",
+                                &[del_target.to_vec()],
+                                host.audio_mut(),
+                            )?;
+                            deleted = true;
+                        }
+                    }
+                }
+                if deleted {
+                    self.reconcile_inline_workers();
+                }
+                let effective_parent = if caller_owns_group {
+                    parent_prefix.as_deref()
+                } else {
+                    caller_prefix.as_deref()
+                };
+                let qualified = qualify_with_prefix(effective_parent, &frame_name);
+                let scope = SceneScope::new(local.instance, effective_parent);
+                let (scene, host) = self.active_scene_and_host_mut();
+                let mut created = false;
+                if let Some(scene) = scene {
+                    scene.execute_command_in(
+                        scope,
+                        b"CreateName",
+                        std::slice::from_ref(&qualified),
+                        host.audio_mut(),
+                    )?;
+                    created = true;
+                }
+                if created {
+                    self.reconcile_inline_workers();
+                }
+                let activation =
+                    Activation::new_grouped(id, frame_body, chapter, Some(Rc::from(qualified)));
+                let ctx = self.active_ctx_mut();
+                let process = &mut ctx.processes[running];
+                process.stack.pop();
+                process.stack.push(activation);
+                if running == 0 {
+                    ctx.needs_present_process_sync = true;
+                }
+                Ok(if keyword == b"shift_scene" {
+                    Action::ShiftScene(id)
+                } else {
+                    Action::ShiftCut(id)
+                })
+            }
+            _ => unreachable!(),
         }
-        Ok(if scene_call {
-            Action::CallScene(id)
-        } else {
-            Action::CallChapter(id)
-        })
     }
 
     pub(super) fn return_frame(&mut self) -> Result<()> {
-        let (running, is_overlay, kind, external, has_caller, frame_chapter, frame_prefix) = {
+        let (
+            running,
+            is_overlay,
+            kind,
+            external,
+            has_caller,
+            owns_group,
+            frame_chapter,
+            frame_prefix,
+        ) = {
             let ctx = self.active_ctx();
             let process = &ctx.processes[ctx.running];
             let frame = process.stack.last().unwrap();
@@ -275,13 +509,14 @@ impl Vm {
                 kind,
                 external,
                 caller.is_some(),
+                frame.owns_group,
                 frame.chapter,
                 frame.prefix.clone(),
             )
         };
 
         let mut deleted_same_context_scene = false;
-        if has_caller && matches!(kind, Kind::Chapter | Kind::Scene) {
+        if has_caller && (external || kind == Kind::Chapter || owns_group) {
             let (scene, host) = self.active_scene_and_host_mut();
             if let Some(scene) = scene {
                 if external {
@@ -301,6 +536,7 @@ impl Vm {
         if deleted_same_context_scene {
             self.reconcile_inline_workers();
         }
+        self.sync_backlog_enabled();
 
         let (chapter, stack_empty, finished_object, finished_inline, clock_ms) = {
             let ctx = self.active_ctx_mut();
@@ -342,19 +578,57 @@ impl Vm {
                 self.wake_ready();
             }
         } else {
-            let ctx = self.active_ctx_mut();
             if running == 0 {
-                ctx.needs_present_process_sync = true;
+                self.active_ctx_mut().needs_present_process_sync = true;
             }
             if external {
-                ctx.locals
-                    .retain(|(instance, _), _| *instance != chapter.instance);
-                for worker in &mut ctx.processes {
-                    worker.retire_chapter(chapter);
-                }
+                self.cleanup_chapter_tree(chapter);
             }
         }
         Ok(())
+    }
+
+    /// Clean up locals, extra scene slots, scene managers, and workers belonging to `root_chapter`
+    /// and any nested external chapters invoked from those workers.
+    pub(super) fn cleanup_chapter_tree(&mut self, root_chapter: Chapter) {
+        let mut queue = vec![root_chapter];
+        let mut cleaned = Vec::new();
+        while let Some(ch) = queue.pop() {
+            if cleaned.contains(&ch.instance) {
+                continue;
+            }
+            cleaned.push(ch.instance);
+            self.sources.remove_extra_slots(ch.instance);
+            {
+                let (scene, host) = self.active_scene_and_host_mut();
+                if let Some(scene) = scene {
+                    scene.drop_manager(ch.instance, host.audio_mut());
+                }
+            }
+            let ctx = self.active_ctx_mut();
+            ctx.locals
+                .retain(|(instance, _), _| *instance != ch.instance);
+            for worker in &mut ctx.processes {
+                if worker.chapter == ch {
+                    for act in &worker.stack {
+                        if act.chapter != ch && !cleaned.contains(&act.chapter.instance) {
+                            queue.push(act.chapter);
+                        }
+                    }
+                    worker.retire_chapter(ch);
+                }
+            }
+        }
+        self.sync_backlog_enabled();
+    }
+}
+
+fn qualify_with_prefix(prefix: Option<&[u8]>, name: &[u8]) -> Vec<u8> {
+    match prefix {
+        Some(prefix) if !prefix.is_empty() && !name.is_empty() && name[0] != b'@' => {
+            [prefix, b"/", name].concat()
+        }
+        _ => name.to_vec(),
     }
 }
 
@@ -367,4 +641,17 @@ fn target_token(s: &[u8], mut start: usize) -> (&[u8], usize) {
     let mut resume = end + usize::from(s.get(end) == Some(&b'"'));
     resume += usize::from(s.get(resume) == Some(&b';'));
     (&s[start..end], spaces(s, resume))
+}
+
+fn bare_call_token(s: &[u8], start: usize) -> (&[u8], usize) {
+    let mut end = start;
+    while end < s.len() && !space(s, end) && !matches!(s[end], b';' | b'}') {
+        end += width(s, end);
+    }
+    let mut tok_end = end;
+    while tok_end > start && s[tok_end - 1] == b'/' {
+        tok_end -= 1;
+    }
+    let resume = end + usize::from(s.get(end) == Some(&b';'));
+    (&s[start..tok_end], spaces(s, resume))
 }

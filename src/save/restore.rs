@@ -8,8 +8,8 @@ use crate::scene::{ActionMask, Object, ObjectId};
 use crate::script::vm::{
     Activation, Chapter, Process, ReadTextMap, Selection, Value, Variables, Vm, Wait, Wake,
 };
-use crate::script::FrameId;
-use crate::vfs::display_bytes;
+use crate::script::{FrameId, Kind};
+use crate::vfs::{display_bytes, normalize_guest_path};
 use anyhow::{bail, ensure, Context, Result};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -73,7 +73,7 @@ impl Snapshot {
             self.backlog.word_in_row
         );
         ensure!(
-            self.backlog.rows >= 0 && self.backlog.lines >= 0,
+            self.backlog.rows >= 0 && self.backlog.lines >= -self.backlog.rows,
             "invalid snapshot backlog counters (rows={}, lines={})",
             self.backlog.rows,
             self.backlog.lines
@@ -194,6 +194,7 @@ impl Snapshot {
 
         // 3. Load or reuse every chapter referenced in the snapshot into `vm.sources`.
         let mut chapter_map: HashMap<u64, Chapter> = HashMap::with_capacity(self.vm.chapters.len());
+        let mut extra_slots_map: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut max_instance = self.vm.next_instance;
         for saved in &self.vm.chapters {
             ensure!(
@@ -210,6 +211,32 @@ impl Snapshot {
                         display_bytes(&saved.root_path.0)
                     )
                 })?;
+            let mut extra = Vec::with_capacity(saved.extra_file_paths.len());
+            for extra_path in &saved.extra_file_paths {
+                let norm = normalize_guest_path(&extra_path.0);
+                let slot = if let Some(found) = vm
+                    .sources
+                    .files
+                    .iter()
+                    .position(|f| normalize_guest_path(&f.path) == norm)
+                {
+                    found
+                } else {
+                    vm.sources
+                        .load_chapter_slots(vm.vfs.as_deref(), &extra_path.0)
+                        .with_context(|| {
+                            format!(
+                                "loading extra scene file {} for restore",
+                                display_bytes(&extra_path.0)
+                            )
+                        })?
+                        .start
+                };
+                extra.push(slot);
+            }
+            if !extra.is_empty() {
+                extra_slots_map.insert(saved.instance, extra);
+            }
             chapter_map.insert(
                 saved.instance,
                 Chapter {
@@ -221,28 +248,33 @@ impl Snapshot {
             max_instance = max_instance.max(saved.instance.saturating_add(1));
         }
 
-        let resolve_frame = |instance: u64,
-                             slot_offset: usize,
-                             frame: usize|
-         -> Result<(Chapter, FrameId)> {
-            let &chapter = chapter_map
-                .get(&instance)
-                .with_context(|| format!("unknown snapshot chapter instance {instance}"))?;
-            let slot = chapter
-                .first
-                .checked_add(slot_offset)
-                .filter(|&s| s < chapter.end)
-                .with_context(|| {
-                    format!("snapshot file slot {slot_offset} out of range for chapter {instance}")
-                })?;
-            let file = &vm.sources.files[slot];
-            ensure!(
-                frame < file.frames.len(),
-                "snapshot frame index {frame} out of range for {}",
-                display_bytes(&file.path)
-            );
-            Ok((chapter, FrameId { slot, frame }))
-        };
+        let resolve_frame =
+            |instance: u64, slot_offset: usize, frame: usize| -> Result<(Chapter, FrameId)> {
+                let &chapter = chapter_map
+                    .get(&instance)
+                    .with_context(|| format!("unknown snapshot chapter instance {instance}"))?;
+                let base_len = chapter.end - chapter.first;
+                let slot = if slot_offset < base_len {
+                    chapter.first + slot_offset
+                } else {
+                    extra_slots_map
+                        .get(&instance)
+                        .and_then(|v| v.get(slot_offset - base_len))
+                        .copied()
+                        .with_context(|| {
+                            format!(
+                            "snapshot file slot {slot_offset} out of range for chapter {instance}"
+                        )
+                        })?
+                };
+                let file = &vm.sources.files[slot];
+                ensure!(
+                    frame < file.frames.len(),
+                    "snapshot frame index {frame} out of range for {}",
+                    display_bytes(&file.path)
+                );
+                Ok((chapter, FrameId { slot, frame }))
+            };
 
         // 4. Reconstruct processes and validate all PCs, selections, and waits.
         let mut processes = Vec::with_capacity(proc_count);
@@ -298,11 +330,15 @@ impl Snapshot {
                     }
                     None => None,
                 };
+                let owns_group = act
+                    .owns_group
+                    .unwrap_or_else(|| frame.kind == Kind::Scene && act.prefix.is_some());
                 stack.push(Activation {
                     id,
                     pc: act.pc,
                     chapter: act_chapter,
                     prefix: act.prefix.as_ref().map(|p| Rc::from(p.0.as_slice())),
+                    owns_group,
                     active_loop: act.active_loop,
                     selecting,
                 });
@@ -421,6 +457,10 @@ impl Snapshot {
         //    `ReadTextMap` (merging any legacy slot spans), reconcile `SystemState`, and
         //    apply native `0x468F30` post-`Load` flag reset.
         vm.overlay = None;
+        vm.sources.clear_all_extra_slots();
+        for (instance, slots) in extra_slots_map {
+            vm.sources.set_extra_slots(instance, slots);
+        }
         vm.sources.next_instance = vm.sources.next_instance.max(max_instance);
         vm.gameplay.processes = processes;
         vm.gameplay.locals = locals;
@@ -428,11 +468,16 @@ impl Snapshot {
         vm.gameplay.next_process = self.vm.next_process;
         vm.gameplay.clock_ms = self.guest_time_ms;
         vm.gameplay.pointer_position = self.vm.pointer_position;
+        vm.gameplay.last_cursor = self.vm.pointer_position.unwrap_or(self.vm.last_cursor);
         vm.video_capture = restored_scene.as_ref().and_then(|s| s.video_capture_rc());
         vm.gameplay.scene = restored_scene;
         vm.gameplay.needs_present_process_sync = self.vm.needs_present_process_sync;
         vm.host_time_ms = self.guest_time_ms;
         vm.backlog = backlog;
+        if let Some(scene) = vm.gameplay.scene.as_mut() {
+            scene.sync_backlog_views(&mut vm.backlog);
+        }
+        vm.sync_backlog_enabled();
         if !self.read_text.is_empty() {
             let entries: Vec<_> = self
                 .read_text

@@ -521,6 +521,399 @@ impl Scene {
         }
         Ok(())
     }
+
+    /// `CreateAnimation(name, priority, x, y, path)` (`0x4079B0`): file-backed sprite load
+    /// registered as a regular texture object.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_animation(
+        &mut self,
+        scope: SceneScope<'_>,
+        name: &[u8],
+        priority: &[u8],
+        x_tok: &[u8],
+        y_tok: &[u8],
+        source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((image, gallery)) = self.file_image(source, true, user_reader)? else {
+            return Ok(None);
+        };
+        let Some((target_manager, canonical_name)) =
+            self.resolve_creation_target(scope.manager, name)?
+        else {
+            return Ok(gallery);
+        };
+        if !self.can_create(target_manager, &canonical_name) {
+            return Ok(gallery);
+        }
+        let parent = self.parent_placement(target_manager, &canonical_name);
+        if let Some((x, y)) = sprite_position(
+            x_tok,
+            y_tok,
+            image.surface.width,
+            image.surface.height,
+            parent,
+            true,
+        )? {
+            self.insert_object(
+                target_manager,
+                &canonical_name,
+                Kind::Texture,
+                decimal(priority),
+                x,
+                y,
+                audio,
+                |node| {
+                    Object::Texture(Texture {
+                        node,
+                        source: image.source,
+                        source_path: image.source_path,
+                        surface: image.surface,
+                        filter: SurfaceFilter::default(),
+                    })
+                },
+            );
+        } else {
+            self.remove_at(target_manager, &canonical_name, audio);
+        }
+        Ok(gallery)
+    }
+
+    /// `CreateFrame(name, priority, x, y, color, image)` (`0x408A50` -> `0x452EB0` -> `0x412880`):
+    /// builds a `(w + 16) × (h + 16)` feathered border around `image` using 4 in-place 3×3 box-blur
+    /// passes over an initial alpha-127 inset fill, then blits `image` at `(8, 8)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_frame(
+        &mut self,
+        scope: SceneScope<'_>,
+        name: &[u8],
+        priority: &[u8],
+        x_tok: &[u8],
+        y_tok: &[u8],
+        color_tok: &[u8],
+        source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<Option<Vec<u8>>> {
+        if name.is_empty() || source.is_empty() || color_tok.is_empty() {
+            return Ok(None);
+        }
+        let (rgb, _) = read_color(color_tok, false)?;
+        let frame_px_zero = [
+            (rgb & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            ((rgb >> 16) & 0xFF) as u8,
+            0u8,
+        ];
+        let frame_px_fill = [frame_px_zero[0], frame_px_zero[1], frame_px_zero[2], 127u8];
+
+        let Some((image, gallery)) = (match self.file_image(source, true, user_reader)? {
+            Some(found) => Some(found),
+            None => self.named_image(scope, source).map(|img| (img, None)),
+        }) else {
+            return Ok(None);
+        };
+        let Some((target_manager, canonical_name)) =
+            self.resolve_creation_target(scope.manager, name)?
+        else {
+            return Ok(gallery);
+        };
+        if !self.can_create(target_manager, &canonical_name) {
+            return Ok(gallery);
+        }
+
+        let src = &image.surface;
+        if src.width <= 0 || src.height <= 0 {
+            return Ok(gallery);
+        }
+        let dst_w = src.width.saturating_add(16);
+        let dst_h = src.height.saturating_add(16);
+        let backing_w = (i64::from(dst_w) + 3) & !3;
+        let mut dst = ImageSurface::allocate(dst_w, dst_h, backing_w, true)?;
+        for chunk in dst.pixels.as_chunks_mut::<4>().0 {
+            *chunk = frame_px_zero;
+        }
+        let w = dst_w as usize;
+        let h = dst_h as usize;
+        let stride = dst.stride;
+        for y in 4..(h - 4) {
+            let row = y * stride;
+            for x in 4..(w - 4) {
+                let p = row + x * 4;
+                dst.pixels[p..p + 4].copy_from_slice(&frame_px_fill);
+            }
+        }
+        // Native `0x412880`: 4 in-place passes of 3×3 neighborhood average across the entire
+        // `[0..w, 0..h)` surface, dividing each pixel by its actual in-bounds neighbor count (4/6/9).
+        if w > 4 && h > 4 {
+            for _ in 0..4 {
+                for y in 0..h {
+                    let y0 = y.saturating_sub(1);
+                    let y1 = (y + 1).min(h - 1);
+                    for x in 0..w {
+                        let x0 = x.saturating_sub(1);
+                        let x1 = (x + 1).min(w - 1);
+                        let mut sum = [0u32; 4];
+                        let mut count = 0u32;
+                        for oy in y0..=y1 {
+                            let row = oy * stride;
+                            for ox in x0..=x1 {
+                                let p = row + ox * 4;
+                                sum[0] += u32::from(dst.pixels[p]);
+                                sum[1] += u32::from(dst.pixels[p + 1]);
+                                sum[2] += u32::from(dst.pixels[p + 2]);
+                                sum[3] += u32::from(dst.pixels[p + 3]);
+                                count += 1;
+                            }
+                        }
+                        let out = y * stride + x * 4;
+                        dst.pixels[out] = (sum[0] / count) as u8;
+                        dst.pixels[out + 1] = (sum[1] / count) as u8;
+                        dst.pixels[out + 2] = (sum[2] / count) as u8;
+                        dst.pixels[out + 3] = (sum[3] / count) as u8;
+                    }
+                }
+            }
+        }
+        let src_w = src.width as usize;
+        let src_h = src.height as usize;
+        for sy in 0..src_h {
+            let src_row = sy * src.stride;
+            let dst_row = (sy + 8) * stride + 8 * 4;
+            for sx in 0..src_w {
+                let sp = src_row + sx * 4;
+                let dp = dst_row + sx * 4;
+                dst.pixels[dp] = src.pixels[sp];
+                dst.pixels[dp + 1] = src.pixels[sp + 1];
+                dst.pixels[dp + 2] = src.pixels[sp + 2];
+                dst.pixels[dp + 3] = if src.has_alpha {
+                    src.pixels[sp + 3]
+                } else {
+                    255
+                };
+            }
+        }
+
+        let parent = self.parent_placement(target_manager, &canonical_name);
+        if let Some((x, y)) = sprite_position(x_tok, y_tok, dst.width, dst.height, parent, true)? {
+            self.insert_object(
+                target_manager,
+                &canonical_name,
+                Kind::Texture,
+                decimal(priority),
+                x,
+                y,
+                audio,
+                |node| {
+                    Object::Texture(Texture {
+                        node,
+                        source: TextureSource::Screen,
+                        source_path: None,
+                        surface: Rc::new(dst),
+                        filter: SurfaceFilter::default(),
+                    })
+                },
+            );
+        } else {
+            self.remove_at(target_manager, &canonical_name, audio);
+        }
+        Ok(gallery)
+    }
+
+    /// `CreateStencil(name, priority, x, y, image, inherit_position)` (`0x409000`):
+    /// builds a binary alpha stencil mask (`alpha != 0` -> `0xFFFFFFFF`, else `0x00000000`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_stencil(
+        &mut self,
+        scope: SceneScope<'_>,
+        name: &[u8],
+        priority: &[u8],
+        x_tok: &[u8],
+        y_tok: &[u8],
+        source: &[u8],
+        inherit_tok: Option<&[u8]>,
+        user_reader: Option<UserFileReader<'_>>,
+        audio: &mut dyn AudioBackend,
+    ) -> Result<()> {
+        let Some(image) = self.mask_image_source(scope, source, user_reader)? else {
+            return Ok(());
+        };
+        let Some((target_manager, canonical_name)) =
+            self.resolve_creation_target(scope.manager, name)?
+        else {
+            return Ok(());
+        };
+        if !self.can_create(target_manager, &canonical_name) {
+            return Ok(());
+        }
+        let src = &image.surface;
+        if src.width <= 0 || src.height <= 0 {
+            return Ok(());
+        }
+        let backing_w = (i64::from(src.width) + 3) & !3;
+        let mut stencil = ImageSurface::allocate(src.width, src.height, backing_w, true)?;
+        let w = src.width as usize;
+        let h = src.height as usize;
+        for y in 0..h {
+            let sr = y * src.stride;
+            let dr = y * stencil.stride;
+            for x in 0..w {
+                let sp = sr + x * 4;
+                let dp = dr + x * 4;
+                let opaque = !src.has_alpha || src.pixels[sp + 3] != 0;
+                let px = if opaque {
+                    [255, 255, 255, 255]
+                } else {
+                    [0, 0, 0, 0]
+                };
+                stencil.pixels[dp..dp + 4].copy_from_slice(&px);
+            }
+        }
+        let loaded = LoadedImage {
+            source: TextureSource::Screen,
+            source_path: None,
+            surface: Rc::new(stencil),
+            filter: SurfaceFilter::default(),
+        };
+        let parent = self.parent_placement(target_manager, &canonical_name);
+        let inherit_position = inherit_tok.is_some_and(|v| v.eq_ignore_ascii_case(b"true"));
+        if let Some((x, y)) = sprite_position(
+            x_tok,
+            y_tok,
+            loaded.surface.width,
+            loaded.surface.height,
+            parent,
+            true,
+        )? {
+            self.insert_object(
+                target_manager,
+                &canonical_name,
+                Kind::Mask,
+                decimal(priority),
+                x,
+                y,
+                audio,
+                |mut node| {
+                    node.inherit_position = inherit_position;
+                    Object::Mask {
+                        node,
+                        image: loaded,
+                        inherit_position,
+                    }
+                },
+            );
+        } else {
+            self.remove_at(target_manager, &canonical_name, audio);
+        }
+        Ok(())
+    }
+
+    /// `SetComposite(target, x, y, image)` (`0x40E530` -> `0x4430E0`):
+    ///
+    /// Compatibility decision: native `0x4430E0` contains an inline-MMX bug that copies raw 32-bit
+    /// source-row pointer addresses instead of dereferencing pixels and shifts width right by 2,
+    /// and is uncalled in all 260 shipped scripts. We instead perform clean clamped copy-on-write
+    /// BGRA pixel blitting of `image` onto each matched `Texture`/`Image`/`Mask` target at `(x, y)`,
+    /// promoting the target surface to `TextureSource::Screen` so snapshots persist the result.
+    pub(crate) fn set_composite(
+        &mut self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        x_tok: &[u8],
+        y_tok: &[u8],
+        source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
+    ) -> Result<()> {
+        if target.is_empty() || source.is_empty() {
+            return Ok(());
+        }
+        let ids = self.selected_recursive(scope.manager, target);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let Some(src_image) = self.mask_image_source(scope, source, user_reader)? else {
+            return Ok(());
+        };
+        let dx = decimal(x_tok);
+        let dy = decimal(y_tok);
+        for id in ids {
+            match self.objects.get_mut(&id) {
+                Some(Object::Texture(tex)) => {
+                    if blit_composite_surface(&mut tex.surface, &src_image.surface, dx, dy) {
+                        tex.source = TextureSource::Screen;
+                        tex.source_path = None;
+                        tex.filter.reset();
+                        tex.node.invalidate_spans();
+                    }
+                }
+                Some(Object::Image { image, .. }) | Some(Object::Mask { image, .. }) => {
+                    if blit_composite_surface(&mut image.surface, &src_image.surface, dx, dy) {
+                        image.source = TextureSource::Screen;
+                        image.source_path = None;
+                        image.filter.reset();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn blit_composite_surface(
+    dst_rc: &mut Rc<ImageSurface>,
+    src: &ImageSurface,
+    dx: i32,
+    dy: i32,
+) -> bool {
+    let dst_w = i64::from(dst_rc.width);
+    let dst_h = i64::from(dst_rc.height);
+    let src_w = i64::from(src.width);
+    let src_h = i64::from(src.height);
+    if dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0 {
+        return false;
+    }
+    let x0 = i64::from(dx).max(0);
+    let y0 = i64::from(dy).max(0);
+    let x1 = (i64::from(dx) + src_w).min(dst_w);
+    let y1 = (i64::from(dy) + src_h).min(dst_h);
+    if x0 >= x1 || y0 >= y1 {
+        return false;
+    }
+    if Rc::strong_count(dst_rc) > 1 {
+        *dst_rc = Rc::new(dst_rc.clone_fresh());
+    }
+    let dst = Rc::get_mut(dst_rc).expect("unique surface rc");
+    if !dst.has_alpha && src.has_alpha {
+        for px in dst.pixels.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        dst.has_alpha = true;
+    }
+    let copy_w = (x1 - x0) as usize;
+    let src_x0 = (x0 - i64::from(dx)) as usize;
+    let dst_x0 = x0 as usize;
+    for y in y0..y1 {
+        let sy = (y - i64::from(dy)) as usize;
+        let dy_u = y as usize;
+        let sr = sy * src.stride + src_x0 * 4;
+        let dr = dy_u * dst.stride + dst_x0 * 4;
+        for col in 0..copy_w {
+            let sp = sr + col * 4;
+            let dp = dr + col * 4;
+            dst.pixels[dp] = src.pixels[sp];
+            dst.pixels[dp + 1] = src.pixels[sp + 1];
+            dst.pixels[dp + 2] = src.pixels[sp + 2];
+            dst.pixels[dp + 3] = if src.has_alpha {
+                src.pixels[sp + 3]
+            } else {
+                255
+            };
+        }
+    }
+    dst.mark_dirty();
+    true
 }
 
 /// Native gallery progress helper (`0x450690`): for file-backed textures whose basename

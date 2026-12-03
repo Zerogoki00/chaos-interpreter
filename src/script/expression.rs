@@ -549,7 +549,6 @@ impl<'s, 'v, 'c> Parser<'s, 'v, 'c> {
     }
 
     fn arithmetic(&mut self) -> Result<Value> {
-        let writes_before_left = self.writes.len();
         let mut left = self.atom()?;
         loop {
             // Comparisons recurse on the right. Arithmetic takes one atom and folds left.
@@ -558,11 +557,6 @@ impl<'s, 'v, 'c> Parser<'s, 'v, 'c> {
                 .find(|op| self.eat(op));
             if let Some(op) = comparison {
                 let right = self.comparison_operand(op)?;
-                // Native equality retains an auxiliary operand name even after a numeric update.
-                ensure!(
-                    !matches!(op, b"==" | b"!=") || self.writes.len() == writes_before_left,
-                    "equality with a compound assignment operand is pending"
-                );
                 let answer = match op {
                     b"==" | b"!=" => {
                         let equal = match (&left, &right) {
