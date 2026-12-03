@@ -1,5 +1,7 @@
 use anyhow::Result;
-use nss_emulator::host::{DiskSaveStore, HeadlessHost, Host, HostRequest, WallDateTime};
+use nss_emulator::host::{
+    DiskSaveStore, DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime,
+};
 use nss_emulator::script::vm::{Action, Step, Vm};
 use nss_emulator::script::ScriptContext;
 use nss_emulator::sound::{AudioBackend, SoftwareAudio};
@@ -16,24 +18,32 @@ struct PlayerHost {
     started: Instant,
     audio: Box<dyn AudioBackend>,
     saves: DiskSaveStore,
+    display_profile: DisplayProfile,
     requests: Rc<RefCell<Vec<HostRequest>>>,
 }
 
 impl PlayerHost {
     #[cfg(test)]
     fn new(save_dir: PathBuf, requests: Rc<RefCell<Vec<HostRequest>>>) -> Self {
-        Self::with_audio(save_dir, requests, Box::new(SoftwareAudio::new()))
+        Self::with_audio_and_profile(
+            save_dir,
+            requests,
+            Box::new(SoftwareAudio::new()),
+            DisplayProfile::default(),
+        )
     }
 
-    fn with_audio(
+    fn with_audio_and_profile(
         save_dir: PathBuf,
         requests: Rc<RefCell<Vec<HostRequest>>>,
         audio: Box<dyn AudioBackend>,
+        display_profile: DisplayProfile,
     ) -> Self {
         Self {
             started: Instant::now(),
             audio,
             saves: DiskSaveStore::new(save_dir),
+            display_profile,
             requests,
         }
     }
@@ -41,7 +51,7 @@ impl PlayerHost {
 
 impl Host for PlayerHost {
     fn wall_datetime(&self) -> WallDateTime {
-        WallDateTime::from_unix_secs(self.unix_time_secs())
+        WallDateTime::now_local()
     }
 
     fn unix_time_secs(&self) -> i64 {
@@ -52,6 +62,10 @@ impl Host for PlayerHost {
 
     fn milli_time_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+
+    fn display_profile(&self) -> DisplayProfile {
+        self.display_profile
     }
 
     fn audio(&self) -> &dyn AudioBackend {
@@ -86,17 +100,63 @@ impl Host for PlayerHost {
         self.saves.read_common()
     }
 
+    fn read_user_file(&self, path: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.saves.read_user_file(path, &self.save_path())
+    }
+
+    fn write_user_file(&mut self, path: &[u8], bytes: &[u8]) -> Result<()> {
+        self.saves.write_user_file(path, &self.save_path(), bytes)
+    }
+
+    fn supports_user_files(&self) -> bool {
+        true
+    }
+
     fn on_request(&mut self, request: HostRequest) {
         self.requests.borrow_mut().push(request);
     }
+}
+
+fn validate_external_url(target: &[u8]) -> Option<&str> {
+    let url = std::str::from_utf8(target).ok()?.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    if url
+        .bytes()
+        .any(|b| b <= 0x1F || b == 0x7F || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(url)
 }
 
 trait WindowControl {
     fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()>;
     fn set_cursor_visible(&mut self, visible: bool) -> Result<()>;
     fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()>;
+    fn open_external(&mut self, _url: &str) -> Result<()> {
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     fn warp_pointer(&mut self, point: (i32, i32)) -> Result<()>;
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_reaped_child(
+    command: &mut std::process::Command,
+) -> Option<std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>> {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    std::thread::Builder::new()
+        .name("xdg-open-reaper".into())
+        .spawn(move || child.wait())
+        .ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -111,6 +171,13 @@ impl WindowControl for nss_emulator::window::GameWindow {
 
     fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
         Self::set_video_aspect_mode(self, mode)
+    }
+
+    fn open_external(&mut self, url: &str) -> Result<()> {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        let _ = spawn_reaped_child(&mut command);
+        Ok(())
     }
 
     fn warp_pointer(&mut self, point: (i32, i32)) -> Result<()> {
@@ -151,9 +218,16 @@ fn handle_host_requests(
                     win.set_video_aspect_mode(mode)?;
                 }
             }
+            HostRequest::OpenExternal(target) => {
+                if let (Some(url), Some(win)) =
+                    (validate_external_url(&target), window.as_deref_mut())
+                {
+                    win.open_external(url)?;
+                }
+            }
             HostRequest::Exit => action = HostAction::Exit,
             HostRequest::Reset if action != HostAction::Exit => action = HostAction::Reset,
-            HostRequest::Reset | HostRequest::OpenExternal(_) => {}
+            HostRequest::Reset => {}
         }
     }
     Ok(action)
@@ -218,15 +292,26 @@ fn deliver_frame_input(
     use nss_emulator::window::{InputEvent, WindowKey};
 
     if events.contains(&InputEvent::Quit) {
+        let _ = vm.save_common();
         return Ok(false);
     }
     vm.advance_to(elapsed_ms)?;
     budget -= execute_ready(vm, budget, trace)?;
     for &event in events {
         match event {
-            InputEvent::Quit => return Ok(false),
+            InputEvent::Quit => {
+                let _ = vm.save_common();
+                return Ok(false);
+            }
+            InputEvent::CloseRequested => {
+                if !vm.close_requested()? {
+                    let _ = vm.save_common();
+                    return Ok(false);
+                }
+            }
             InputEvent::PointerMoved(point) => vm.pointer(point),
             InputEvent::PointerPressed(point) => vm.click(point),
+            InputEvent::RightClick => vm.right_click()?,
             InputEvent::KeyPressed(key) => match key {
                 WindowKey::Up | WindowKey::Down | WindowKey::Left | WindowKey::Right => {
                     let direction: &[u8] = match key {
@@ -285,13 +370,13 @@ type AudioOpener = Box<dyn FnMut() -> (Box<dyn AudioBackend>, Option<String>)>;
 #[cfg(target_os = "linux")]
 struct PlayerSession<'a> {
     context: &'a ScriptContext,
-    vfs: Arc<Vfs>,
     save_dir: PathBuf,
+    display_profile: DisplayProfile,
     trace: bool,
     open_audio: AudioOpener,
     audio_driver: Option<String>,
     requests: Rc<RefCell<Vec<HostRequest>>>,
-    vm: Option<Vm>,
+    vm: Vm,
     last_elapsed_ms: u64,
 }
 
@@ -309,6 +394,7 @@ impl<'a> PlayerSession<'a> {
             context,
             vfs,
             save_dir,
+            DisplayProfile::default(),
             trace,
             Box::new(|| open_player_audio(false)),
             window,
@@ -319,6 +405,7 @@ impl<'a> PlayerSession<'a> {
         context: &'a ScriptContext,
         vfs: Arc<Vfs>,
         save_dir: PathBuf,
+        max_texture_size: u32,
         trace: bool,
         window: &mut dyn WindowControl,
     ) -> Result<Self> {
@@ -326,6 +413,10 @@ impl<'a> PlayerSession<'a> {
             context,
             vfs,
             save_dir,
+            DisplayProfile {
+                direct3d_hal: true,
+                max_texture_size,
+            },
             trace,
             Box::new(|| open_player_audio(true)),
             window,
@@ -336,6 +427,7 @@ impl<'a> PlayerSession<'a> {
         context: &'a ScriptContext,
         vfs: Arc<Vfs>,
         save_dir: PathBuf,
+        display_profile: DisplayProfile,
         trace: bool,
         mut open_audio: AudioOpener,
         window: &mut dyn WindowControl,
@@ -345,10 +437,11 @@ impl<'a> PlayerSession<'a> {
         let mut vm = Vm::with_host(
             context,
             Arc::clone(&vfs),
-            Box::new(PlayerHost::with_audio(
+            Box::new(PlayerHost::with_audio_and_profile(
                 save_dir.clone(),
                 Rc::clone(&requests),
                 audio,
+                display_profile,
             )),
         );
         if let Err(err) = vm.load_common() {
@@ -357,23 +450,23 @@ impl<'a> PlayerSession<'a> {
         handle_host_requests(&requests, Some(window), trace)?;
         Ok(Self {
             context,
-            vfs,
             save_dir,
+            display_profile,
             trace,
             open_audio,
             audio_driver,
             requests,
-            vm: Some(vm),
+            vm,
             last_elapsed_ms: 0,
         })
     }
 
     fn vm(&self) -> &Vm {
-        self.vm.as_ref().expect("active player VM")
+        &self.vm
     }
 
     fn vm_mut(&mut self) -> &mut Vm {
-        self.vm.as_mut().expect("active player VM")
+        &mut self.vm
     }
 
     fn reset(&mut self, window: &mut dyn WindowControl) -> Result<()> {
@@ -381,24 +474,26 @@ impl<'a> PlayerSession<'a> {
             let sys = self.vm().system();
             (sys.window_full, sys.show_cursor, sys.video_aspect_fixed)
         };
-        // Drop the previous VM (and its live `SdlAudio` stream) before opening a replacement
-        // audio stream so two audio devices are never open concurrently.
-        drop(self.vm.take());
-        let (audio, audio_driver) = (self.open_audio)();
-        self.audio_driver = audio_driver;
-        let mut vm = Vm::with_host(
-            self.context,
-            Arc::clone(&self.vfs),
-            Box::new(PlayerHost::with_audio(
-                self.save_dir.clone(),
-                Rc::clone(&self.requests),
+        let save_dir = self.save_dir.clone();
+        let requests = Rc::clone(&self.requests);
+        let display_profile = self.display_profile;
+        let mut next_driver = None;
+        let open_audio = &mut self.open_audio;
+        let context = self.context;
+        // Drop the previous `Host` (and its live `SdlAudio` stream) before opening a replacement
+        // audio stream, while preserving `$` scenario variables (such as `$Logo = 1`) and the
+        // cached `FontEngine` across `Reset()`.
+        self.vm.restart_with_host(context, || {
+            let (audio, driver) = open_audio();
+            next_driver = driver;
+            Box::new(PlayerHost::with_audio_and_profile(
+                save_dir,
+                requests,
                 audio,
-            )),
-        );
-        if let Err(err) = vm.load_common() {
-            eprintln!("warning: failed to load common variables: {err:#}");
-        }
-        self.vm = Some(vm);
+                display_profile,
+            ))
+        })?;
+        self.audio_driver = next_driver;
         // Drop queued startup requests and apply exact window diffs against pre-Reset state.
         self.requests.borrow_mut().clear();
         let next = self.vm().system();
@@ -460,7 +555,14 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bo
         gpu.device_name(),
         window.device_name()
     );
-    let mut session = PlayerSession::with_live_audio(context, vfs, save_dir, trace, &mut window)?;
+    let mut session = PlayerSession::with_live_audio(
+        context,
+        vfs,
+        save_dir,
+        gpu.max_texture_size(),
+        trace,
+        &mut window,
+    )?;
     if let Some(driver) = &session.audio_driver {
         println!(
             "Audio output via SDL3 ({driver}) at {} Hz stereo.",
@@ -473,6 +575,7 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bo
         let elapsed_ms = input.elapsed.as_millis() as u64;
         match session.step_frame(elapsed_ms, &input.events, &mut window)? {
             FrameStatus::Exit => {
+                let _ = session.vm_mut().save_common();
                 if session.vm().position().is_none() {
                     println!("NSS execution complete.");
                 }
@@ -483,7 +586,7 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bo
         }
         let layers = session
             .vm()
-            .scene()
+            .active_scene()
             .expect("game VM owns its scene")
             .layers();
         window.present(gpu.compose(FRAME_CLEAR, &layers)?)?;
@@ -936,6 +1039,7 @@ chapter main {
                 name: GuestBytes(b"#SYSTEM_window_full".to_vec()),
                 value: SavedValue::Number(1.0),
             }],
+            read_text: Vec::new(),
         };
         store.write_common(&seeded.to_json_bytes()?)?;
 
@@ -1061,6 +1165,7 @@ chapter main {
             &ctx,
             Arc::clone(&vfs),
             save_dir.path().to_path_buf(),
+            DisplayProfile::default(),
             false,
             Box::new(move || {
                 let prev = active_open.fetch_add(1, Ordering::SeqCst);
@@ -1089,5 +1194,138 @@ chapter main {
         drop(session);
         assert_eq!(active.load(Ordering::SeqCst), 0);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn player_host_user_files_open_external_close_requested_right_click_and_reset_preserves_logo(
+    ) -> Result<()> {
+        use nss_emulator::window::InputEvent;
+
+        #[derive(Default)]
+        struct CaptureWindow {
+            opened_urls: Vec<String>,
+        }
+        impl WindowControl for CaptureWindow {
+            fn set_fullscreen(&mut self, _fullscreen: bool) -> Result<()> {
+                Ok(())
+            }
+            fn set_cursor_visible(&mut self, _visible: bool) -> Result<()> {
+                Ok(())
+            }
+            fn set_video_aspect_mode(&mut self, _mode: i32) -> Result<()> {
+                Ok(())
+            }
+            fn open_external(&mut self, url: &str) -> Result<()> {
+                self.opened_urls.push(url.to_string());
+                Ok(())
+            }
+            fn warp_pointer(&mut self, _point: (i32, i32)) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. PlayerHost user files, custom DisplayProfile, and OpenExternal validation.
+        let save_dir = tempdir()?;
+        let queue = Rc::new(RefCell::new(Vec::new()));
+        let mut host = PlayerHost::with_audio_and_profile(
+            save_dir.path().to_path_buf(),
+            Rc::clone(&queue),
+            Box::new(SoftwareAudio::new()),
+            DisplayProfile {
+                direct3d_hal: true,
+                max_texture_size: 4096,
+            },
+        );
+        assert_eq!(host.display_profile().max_texture_size, 4096);
+        assert_eq!(host.display_profile().clamped_max_texture_size(), 2048);
+        host.write_user_file(b"save/0001/thum.npf", b"NPSI_TEST")?;
+        assert_eq!(
+            host.read_user_file(b"save/0001/thum.npf")?,
+            Some(b"NPSI_TEST".to_vec())
+        );
+
+        let mut win = CaptureWindow::default();
+        host.on_request(HostRequest::OpenExternal(
+            b"https://example.com/ok".to_vec(),
+        ));
+        host.on_request(HostRequest::OpenExternal(b"file:///etc/passwd".to_vec()));
+        host.on_request(HostRequest::OpenExternal(b"http://bad\nurl".to_vec()));
+        host.on_request(HostRequest::OpenExternal(b"http://bad url".to_vec()));
+        assert_eq!(
+            handle_host_requests(&queue, Some(&mut win), false)?,
+            HostAction::Continue
+        );
+        assert_eq!(win.opened_urls, vec!["https://example.com/ok"]);
+
+        // 2. CloseRequested triggers `sys_close` overlay if configured, or flushes common & exits if not;
+        //    RightClick cancels skip or opens `sys_menu`; Reset preserves `$Logo = 1`!
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("sys_close.nss"),
+            b"\nchapter main {\n    $close_ran = 1;\n    Exit();\n}\n",
+        )?;
+        fs::write(
+            dir.path().join("main.nss"),
+            br#"
+chapter main {
+    if ($Logo == 0) {
+        $Logo = 1;
+        #common_marker = 7;
+        Reset();
+    }
+    $SYSTEM_script_close = "sys_close.nss";
+    WaitKey();
+}
+"#,
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+        let mut session = PlayerSession::new(
+            &ctx,
+            Arc::clone(&vfs),
+            save_dir.path().to_path_buf(),
+            false,
+            &mut win,
+        )?;
+        // First run sets `$Logo = 1` and executes `Reset()`.
+        assert_eq!(session.step_frame(0, &[], &mut win)?, FrameStatus::Reset);
+        // After Reset(), `$Logo` is preserved as `1` (native `0x4546D0` -> `0x451070`)!
+        assert_eq!(
+            session.vm().variables.get(b"$Logo"),
+            Some(&Value::Number(1.0))
+        );
+        assert_eq!(
+            session.vm().variables.get(b"#common_marker"),
+            Some(&Value::Number(7.0))
+        );
+        // Re-runs main, skips `if ($Logo == 0)`, sets `$SYSTEM_script_close`, parks at `WaitKey()`.
+        assert_eq!(session.step_frame(16, &[], &mut win)?, FrameStatus::Present);
+        // CloseRequested launches `sys_close.nss` overlay which sets `$close_ran = 1` and calls `Exit()`.
+        assert_eq!(
+            session.step_frame(32, &[InputEvent::CloseRequested], &mut win)?,
+            FrameStatus::Exit
+        );
+        assert_eq!(
+            session.vm().variables.get(b"$close_ran"),
+            Some(&Value::Number(1.0))
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_reaped_child_reaps_exited_process_and_handles_missing_binary() {
+        let mut ok_cmd = std::process::Command::new("sh");
+        ok_cmd.arg("-c").arg("exit 0");
+        let handle = spawn_reaped_child(&mut ok_cmd).expect("sh should spawn");
+        let status = handle
+            .join()
+            .expect("reaper thread should not panic")
+            .expect("child.wait should succeed");
+        assert!(status.success());
+
+        let mut missing_cmd = std::process::Command::new("/nonexistent-nss-open-external-binary");
+        assert!(spawn_reaped_child(&mut missing_cmd).is_none());
     }
 }

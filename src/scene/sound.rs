@@ -6,6 +6,7 @@ use std::ops::Deref;
 
 pub struct Sound {
     pub(crate) node: Node,
+    pub(crate) sound_id: SoundId,
     pub category: Category,
     pub guest_path: Vec<u8>,
     pub asset: Option<Asset>,
@@ -19,6 +20,8 @@ pub struct Sound {
     /// Native `[sound + 0x140]`: set by `Request(..., CompulsorySuspend)` and cleared by
     /// `Request(..., EntrustSuspend)`.
     pub compulsory_suspend: bool,
+    /// Native state `20` (`0x43A640` / `0x43A720`): paused because an overlay menu opened.
+    pub(crate) menu_suspended: bool,
     /// Stream cursor position (ms) restored from a save snapshot and applied during `sync_all_audio`.
     pub(crate) restored_position_ms: u64,
     pub(crate) volume_action: Option<Tween<1>>,
@@ -28,7 +31,7 @@ pub struct Sound {
 
 impl Sound {
     pub fn sound_id(&self) -> SoundId {
-        SoundId(self.node.id.0)
+        self.sound_id
     }
 
     /// Native `0x43A6CB`: BGM keeps playing in overlay menus unless marked `CompulsorySuspend`;

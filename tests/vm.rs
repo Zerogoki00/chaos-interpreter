@@ -152,13 +152,9 @@ fn unsupported_compound_expressions_park_without_partial_writes() -> Result<()> 
             "if (($n+=1)+\"text\") { $wrong=1; }",
             "numeric operand required",
         ),
-        ("$text+=3", "text += is pending"),
         ("$n+=.5", "require a leading digit"),
-        ("$n+=++$x", "multiple unary prefixes"),
-        ("$n+=--$x", "multiple unary prefixes"),
         ("$out=($n+=1)+($n+=!!1)", "multiple unary prefixes"),
         ("$n+=+-2", "multiple unary prefixes"),
-        ("$n+=$x++", "postfix increment"),
         ("$n+=(true)", "nonterminal boolean"),
         ("$n+=true*2", "nonterminal boolean"),
         (
@@ -173,7 +169,6 @@ fn unsupported_compound_expressions_park_without_partial_writes() -> Result<()> 
             "$r=($n==($n+=2))",
             "equality with a compound assignment operand",
         ),
-        ("$n-=1", "unsupported assignment"),
     ] {
         let script = format!("\nchapter main {{\n{statement};\n}}\n");
         let ctx = context(script.as_bytes())?;
@@ -290,20 +285,25 @@ fn clear_score_releases_variable_slots_and_preserves_the_random_stream() -> Resu
     let vfs = Vfs::mount(root.path())?;
     let mut vm = Vm::with_vfs(&ctx, vfs);
     vm.variables.set_random_seed(1);
+    let common_remaining = 2048 - vm.variables.common_entries().len();
     for i in 0..2048 {
-        for prefix in ['$', '#'] {
-            vm.variables
-                .set(format!("{prefix}slot{i}").as_bytes(), Value::Number(9.0))?;
-        }
+        vm.variables
+            .set(format!("$slot{i}").as_bytes(), Value::Number(9.0))?;
+    }
+    for i in 0..common_remaining {
+        vm.variables
+            .set(format!("#slot{i}").as_bytes(), Value::Number(9.0))?;
     }
     run_to_end(&mut vm)?;
     assert_eq!(vm.variables.get(b"#fresh"), Some(&Value::Number(0.0)));
     assert_eq!(vm.variables.get(b"$fresh"), Some(&Value::Number(67.0)));
     for i in 0..2048 {
-        for prefix in ['$', '#'] {
-            let name = format!("{prefix}slot{i}");
-            assert!(vm.variables.get(name.as_bytes()).is_none(), "{name}");
-        }
+        let name = format!("$slot{i}");
+        assert!(vm.variables.get(name.as_bytes()).is_none(), "{name}");
+    }
+    for i in 0..common_remaining {
+        let name = format!("#slot{i}");
+        assert!(vm.variables.get(name.as_bytes()).is_none(), "{name}");
     }
     Ok(())
 }
@@ -792,7 +792,7 @@ fn pending_texture_sources_park_before_replacing_an_object() -> Result<()> {
     for (source, reason) in [
         ("png", "reading PNG header"),
         ("bmp", "BMP texture decoding is pending"),
-        ("npsi", "NPSI texture decoding is pending"),
+        ("npsi", "reading NPSI header"),
         ("truncated", "reading JPEG header"),
     ] {
         let script = format!("\nchapter main {{\n CreateColor(\"logo\", 10, 2, 3, 8, 1, BLACK);\n CreateTexture(\"logo\", 1, 4, 5, \"{source}\");\n $done=1;\n}}\n");
@@ -1625,7 +1625,7 @@ chapter main {
             case a: { $run = 0; }
             case b: { $b = 1; }
             if (!$run) { $exited_trailing = 1; break; }
-            $unreached_in_select = 1;
+            $trailing_passes += 1;
         }
         $after_select = 1;
     }
@@ -1635,6 +1635,12 @@ chapter main {
     )?;
     let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
     run_to_end(&mut vm)?;
+    assert!(vm.waiting_for_choice());
+    // Native `0x464FE0` executes the select body once on first entry before looping at `}` to block.
+    assert_eq!(
+        vm.variables.get(b"$trailing_passes"),
+        Some(&Value::Number(1.0))
+    );
     vm.click(Some((2, 2)));
     run_to_end(&mut vm)?;
     assert_eq!(vm.variables.get(b"$b"), None);
@@ -1642,7 +1648,11 @@ chapter main {
         vm.variables.get(b"$exited_trailing"),
         Some(&Value::Number(1.0))
     );
-    assert_eq!(vm.variables.get(b"$unreached_in_select"), None);
+    // Second pass after `case a` took `break` before reaching `$trailing_passes += 1` or `$after_select`.
+    assert_eq!(
+        vm.variables.get(b"$trailing_passes"),
+        Some(&Value::Number(1.0))
+    );
     assert_eq!(vm.variables.get(b"$after_select"), None);
     assert_eq!(vm.variables.get(b"$after_while"), Some(&Value::Number(1.0)));
 
@@ -1663,7 +1673,7 @@ chapter main {
             $after_inner = 1;
         }
         case b: { $b = 1; }
-        if (1) { $trailing_in_select = 1; break; }
+        if ($after_inner) { $trailing_in_select = 1; break; }
     }
     $after_select = 1;
 }
@@ -1685,9 +1695,9 @@ chapter main {
         Some(&Value::Number(1.0))
     );
 
-    // 4. break directly inside select (before matching a case) exits select while keeping
-    //    an outer while intact, works in a standalone select, and break inside a while nested
-    //    inside select before a case breaks only that inner while.
+    // 4. Native `0x464FE0`: pre-case statements run immediately on first entry into `select`,
+    //    so `if ($cancel) { break; }` exits select immediately without blocking while keeping
+    //    an outer while intact, and a pre-case `while` break exits only that inner while.
     let ctx = context(
         br#"
 chapter main {
@@ -1720,22 +1730,19 @@ chapter main {
     )?;
     let mut vm = Vm::with_vfs(&ctx, vfs);
     run_to_end(&mut vm)?;
-    vm.click(Some((2, 2)));
-    run_to_end(&mut vm)?;
+    // First two selects exited immediately via pre-case `break`; third select ran its pre-case
+    // while loop to `$k == 2` and then parked at `}` waiting for choice `a`.
     assert!(vm.waiting_for_choice());
-    vm.click(Some((2, 2)));
-    run_to_end(&mut vm)?;
-    assert!(vm.waiting_for_choice());
-    vm.click(Some((2, 2)));
-    run_to_end(&mut vm)?;
     assert_eq!(vm.variables.get(b"$cancelled"), Some(&Value::Number(1.0)));
-    assert_eq!(vm.variables.get(b"$a"), None);
     assert_eq!(
         vm.variables.get(b"$after_select"),
         Some(&Value::Number(1.0))
     );
-    assert_eq!(vm.variables.get(b"$a2"), None);
     assert_eq!(vm.variables.get(b"$k"), Some(&Value::Number(2.0)));
+    vm.click(Some((2, 2)));
+    run_to_end(&mut vm)?;
+    assert_eq!(vm.variables.get(b"$a"), None);
+    assert_eq!(vm.variables.get(b"$a2"), None);
     assert_eq!(vm.variables.get(b"$a3"), Some(&Value::Number(1.0)));
     assert_eq!(vm.variables.get(b"$done"), Some(&Value::Number(1.0)));
     Ok(())
@@ -2640,7 +2647,8 @@ chapter main {
             requests: Rc::clone(&full_requests),
         }),
     );
-    for i in 0..2048 {
+    let remaining = 2048 - full_vm.variables.common_entries().len();
+    for i in 0..remaining {
         full_vm
             .variables
             .set(format!("#fill{i}").as_bytes(), Value::Number(0.0))?;
@@ -4043,8 +4051,11 @@ function W2() { Wait(100); }
             name: GuestBytes(b"#nan".to_vec()),
             value: SavedValue::Number(f64::INFINITY),
         }],
+        read_text: Vec::new(),
     };
-    assert!(bad_common.restore(&mut vm.variables).is_err());
+    assert!(bad_common
+        .restore(&mut vm.variables, &mut vm.read_text)
+        .is_err());
 
     let dup_common = CommonSnapshot {
         schema_version: SCHEMA_VERSION,
@@ -4058,8 +4069,11 @@ function W2() { Wait(100); }
                 value: SavedValue::Number(2.0),
             },
         ],
+        read_text: Vec::new(),
     };
-    assert!(dup_common.restore(&mut vm.variables).is_err());
+    assert!(dup_common
+        .restore(&mut vm.variables, &mut vm.read_text)
+        .is_err());
     Ok(())
 }
 
@@ -4124,7 +4138,8 @@ chapter main {
 "#,
     )?;
     let mut full_vm = Vm::with_vfs(&full_ctx, vfs);
-    for i in 0..2048 {
+    let remaining = 2048 - full_vm.variables.common_entries().len();
+    for i in 0..remaining {
         full_vm
             .variables
             .set(format!("#slot{i}").as_bytes(), Value::Number(0.0))?;

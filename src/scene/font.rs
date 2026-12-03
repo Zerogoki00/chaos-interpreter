@@ -1,5 +1,5 @@
 use super::color::read_color;
-use super::{exact_target, integer_token, Kind, Object, Scene, SceneScope};
+use super::{integer_token, Kind, Object, Scene, SceneScope};
 use crate::sound::AudioBackend;
 use crate::vfs::guest_char_width;
 use anyhow::{ensure, Context, Result};
@@ -69,11 +69,11 @@ impl Scene {
         if args.name.is_empty() || args.fill.is_empty() || args.outline.is_empty() {
             return Ok(());
         }
-        exact_target(&args.name)?;
-        ensure!(
-            !args.name.starts_with(b"@"),
-            "creating a font by alias is pending"
-        );
+        let Some((target_manager, canonical_name)) =
+            self.resolve_creation_target(scope.manager, &args.name)?
+        else {
+            return Ok(());
+        };
         let face = args
             .face
             .as_deref()
@@ -84,7 +84,7 @@ impl Scene {
         );
         let (fill_rgb, _) = read_color(&args.fill, false)?;
         let (outline_rgb, _) = read_color(&args.outline, false)?;
-        if !self.can_create(scope.manager, &args.name) {
+        if !self.can_create(target_manager, &canonical_name) {
             return Ok(());
         }
 
@@ -105,8 +105,8 @@ impl Scene {
             bytes = rest;
         }
         self.insert_object(
-            scope.manager,
-            &args.name,
+            target_manager,
+            &canonical_name,
             Kind::Font,
             0,
             0,

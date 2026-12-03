@@ -6,8 +6,8 @@ use super::effects::{
 use super::input::STATES;
 use super::node::join;
 use super::{
-    decimal, exact_target, integer_token, sprite_position, Ease, Kind, Node, Object, ProcessEvent,
-    Scene, SceneScope, TextureSource, Tween,
+    decimal, integer_token, sprite_position, Ease, Kind, Node, Object, ProcessEvent, Scene,
+    SceneScope, TextureSource, Tween, UserFileReader,
 };
 use crate::image::ImageSurface;
 use crate::render::Rect;
@@ -50,11 +50,12 @@ impl Scene {
         scope: SceneScope<'_>,
         name: &[u8],
         source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
         audio: &mut dyn AudioBackend,
     ) -> Result<Option<Vec<u8>>> {
         // Native LoadImage (0x40A8C0) loads via 0x4523C0 only, not named images,
         // and records gallery progress via 0x450690.
-        let Some((image, gallery)) = self.file_image(source, true)? else {
+        let Some((image, gallery)) = self.file_image(source, true, user_reader)? else {
             return Ok(None);
         };
         let Some((target_manager, canonical_name)) =
@@ -89,7 +90,7 @@ impl Scene {
         args: &[Vec<u8>],
         audio: &mut dyn AudioBackend,
     ) -> Result<()> {
-        self.execute_command_with_vars(scope, command, args, &|_| None, audio)
+        self.execute_command_with_vars(scope, command, args, &|_| None, None, audio)
     }
 
     pub(crate) fn execute_command_with_vars(
@@ -98,6 +99,7 @@ impl Scene {
         command: &[u8],
         args: &[Vec<u8>],
         resolve_var: &dyn Fn(&[u8]) -> Option<f64>,
+        user_reader: Option<UserFileReader<'_>>,
         audio: &mut dyn AudioBackend,
     ) -> Result<()> {
         let arg = |i: usize| {
@@ -124,7 +126,7 @@ impl Scene {
                 )?;
             }
             b"LoadImage" => {
-                self.load_image(scope, name, arg(1)?, audio)?;
+                self.load_image(scope, name, arg(1)?, user_reader, audio)?;
             }
             b"LoadColor" => {
                 self.load_color(scope, name, arg(1)?, arg(2)?, arg(3)?, audio)?;
@@ -138,6 +140,7 @@ impl Scene {
                     arg(3)?,
                     arg(4)?,
                     arg(5)?,
+                    user_reader,
                     audio,
                 )?;
             }
@@ -153,12 +156,13 @@ impl Scene {
                     arg(6)?,
                     arg(7)?,
                     arg(8)?,
+                    user_reader,
                     audio,
                 )?;
             }
             b"CreateMask" => {
                 let source = arg(4)?;
-                let Some(image) = self.mask_image_source(scope, source)? else {
+                let Some(image) = self.mask_image_source(scope, source, user_reader)? else {
                     return Ok(());
                 };
                 let Some((target_manager, canonical_name)) =
@@ -202,11 +206,15 @@ impl Scene {
                 }
             }
             b"CreateName" => {
-                exact_target(name)?;
-                if self.can_create(scope.manager, name) {
+                let Some((target_manager, canonical_name)) =
+                    self.resolve_creation_target(scope.manager, name)?
+                else {
+                    return Ok(());
+                };
+                if self.can_create(target_manager, &canonical_name) {
                     self.insert_object(
-                        scope.manager,
-                        name,
+                        target_manager,
+                        &canonical_name,
                         Kind::Group,
                         0,
                         0,
@@ -222,11 +230,15 @@ impl Scene {
                 }
             }
             b"CreateChoice" => {
-                exact_target(name)?;
-                if self.can_create(scope.manager, name) {
+                let Some((target_manager, canonical_name)) =
+                    self.resolve_creation_target(scope.manager, name)?
+                else {
+                    return Ok(());
+                };
+                if self.can_create(target_manager, &canonical_name) {
                     self.insert_object(
-                        scope.manager,
-                        name,
+                        target_manager,
+                        &canonical_name,
                         Kind::Choice,
                         0,
                         0,
@@ -242,8 +254,8 @@ impl Scene {
                     );
                     for state in STATES {
                         self.insert_object(
-                            scope.manager,
-                            &join(name, state),
+                            target_manager,
+                            &join(&canonical_name, state),
                             Kind::Group,
                             0,
                             0,
@@ -258,12 +270,16 @@ impl Scene {
                 }
             }
             b"CreateProcess" => {
-                exact_target(name)?;
+                let Some((target_manager, canonical_name)) =
+                    self.resolve_creation_target(scope.manager, name)?
+                else {
+                    return Ok(());
+                };
                 let function = arg(4)?;
-                if !function.is_empty() && self.can_create(scope.manager, name) {
+                if !function.is_empty() && self.can_create(target_manager, &canonical_name) {
                     let id = self.insert_object(
-                        scope.manager,
-                        name,
+                        target_manager,
+                        &canonical_name,
                         Kind::Process,
                         decimal(arg(1)?),
                         decimal(arg(2)?),
@@ -277,15 +293,15 @@ impl Scene {
                     );
                     self.events.push(ProcessEvent::Create {
                         id,
-                        manager: scope.manager,
-                        object: name.into(),
+                        manager: target_manager,
+                        object: canonical_name,
                         function: function.into(),
                     });
                 }
             }
             b"CreateCube" => {
                 let faces = [arg(2)?, arg(3)?, arg(4)?, arg(5)?, arg(6)?, arg(7)?];
-                self.create_cube(scope, name, decimal(arg(1)?), faces, audio)?;
+                self.create_cube(scope, name, decimal(arg(1)?), faces, user_reader, audio)?;
             }
             b"CreateCamera" => {
                 self.create_camera(scope, name, arg(1)?, arg(2)?, arg(3)?, audio)?;
@@ -411,7 +427,7 @@ impl Scene {
                 self.set_chip(scope, name, arg(1)?, arg(2)?, arg(3)?, arg(4)?);
             }
             b"SetImage" => {
-                self.set_image(scope, name, arg(1)?)?;
+                self.set_image(scope, name, arg(1)?, user_reader)?;
             }
             b"DrawEffect" => {
                 self.draw_effect(
@@ -445,6 +461,7 @@ impl Scene {
                     }
                     return Ok(());
                 }
+                let action_now = self.action_now;
                 if source == b"SCREEN" {
                     // Native `0x440440` clears each target's prior transition before taking its own SCREEN capture.
                     for id in ids {
@@ -452,9 +469,9 @@ impl Scene {
                         let surface = ImageSurface::capture_screen(&self.layers())?;
                         let first = from * 255 / 1000;
                         let last = to * 255 / 1000;
-                        let movement = Tween::timed(self.now, duration, [first], [last], ease);
+                        let movement = Tween::timed(action_now, duration, [first], [last], ease);
                         if let Some(time) = movement
-                            .or_else(|| (to < 1000).then(|| Tween::finished(self.now, [last])))
+                            .or_else(|| (to < 1000).then(|| Tween::finished(action_now, [last])))
                         {
                             self.transitions.insert(
                                 id,
@@ -473,16 +490,16 @@ impl Scene {
                     return Ok(());
                 }
                 // Native DrawTransition callback (0x440440) loads via 0x46F980 only (no named images).
-                let Some((image, _)) = self.file_image(source, false)? else {
+                let Some((image, _)) = self.file_image(source, false, user_reader)? else {
                     return Ok(());
                 };
                 for id in ids {
                     self.transitions.remove(&id);
                     let first = from * 255 / 1000;
                     let last = to * 255 / 1000;
-                    let movement = Tween::timed(self.now, duration, [first], [last], ease);
-                    if let Some(time) =
-                        movement.or_else(|| (to < 1000).then(|| Tween::finished(self.now, [last])))
+                    let movement = Tween::timed(action_now, duration, [first], [last], ease);
+                    if let Some(time) = movement
+                        .or_else(|| (to < 1000).then(|| Tween::finished(action_now, [last])))
                     {
                         self.transitions.insert(
                             id,
@@ -527,8 +544,9 @@ impl Scene {
         resolve_var: &dyn Fn(&[u8]) -> Option<f64>,
     ) {
         let ease = Ease::parse(ease_tok);
-        let now = self.now;
+        let now = self.action_now;
         let ids = self.selected_recursive(scope.manager, target);
+        let mut dirty_cameras = Vec::new();
         for id in ids {
             let parent_inherits = self
                 .node(id)
@@ -567,8 +585,14 @@ impl Scene {
             if tween.is_none() {
                 [node.x, node.y, node.z] = to;
             }
+            node.invalidate_spans();
+            if node.kind == Kind::Camera {
+                dirty_cameras.push(id);
+            }
         }
-        self.refresh_spans();
+        for cam in dirty_cameras {
+            self.invalidate_subtree_spans(cam);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -583,7 +607,7 @@ impl Scene {
         resolve_var: &dyn Fn(&[u8]) -> Option<f64>,
     ) {
         let ease = Ease::parse(ease_tok);
-        let now = self.now;
+        let now = self.action_now;
         let ids = self.selected_recursive(scope.manager, target);
         for id in ids {
             let Some(node) = self.node_mut(id) else {
@@ -605,8 +629,8 @@ impl Scene {
             if tween.is_none() {
                 node.zoom = to;
             }
+            node.invalidate_spans();
         }
-        self.refresh_spans();
     }
 
     /// `Rotate(target, ms, angleX, angleY, angleZ, ease)` (`0x43FC50`).
@@ -620,8 +644,9 @@ impl Scene {
         resolve_var: &dyn Fn(&[u8]) -> Option<f64>,
     ) {
         let ease = Ease::parse(ease_tok);
-        let now = self.now;
+        let now = self.action_now;
         let ids = self.selected_recursive(scope.manager, target);
+        let mut dirty_cameras = Vec::new();
         for id in ids {
             let Some(node) = self.node_mut(id) else {
                 continue;
@@ -646,8 +671,14 @@ impl Scene {
                 node.rot_int = to;
                 node.rotation = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
             }
+            node.invalidate_spans();
+            if node.kind == Kind::Camera {
+                dirty_cameras.push(id);
+            }
         }
-        self.refresh_spans();
+        for cam in dirty_cameras {
+            self.invalidate_subtree_spans(cam);
+        }
     }
 
     /// `Shake(target, ms, x1, y1, x2, y2, period, ease)` (`0x4373C0` → `0x4401E0`).
@@ -665,7 +696,7 @@ impl Scene {
         ease_tok: &[u8],
     ) {
         let ease = Ease::parse(ease_tok);
-        let now = self.now;
+        let now = self.action_now;
         let ids = self.selected_recursive(scope.manager, target);
         if !(0..=1000).contains(&period) {
             return;
@@ -673,9 +704,9 @@ impl Scene {
         for id in ids {
             if let Some(node) = self.node_mut(id) {
                 node.shake = ShakeState::new(now, duration, x1, y1, x2, y2, period, ease);
+                node.invalidate_spans();
             }
         }
-        self.refresh_spans();
     }
 
     /// `BezierMove(target, ms, points, ease)` (`0x40C540` → `0x43E740`).
@@ -692,7 +723,7 @@ impl Scene {
             return;
         };
         let ease = Ease::parse(ease_tok);
-        let now = self.now;
+        let now = self.action_now;
         let ids = self.selected_recursive(scope.manager, target);
         for id in ids {
             let Some(node) = self.node_mut(id) else {
@@ -726,8 +757,8 @@ impl Scene {
                 }
                 node.bezier = Some(bezier);
             }
+            node.invalidate_spans();
         }
-        self.refresh_spans();
     }
 
     /// `CreateCube(name, priority, front, back, right, left, top, bottom)` (`0x4095A0` → `0x4350F0`).
@@ -737,6 +768,7 @@ impl Scene {
         name: &[u8],
         priority: i32,
         face_paths: [&[u8]; 6],
+        user_reader: Option<UserFileReader<'_>>,
         audio: &mut dyn AudioBackend,
     ) -> Result<()> {
         let Some((target_manager, canonical_name)) =
@@ -751,7 +783,7 @@ impl Scene {
         }
         let mut loaded = Vec::with_capacity(6);
         for path in face_paths {
-            let Some((img, _)) = self.file_image(path, false)? else {
+            let Some((img, _)) = self.file_image(path, false, user_reader)? else {
                 return Ok(());
             };
             if img.surface.width <= 0 || img.surface.width != img.surface.height {
@@ -817,7 +849,7 @@ impl Scene {
         }
         let parent = self.parent_placement(target_manager, &canonical_name);
         if let Some((x, y)) = sprite_position(x_tok, y_tok, 0, 0, parent, false)? {
-            self.insert_object(
+            let id = self.insert_object(
                 target_manager,
                 &canonical_name,
                 Kind::Camera,
@@ -831,7 +863,7 @@ impl Scene {
                     Object::Camera(Camera::new(node))
                 },
             );
-            self.refresh_spans();
+            self.invalidate_subtree_spans(id);
         } else {
             self.remove_at(target_manager, &canonical_name, audio);
         }
@@ -905,15 +937,15 @@ impl Scene {
         ease_tok: &[u8],
     ) {
         let ease = Ease::parse(ease_tok);
-        let now = self.now;
+        let now = self.action_now;
         let ids = self.selected_recursive(scope.manager, target);
         if effect.eq_ignore_ascii_case(b"null") {
             for id in ids {
                 if let Some(node) = self.node_mut(id) {
                     node.draw_effect = None;
+                    node.invalidate_spans();
                 }
             }
-            self.refresh_spans();
             return;
         }
         let wave = WaveKind::parse(effect);
@@ -946,10 +978,10 @@ impl Scene {
             if let Some(effect_state) = state {
                 if let Some(node) = self.node_mut(id) {
                     node.draw_effect = Some(effect_state);
+                    node.invalidate_spans();
                 }
             }
         }
-        self.refresh_spans();
     }
 
     /// `SetTone(target, mode)` (`0x438BC0` → `0x4426F0`).
@@ -1027,10 +1059,10 @@ impl Scene {
             if let Some(node) = self.node_mut(id) {
                 if node.drawable() {
                     node.blur = blur.clone();
+                    node.invalidate_spans();
                 }
             }
         }
-        self.refresh_spans();
     }
 
     /// `SetChip(target, x, y, w, h)` (`0x40E0F0` → `0x4409D0`).
@@ -1076,8 +1108,8 @@ impl Scene {
             // Native `0x440A66..0x440B65`: resets pivot to center `(w >> 1, h >> 1)` with symmetric chip corners.
             node.pivot = None;
             node.corners_mode = crate::render::QuadCornersMode::Chip;
+            node.invalidate_spans();
         }
-        self.refresh_spans();
     }
 
     /// `Disable(target)` (`0x40ECB0` → `0x443080`).

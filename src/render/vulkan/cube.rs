@@ -65,8 +65,17 @@ impl FaceImage {
                 None,
             )?;
             let req = device.get_image_memory_requirements(image);
-            let (mem_idx, _) =
-                select_memory_type(&dev.memory, req.memory_type_bits, BufferMemory::DeviceLocal)?;
+            let (mem_idx, _) = match select_memory_type(
+                &dev.memory,
+                req.memory_type_bits,
+                BufferMemory::DeviceLocal,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    device.destroy_image(image, None);
+                    return Err(e);
+                }
+            };
             let memory = match device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
@@ -207,9 +216,32 @@ pub(super) struct CubePass {
 
 impl CubePass {
     pub(super) fn new(dev: &VulkanDevice) -> Result<Self> {
+        let mut pass = Self {
+            device: dev.device.clone(),
+            target_image: vk::Image::null(),
+            target_memory: vk::DeviceMemory::null(),
+            target_view: vk::ImageView::null(),
+            render_pass: vk::RenderPass::null(),
+            framebuffer: vk::Framebuffer::null(),
+            sampler: vk::Sampler::null(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            descriptor_pool: vk::DescriptorPool::null(),
+            cached_faces: HashMap::new(),
+            staging: None,
+            vertices: None,
+        };
+        // Store each created handle onto `pass` immediately so `Drop` frees every resource
+        // allocated prior to any early error return.
+        pass.init(dev)?;
+        Ok(pass)
+    }
+
+    fn init(&mut self, dev: &VulkanDevice) -> Result<()> {
         let device = &dev.device;
         unsafe {
-            let target_image = device.create_image(
+            self.target_image = device.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(vk::Format::B8G8R8A8_UNORM)
@@ -229,19 +261,19 @@ impl CubePass {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;
-            let req = device.get_image_memory_requirements(target_image);
+            let req = device.get_image_memory_requirements(self.target_image);
             let (mem_idx, _) =
                 select_memory_type(&dev.memory, req.memory_type_bits, BufferMemory::DeviceLocal)?;
-            let target_memory = device.allocate_memory(
+            self.target_memory = device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
                     .memory_type_index(mem_idx),
                 None,
             )?;
-            device.bind_image_memory(target_image, target_memory, 0)?;
-            let target_view = device.create_image_view(
+            device.bind_image_memory(self.target_image, self.target_memory, 0)?;
+            self.target_view = device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
-                    .image(target_image)
+                    .image(self.target_image)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(vk::Format::B8G8R8A8_UNORM)
                     .subresource_range(vk::ImageSubresourceRange {
@@ -277,17 +309,17 @@ impl CubePass {
                 .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-            let render_pass = device.create_render_pass(
+            self.render_pass = device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
                     .attachments(&attachments)
                     .subpasses(&subpasses)
                     .dependencies(&deps),
                 None,
             )?;
-            let fb_views = [target_view];
-            let framebuffer = device.create_framebuffer(
+            let fb_views = [self.target_view];
+            self.framebuffer = device.create_framebuffer(
                 &vk::FramebufferCreateInfo::default()
-                    .render_pass(render_pass)
+                    .render_pass(self.render_pass)
                     .attachments(&fb_views)
                     .width(FRAME_WIDTH)
                     .height(FRAME_HEIGHT)
@@ -295,7 +327,7 @@ impl CubePass {
                 None,
             )?;
 
-            let sampler = device.create_sampler(
+            self.sampler = device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(vk::Filter::LINEAR)
                     .min_filter(vk::Filter::LINEAR)
@@ -311,15 +343,15 @@ impl CubePass {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-            let set_layout = device.create_descriptor_set_layout(
+            self.set_layout = device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
-            let set_layouts = [set_layout];
+            let set_layouts = [self.set_layout];
             let push_ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX)
                 .size(64)];
-            let pipeline_layout = device.create_pipeline_layout(
+            self.pipeline_layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&set_layouts)
                     .push_constant_ranges(&push_ranges),
@@ -417,44 +449,28 @@ impl CubePass {
                     .rasterization_state(&rasterizer)
                     .multisample_state(&multisample)
                     .color_blend_state(&color_blend)
-                    .layout(pipeline_layout)
-                    .render_pass(render_pass)
+                    .layout(self.pipeline_layout)
+                    .render_pass(self.render_pass)
                     .subpass(0)],
                 None,
             );
             device.destroy_shader_module(vert_mod, None);
             device.destroy_shader_module(frag_mod, None);
-            let pipeline = pipeline_res.map_err(|(_, e)| e)?[0];
+            self.pipeline = pipeline_res.map_err(|(_, e)| e)?[0];
 
             let max_sets = (MAX_CACHED_FACES * 2 + MAX_EPHEMERAL_FACES) as u32;
             let pool_sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 descriptor_count: max_sets,
             }];
-            let descriptor_pool = device.create_descriptor_pool(
+            self.descriptor_pool = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                     .max_sets(max_sets)
                     .pool_sizes(&pool_sizes),
                 None,
             )?;
-
-            Ok(Self {
-                device: device.clone(),
-                target_image,
-                target_memory,
-                target_view,
-                render_pass,
-                framebuffer,
-                sampler,
-                set_layout,
-                pipeline_layout,
-                pipeline,
-                descriptor_pool,
-                cached_faces: HashMap::new(),
-                staging: None,
-                vertices: None,
-            })
+            Ok(())
         }
     }
 
@@ -475,6 +491,38 @@ impl CubePass {
             });
         }
 
+        let mut inserted_keys: Vec<SurfaceId> = Vec::new();
+        let mut bumped_revisions: Vec<(SurfaceId, u64)> = Vec::new();
+        let result = self.prepare_inner(
+            dev,
+            specs,
+            frame_index,
+            &mut inserted_keys,
+            &mut bumped_revisions,
+        );
+        if result.is_err() {
+            // Roll back any newly inserted UNDEFINED-layout images and uncommitted revision bumps
+            // so a failed frame can never leave uninitialized entries in `cached_faces`.
+            for id in inserted_keys {
+                self.cached_faces.remove(&id);
+            }
+            for (id, old_rev) in bumped_revisions {
+                if let Some(entry) = self.cached_faces.get_mut(&id) {
+                    entry.revision = old_rev;
+                }
+            }
+        }
+        result
+    }
+
+    fn prepare_inner(
+        &mut self,
+        dev: &VulkanDevice,
+        specs: &[CubeSpec<'_>],
+        frame_index: u64,
+        inserted_keys: &mut Vec<SurfaceId>,
+        bumped_revisions: &mut Vec<(SurfaceId, u64)>,
+    ) -> Result<PreparedCubes> {
         let mut retired_faces = Vec::new();
         let mut ephemeral_faces = Vec::new();
         let mut raw_uploads: Vec<(vk::Image, CubeFace<'_>)> = Vec::new();
@@ -529,12 +577,14 @@ impl CubePass {
                         let vk_img = img.image;
                         let vk_set = img.set;
                         self.cached_faces.insert(key.id, img);
+                        inserted_keys.push(key.id);
                         raw_uploads.push((vk_img, *face));
                         face_sets[fi] = vk_set;
                     } else {
                         let entry = self.cached_faces.get_mut(&key.id).unwrap();
                         entry.last_used = frame_index;
                         if entry.revision != key.revision {
+                            bumped_revisions.push((key.id, entry.revision));
                             entry.revision = key.revision;
                             raw_uploads.push((entry.image, *face));
                         }
@@ -854,6 +904,17 @@ impl CubePass {
             );
         }
     }
+
+    /// Drop all cached cube face images so a failed `compose` cannot leave un-uploaded
+    /// `UNDEFINED`-layout faces or uncommitted revision bumps in the cache.
+    pub(super) fn reset_cached_faces(&mut self) {
+        self.cached_faces.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_face_count(&self) -> usize {
+        self.cached_faces.len()
+    }
 }
 
 impl Drop for CubePass {
@@ -863,19 +924,84 @@ impl Drop for CubePass {
         self.staging = None;
         self.vertices = None;
         unsafe {
-            self.device
-                .destroy_descriptor_pool(self.descriptor_pool, None);
-            self.device.destroy_pipeline(self.pipeline, None);
-            self.device
-                .destroy_pipeline_layout(self.pipeline_layout, None);
-            self.device
-                .destroy_descriptor_set_layout(self.set_layout, None);
-            self.device.destroy_sampler(self.sampler, None);
-            self.device.destroy_framebuffer(self.framebuffer, None);
-            self.device.destroy_render_pass(self.render_pass, None);
-            self.device.destroy_image_view(self.target_view, None);
-            self.device.destroy_image(self.target_image, None);
-            self.device.free_memory(self.target_memory, None);
+            if self.descriptor_pool != vk::DescriptorPool::null() {
+                self.device
+                    .destroy_descriptor_pool(self.descriptor_pool, None);
+            }
+            if self.pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.pipeline, None);
+            }
+            if self.pipeline_layout != vk::PipelineLayout::null() {
+                self.device
+                    .destroy_pipeline_layout(self.pipeline_layout, None);
+            }
+            if self.set_layout != vk::DescriptorSetLayout::null() {
+                self.device
+                    .destroy_descriptor_set_layout(self.set_layout, None);
+            }
+            if self.sampler != vk::Sampler::null() {
+                self.device.destroy_sampler(self.sampler, None);
+            }
+            if self.framebuffer != vk::Framebuffer::null() {
+                self.device.destroy_framebuffer(self.framebuffer, None);
+            }
+            if self.render_pass != vk::RenderPass::null() {
+                self.device.destroy_render_pass(self.render_pass, None);
+            }
+            if self.target_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.target_view, None);
+            }
+            if self.target_image != vk::Image::null() {
+                self.device.destroy_image(self.target_image, None);
+            }
+            if self.target_memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.target_memory, None);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::SurfaceKey;
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 compute device"]
+    fn reset_cached_faces_clears_prepared_entries_and_frees_descriptor_sets() -> Result<()> {
+        let dev = VulkanDevice::new()?;
+        if !dev.has_graphics {
+            return Ok(());
+        }
+        let mut pass = CubePass::new(&dev)?;
+        let pixels = vec![0xFFu8; 4 * 4 * 4];
+        let make_spec = |revision: u64| CubeSpec {
+            faces: std::array::from_fn(|i| CubeFace {
+                pixels: &pixels,
+                size: 4,
+                stride: 16,
+                key: Some(SurfaceKey {
+                    id: SurfaceId(100 + i as u64),
+                    revision,
+                }),
+            }),
+            pos: [0; 3],
+            rot_deg: [0.0; 3],
+            scale: [1000; 3],
+            fov_deg: 60,
+        };
+
+        // Repeat 10 cycles (60 face allocations > max_sets = 48) to verify descriptor sets
+        // are reclaimed on rollback and no un-uploaded UNDEFINED-layout entry persists.
+        for cycle in 1..=10u64 {
+            let spec = make_spec(cycle);
+            let prepared = pass.prepare(&dev, &[spec], cycle)?;
+            assert_eq!(pass.cached_face_count(), 6);
+            assert_eq!(prepared.uploads.len(), 6);
+            drop(prepared);
+            pass.reset_cached_faces();
+            assert_eq!(pass.cached_face_count(), 0);
+        }
+        Ok(())
     }
 }

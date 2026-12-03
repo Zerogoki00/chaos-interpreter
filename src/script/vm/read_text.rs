@@ -75,20 +75,33 @@ impl ReadTextMap {
 
     /// Restore from compact `(basename, file_len, spans)` entries.
     pub fn from_spans(entries: &[ReadTextSpanEntry]) -> Self {
-        let mut files = BTreeMap::new();
+        let mut map = Self::new();
+        map.merge_spans(entries);
+        map
+    }
+
+    /// Merge compact `(basename, file_len, spans)` read progress into this map without losing
+    /// existing read flags (matching global `cqst.npf` persistence across saves/loads).
+    pub fn merge_spans(&mut self, entries: &[ReadTextSpanEntry]) {
+        const MAX_READ_MAP_LEN: usize = 16 * 1024 * 1024;
         for (name, len, spans) in entries {
-            let mut bitmap = vec![0u8; *len];
+            let capped = (*len).min(MAX_READ_MAP_LEN);
+            let bitmap = self
+                .files
+                .entry(name.clone())
+                .or_insert_with(|| vec![0u8; capped]);
+            if bitmap.len() < capped {
+                bitmap.resize(capped, 0);
+            }
             for &(start, end) in spans {
-                if start < *len {
-                    let hi = end.min(*len - 1);
+                if start < bitmap.len() {
+                    let hi = end.min(bitmap.len() - 1);
                     if start <= hi {
                         bitmap[start..=hi].fill(1);
                     }
                 }
             }
-            files.insert(name.clone(), bitmap);
         }
-        Self { files }
     }
 }
 

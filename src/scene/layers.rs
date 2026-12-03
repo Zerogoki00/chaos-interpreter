@@ -1,5 +1,6 @@
 use super::effects::DrawEffectState;
-use super::{Node, Object, ObjectId, Scene};
+use super::node::LazySpans;
+use super::{Kind, Node, Object, ObjectId, Scene};
 use crate::image::ImageSurface;
 use crate::render::{
     apply_wave_offsets, build_quad_spans, build_triangle_spans, BlendMode, CameraParams, Layer,
@@ -24,98 +25,108 @@ impl Scene {
         None
     }
 
-    /// Recompute cached scanline span tables (`0x470EB0`, `Wave`, `Split`, and `Blur` trails)
-    /// for all sprites that need polygon/scanline rendering.
-    pub(crate) fn refresh_spans(&mut self) {
-        let now = self.now;
-        let targets: Vec<(ObjectId, Option<CameraParams>, i32, i32)> = self
-            .objects
-            .values()
-            .filter_map(|obj| match obj {
-                Object::Texture(t) => Some((
-                    t.node.id,
-                    self.ancestor_camera(&t.node),
-                    t.surface.width,
-                    t.surface.height,
-                )),
-                Object::Movie(m) => Some((
-                    m.node.id,
-                    self.ancestor_camera(&m.node),
-                    m.surface().width,
-                    m.surface().height,
-                )),
-                Object::Text(t) => Some((
-                    t.node.id,
-                    self.ancestor_camera(&t.node),
-                    t.surface.width,
-                    t.surface.height,
-                )),
-                Object::Rectangle(r) => Some((
-                    r.node.id,
-                    self.ancestor_camera(&r.node),
-                    r.surface.width,
-                    r.surface.height,
-                )),
-                _ => None,
-            })
-            .collect();
-
-        for (id, camera, full_w, full_h) in targets {
-            let Some(node) = self.node_mut(id) else {
-                continue;
-            };
-            let (u0, v0, w, h) = match node.chip {
-                Some(chip) => (chip.x, chip.y, chip.width as i32, chip.height as i32),
-                None => (0, 0, full_w, full_h),
-            };
-            if w <= 0 || h <= 0 {
-                node.span_cache.clear();
-                node.trail_span_cache.clear();
-                continue;
+    /// Invalidate cached scanline spans for `root` and all of its descendants (e.g. when a camera moves).
+    pub(crate) fn invalidate_subtree_spans(&mut self, root: ObjectId) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let Some(node) = self.node_mut(id) {
+                node.invalidate_spans();
+                stack.extend_from_slice(&node.children);
             }
-            let uv_rect = (u0, v0, u0 + w - 1, v0 + h - 1);
-            let pivot = node.pivot.unwrap_or((w >> 1, h >> 1));
-            let shake = node.shake_offset();
-            let pos = (
-                node.x.saturating_add(shake[0]),
-                node.y.saturating_add(shake[1]),
-            );
+        }
+    }
 
-            match &node.draw_effect {
-                Some(DrawEffectState::Split(split)) => {
-                    let mut tables = Vec::with_capacity(split.shards.len());
-                    for shard in &split.shards {
-                        let local_xy = shard.local_xy.map(|p| [f64::from(p[0]), f64::from(p[1])]);
-                        let uv_xy = shard
-                            .uv
-                            .map(|uv| [i32::from(uv[0]) + u0, i32::from(uv[1]) + v0]);
-                        let shard_pos = (
-                            pos.0.saturating_add(shard.offset[0]),
-                            pos.1.saturating_add(shard.offset[1]),
-                        );
-                        let rot = [
-                            f64::from(shard.rot_deg[0]),
-                            0.0,
-                            f64::from(shard.rot_deg[1]),
-                        ];
-                        let table = build_triangle_spans(
-                            local_xy,
-                            uv_xy,
-                            (0, 0),
-                            shard_pos,
-                            node.zoom,
-                            rot,
-                            camera,
-                            w,
-                        );
-                        if !table.rows.is_empty() {
-                            tables.push(table);
-                        }
+    /// Lazily compute scanline span tables (`0x470EB0`, `Wave`, `Split`, and `Blur` trails)
+    /// for a single visible sprite on demand during `Scene::layers()`.
+    fn compute_node_spans(&self, obj: &Object) -> LazySpans {
+        let node = obj.node();
+        let Some((full_w, full_h)) = (match obj {
+            Object::Texture(t) => Some((t.surface.width, t.surface.height)),
+            Object::Movie(m) => Some((m.surface().width, m.surface().height)),
+            Object::Text(t) => Some((t.surface.width, t.surface.height)),
+            Object::Rectangle(r) => Some((r.surface.width, r.surface.height)),
+            _ => None,
+        }) else {
+            return LazySpans::default();
+        };
+        let (u0, v0, w, h) = match node.chip {
+            Some(chip) => (chip.x, chip.y, chip.width as i32, chip.height as i32),
+            None => (0, 0, full_w, full_h),
+        };
+        if w <= 0 || h <= 0 {
+            return LazySpans::default();
+        }
+        let camera = self.ancestor_camera(node);
+        let action_now = self.action_now;
+        let uv_rect = (u0, v0, u0 + w - 1, v0 + h - 1);
+        let pivot = node.pivot.unwrap_or((w >> 1, h >> 1));
+        let shake = node.shake_offset();
+        let pos = (
+            node.x.saturating_add(shake[0]),
+            node.y.saturating_add(shake[1]),
+        );
+
+        let main = match &node.draw_effect {
+            Some(DrawEffectState::Split(split)) => {
+                let mut tables = Vec::with_capacity(split.shards.len());
+                for shard in &split.shards {
+                    let local_xy = shard.local_xy.map(|p| [f64::from(p[0]), f64::from(p[1])]);
+                    let uv_xy = shard
+                        .uv
+                        .map(|uv| [i32::from(uv[0]) + u0, i32::from(uv[1]) + v0]);
+                    let shard_pos = (
+                        pos.0.saturating_add(shard.offset[0]),
+                        pos.1.saturating_add(shard.offset[1]),
+                    );
+                    let rot = [
+                        f64::from(shard.rot_deg[0]),
+                        0.0,
+                        f64::from(shard.rot_deg[1]),
+                    ];
+                    let table = build_triangle_spans(
+                        local_xy,
+                        uv_xy,
+                        (0, 0),
+                        shard_pos,
+                        node.zoom,
+                        rot,
+                        camera,
+                        w,
+                    );
+                    if !table.rows.is_empty() {
+                        tables.push(table);
                     }
-                    node.span_cache = tables;
                 }
-                Some(DrawEffectState::Wave(wave)) => {
-                    let mut table = build_quad_spans(&QuadTransform {
+                tables
+            }
+            Some(DrawEffectState::Wave(wave)) => {
+                let mut table = build_quad_spans(&QuadTransform {
+                    width: w,
+                    height: h,
+                    pivot,
+                    corners_mode: node.corners_mode,
+                    pos,
+                    z_offset: node.camera_z_offset,
+                    scale: node.zoom,
+                    rot_deg: node.rotation,
+                    uv_rect,
+                    camera,
+                });
+                if !table.rows.is_empty() {
+                    // Native `0x425804` / `0x425ADA`: wave table spans `surface_height`
+                    // and each scanline indexes by `span.v0 >> 16`.
+                    let wave_rows = wave.row_offsets(full_h.max(1) as usize);
+                    apply_wave_offsets(&mut table, &wave_rows);
+                    vec![table]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => {
+                let is_scaled_image =
+                    node.kind != Kind::Rectangle && (node.zoom[0] != 1000 || node.zoom[1] != 1000);
+                if node.is_rotated() || camera.is_some() || is_scaled_image {
+                    let table = build_quad_spans(&QuadTransform {
                         width: w,
                         height: h,
                         pivot,
@@ -128,83 +139,59 @@ impl Scene {
                         camera,
                     });
                     if !table.rows.is_empty() {
-                        // Native `0x425804` / `0x425ADA`: wave table spans `surface_height`
-                        // and each scanline indexes by `span.v0 >> 16`.
-                        let wave_rows = wave.row_offsets(full_h.max(1) as usize);
-                        apply_wave_offsets(&mut table, &wave_rows);
-                        node.span_cache = vec![table];
+                        vec![table]
                     } else {
-                        node.span_cache.clear();
+                        Vec::new()
                     }
+                } else {
+                    Vec::new()
                 }
-                None => {
-                    let is_scaled_image = node.kind != super::node::Kind::Rectangle
-                        && (node.zoom[0] != 1000 || node.zoom[1] != 1000);
-                    if node.is_rotated() || camera.is_some() || is_scaled_image {
+            }
+        };
+
+        let trails = if let Some(blur) = &node.blur {
+            if blur.is_trailing(node, action_now) {
+                let mut out = Vec::with_capacity(usize::from(blur.samples));
+                for i in 0..usize::from(blur.samples) {
+                    let sample_t =
+                        action_now.saturating_sub(u64::from(i as u8 + 1) * blur.delay_ms);
+                    let pose = blur.sample_pose(node, sample_t);
+                    let pose_rotated = pose.rot_int != [0, 0, 0]
+                        || pose.rotation[0] != 0.0
+                        || pose.rotation[1] != 0.0
+                        || pose.rotation[2] != 0.0;
+                    let pose_scaled = node.kind != Kind::Rectangle
+                        && (pose.zoom[0] != 1000 || pose.zoom[1] != 1000);
+                    if pose_rotated || camera.is_some() || pose_scaled {
                         let table = build_quad_spans(&QuadTransform {
                             width: w,
                             height: h,
                             pivot,
                             corners_mode: node.corners_mode,
-                            pos,
+                            pos: (
+                                pose.x.saturating_add(shake[0]),
+                                pose.y.saturating_add(shake[1]),
+                            ),
                             z_offset: node.camera_z_offset,
-                            scale: node.zoom,
-                            rot_deg: node.rotation,
+                            scale: pose.zoom,
+                            rot_deg: pose.rotation,
                             uv_rect,
                             camera,
                         });
-                        if !table.rows.is_empty() {
-                            node.span_cache = vec![table];
-                        } else {
-                            node.span_cache.clear();
-                        }
+                        out.push(Some(table));
                     } else {
-                        node.span_cache.clear();
+                        out.push(None);
                     }
                 }
-            }
-
-            if let Some(blur) = node.blur.clone() {
-                if blur.is_trailing(node, now) {
-                    let mut trails = Vec::with_capacity(usize::from(blur.samples));
-                    for i in 0..usize::from(blur.samples) {
-                        let sample_t = now.saturating_sub(u64::from(i as u8 + 1) * blur.delay_ms);
-                        let pose = blur.sample_pose(node, sample_t);
-                        let pose_rotated = pose.rot_int != [0, 0, 0]
-                            || pose.rotation[0] != 0.0
-                            || pose.rotation[1] != 0.0
-                            || pose.rotation[2] != 0.0;
-                        let pose_scaled = node.kind != super::node::Kind::Rectangle
-                            && (pose.zoom[0] != 1000 || pose.zoom[1] != 1000);
-                        if pose_rotated || camera.is_some() || pose_scaled {
-                            let table = build_quad_spans(&QuadTransform {
-                                width: w,
-                                height: h,
-                                pivot,
-                                corners_mode: node.corners_mode,
-                                pos: (
-                                    pose.x.saturating_add(shake[0]),
-                                    pose.y.saturating_add(shake[1]),
-                                ),
-                                z_offset: node.camera_z_offset,
-                                scale: pose.zoom,
-                                rot_deg: pose.rotation,
-                                uv_rect,
-                                camera,
-                            });
-                            trails.push(Some(table));
-                        } else {
-                            trails.push(None);
-                        }
-                    }
-                    node.trail_span_cache = trails;
-                } else {
-                    node.trail_span_cache.clear();
-                }
+                out
             } else {
-                node.trail_span_cache.clear();
+                Vec::new()
             }
-        }
+        } else {
+            Vec::new()
+        };
+
+        LazySpans { main, trails }
     }
 
     fn source_of(obj: &Object) -> Option<(Surface<'_>, SpanSource<'_>, i32, i32, bool)> {
@@ -283,6 +270,16 @@ impl Scene {
     }
 
     pub(super) fn hit(&self, node: &Node, x: i32, y: i32) -> bool {
+        // Native `0x441030`: enforce ancestor `CreateWindow` clip bounds during hit-testing.
+        if let Some(clip) = self.window_clip_of(node) {
+            if x < clip.x
+                || y < clip.y
+                || x >= clip.x.saturating_add(clip.width as i32)
+                || y >= clip.y.saturating_add(clip.height as i32)
+            {
+                return false;
+            }
+        }
         let Some((source, _, w, h, _)) = self.objects.get(&node.id).and_then(Self::source_of)
         else {
             return false;
@@ -383,9 +380,9 @@ impl Scene {
                     image_surface(&t.image),
                     byte(t.from),
                     byte(t.to),
-                    t.time.value(self.now)[0] as u8,
+                    t.time.value(self.action_now)[0] as u8,
                     t.edge as u16,
-                    t.time.advanced(self.now),
+                    t.time.advanced(self.action_now),
                 )
             });
 
@@ -480,33 +477,40 @@ impl Scene {
                         continue;
                     };
                     let destination = placement(node, w, h);
+                    let is_scaled_image = node.kind != Kind::Rectangle
+                        && (node.zoom[0] != 1000 || node.zoom[1] != 1000);
+                    let uses_spans = node.draw_effect.is_some()
+                        || node.is_rotated()
+                        || is_scaled_image
+                        || self.ancestor_camera(node).is_some();
+                    let lazy_spans = (uses_spans || node.blur.is_some())
+                        .then(|| node.spans.get_or_init(|| self.compute_node_spans(obj)));
 
                     // Main sprite FIRST (native `0x444FB0` + `0x4454B0` blur draw order).
-                    if !node.span_cache.is_empty() {
-                        for table in &node.span_cache {
-                            if table.rows.is_empty() {
-                                continue;
+                    if uses_spans {
+                        if let Some(spans) = lazy_spans {
+                            for table in &spans.main {
+                                if table.rows.is_empty() {
+                                    continue;
+                                }
+                                out.push(Layer {
+                                    surface: Surface::Spans {
+                                        source: span_source,
+                                        spans: &table.rows,
+                                        min_y: table.min_y,
+                                    },
+                                    destination,
+                                    clip,
+                                    mask,
+                                    transition,
+                                    has_alpha,
+                                    opacity: node.opacity,
+                                    mode: node.mode,
+                                    smoothing: node.smoothing,
+                                });
                             }
-                            out.push(Layer {
-                                surface: Surface::Spans {
-                                    source: span_source,
-                                    spans: &table.rows,
-                                    min_y: table.min_y,
-                                },
-                                destination,
-                                clip,
-                                mask,
-                                transition,
-                                has_alpha,
-                                opacity: node.opacity,
-                                mode: node.mode,
-                                smoothing: node.smoothing,
-                            });
                         }
-                    } else if node.draw_effect.is_none()
-                        && !node.is_rotated()
-                        && self.ancestor_camera(node).is_none()
-                    {
+                    } else {
                         out.push(Layer {
                             surface,
                             destination,
@@ -522,13 +526,14 @@ impl Scene {
 
                     // Motion-trail samples (`SetBlur`): oldest (`samples - 1`) down to newest (`0`).
                     if let Some(blur) = &node.blur {
-                        if blur.is_trailing(node, self.now) {
+                        if blur.is_trailing(node, self.action_now) {
                             let trail_opacity = blur.trail_opacity(node.opacity);
                             if trail_opacity > 0 {
                                 let shake = node.shake_offset();
+                                let trail_cache = lazy_spans.map(|s| s.trails.as_slice());
                                 for i in (0..usize::from(blur.samples)).rev() {
                                     let sample_t = self
-                                        .now
+                                        .action_now
                                         .saturating_sub(u64::from(i as u8 + 1) * blur.delay_ms);
                                     let pose = blur.sample_pose(node, sample_t);
                                     let trail_dest = placement_at(
@@ -539,7 +544,7 @@ impl Scene {
                                         w,
                                         h,
                                     );
-                                    if let Some(Some(table)) = node.trail_span_cache.get(i) {
+                                    if let Some(Some(table)) = trail_cache.and_then(|c| c.get(i)) {
                                         if table.rows.is_empty() {
                                             continue;
                                         }

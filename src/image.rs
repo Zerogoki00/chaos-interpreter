@@ -113,6 +113,42 @@ impl ImageSurface {
         Ok(surface)
     }
 
+    /// Downscale into a 100 × 75 opaque BGRA thumbnail matching native `0x452A60`.
+    /// For an 800 × 600 source, this samples `(col * 8, row * 8)` with alpha forced to `0xFF`.
+    pub fn make_thumbnail_100x75(&self) -> Result<Self> {
+        const THUM_W: i32 = 100;
+        const THUM_H: i32 = 75;
+        ensure!(
+            self.width > 0 && self.height > 0,
+            "cannot build thumbnail from empty surface ({}x{})",
+            self.width,
+            self.height
+        );
+        let mut out = Self::allocate(THUM_W, THUM_H, i64::from(THUM_W), false)?;
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        // Native `0x452A60` steps with 16.16 fixed point `(width << 16) / 100` (exact 8.0 for 800x600).
+        let step_x = ((src_w as u64) << 16) / (THUM_W as u64);
+        let step_y = ((src_h as u64) << 16) / (THUM_H as u64);
+        for row in 0..THUM_H as usize {
+            let sy = (((row as u64) * step_y) >> 16) as usize;
+            let sy = sy.min(src_h - 1);
+            let src_row = sy * self.stride;
+            let dst_row = row * out.stride;
+            for col in 0..THUM_W as usize {
+                let sx = (((col as u64) * step_x) >> 16) as usize;
+                let sx = sx.min(src_w - 1);
+                let s = src_row + sx * 4;
+                let d = dst_row + col * 4;
+                out.pixels[d] = self.pixels[s];
+                out.pixels[d + 1] = self.pixels[s + 1];
+                out.pixels[d + 2] = self.pixels[s + 2];
+                out.pixels[d + 3] = 0xFF;
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn allocate(
         width: i32,
         height: i32,
@@ -143,10 +179,69 @@ impl ImageSurface {
     }
 }
 
+/// Native NPSI (`0x452B90` / `0x452D30`) magic prefix: `"NPSI"` + `0xF1F2BBC4` LE.
+pub const NPSI_MAGIC: &[u8; 8] = b"NPSI\xc4\xbb\xf2\xf1";
+/// Native NPSI header byte length (`4 magic + 4 version + 2 fmt + 4*4 dims = 26`).
+pub const NPSI_HEADER_LEN: usize = 26;
+/// Native NPSI 32-bit BGRA surface format tag (`0x452A60` / `0x452D30`).
+pub const NPSI_FORMAT_BGRA32: u16 = 19;
+
+/// Encode a BGRA surface into the native `NPSI` binary format (`0x452D30`).
+pub fn encode_npsi(surface: &ImageSurface) -> Vec<u8> {
+    let w = surface.width.max(0) as u32;
+    let h = surface.height.max(0) as u32;
+    let row_bytes = (w as usize) * 4;
+    let mut out = Vec::with_capacity(NPSI_HEADER_LEN + row_bytes * (h as usize));
+    out.extend_from_slice(NPSI_MAGIC);
+    out.extend_from_slice(&NPSI_FORMAT_BGRA32.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    for y in 0..h as usize {
+        let start = y * surface.stride;
+        out.extend_from_slice(&surface.pixels[start..start + row_bytes]);
+    }
+    out
+}
+
+/// Decode a native `NPSI` binary image (`0x452B90`).
+pub fn decode_npsi(bytes: &[u8]) -> Result<ImageSurface> {
+    ensure!(
+        bytes.len() >= NPSI_HEADER_LEN && bytes.starts_with(NPSI_MAGIC),
+        "reading NPSI header: truncated or invalid signature"
+    );
+    let _format = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let width = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+    let _disp_width = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let height = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let _disp_height = u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+    ensure!(
+        width > 0 && height > 0 && width <= 16_384 && height <= 16_384,
+        "reading NPSI header: invalid dimensions ({width}x{height})"
+    );
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .context("reading NPSI header: pixel size overflow")?;
+    let payload = &bytes[NPSI_HEADER_LEN..];
+    ensure!(
+        payload.len() >= pixel_bytes,
+        "reading NPSI pixels: expected {pixel_bytes} bytes, got {}",
+        payload.len()
+    );
+    let pixels = &payload[..pixel_bytes];
+    let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+    let mut surface =
+        ImageSurface::allocate(width as i32, height as i32, i64::from(width), has_alpha)?;
+    surface.pixels.copy_from_slice(pixels);
+    Ok(surface)
+}
+
 /// A file that none of the native image readers recognize has no surface.
 pub(crate) fn decode_image(bytes: &[u8]) -> Result<Option<ImageSurface>> {
-    if bytes.starts_with(b"NPSI\xc4\xbb\xf2\xf1") {
-        bail!("NPSI texture decoding is pending");
+    if bytes.starts_with(NPSI_MAGIC) {
+        return decode_npsi(bytes).map(Some);
     }
     // The original loader at 0x454230 compares these eleven bytes before entering IJG.
     if bytes.starts_with(b"\xff\xd8\xff\xe0\x00\x10JFIF\0") {
@@ -258,6 +353,55 @@ mod tests {
                 revision: 2
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn npsi_encode_decode_and_100x75_thumbnail_match_native() -> Result<()> {
+        let mut src = ImageSurface::allocate(800, 600, 800, true)?;
+        for y in 0..600usize {
+            for x in 0..800usize {
+                let off = y * src.stride + x * 4;
+                src.pixels[off] = (x & 0xFF) as u8;
+                src.pixels[off + 1] = (y & 0xFF) as u8;
+                src.pixels[off + 2] = ((x + y) & 0xFF) as u8;
+                src.pixels[off + 3] = 0x40;
+            }
+        }
+        let thumb = src.make_thumbnail_100x75()?;
+        assert_eq!((thumb.width, thumb.height, thumb.stride), (100, 75, 400));
+        assert!(!thumb.has_alpha);
+        // Native 0x452A60 samples exact (col * 8, row * 8) with alpha forced to 0xFF.
+        for row in [0usize, 1, 37, 74] {
+            for col in [0usize, 1, 50, 99] {
+                let off = row * thumb.stride + col * 4;
+                let sx = col * 8;
+                let sy = row * 8;
+                assert_eq!(
+                    &thumb.pixels[off..off + 4],
+                    &[
+                        (sx & 0xFF) as u8,
+                        (sy & 0xFF) as u8,
+                        ((sx + sy) & 0xFF) as u8,
+                        0xFF,
+                    ]
+                );
+            }
+        }
+        let encoded = encode_npsi(&thumb);
+        assert_eq!(encoded.len(), NPSI_HEADER_LEN + 100 * 75 * 4);
+        assert_eq!(&encoded[..8], NPSI_MAGIC);
+        assert_eq!(u16::from_le_bytes([encoded[8], encoded[9]]), 19);
+        let decoded = decode_image(&encoded)?.expect("decoded NPSI");
+        assert_eq!((decoded.width, decoded.height), (100, 75));
+        assert!(!decoded.has_alpha);
+        assert_eq!(decoded.pixels, thumb.pixels);
+
+        // Truncated header is rejected cleanly.
+        assert!(decode_image(NPSI_MAGIC)
+            .unwrap_err()
+            .to_string()
+            .contains("reading NPSI header"));
         Ok(())
     }
 }

@@ -44,9 +44,14 @@ pub enum InputEvent {
     PointerMoved(Option<(i32, i32)>),
     /// Primary button press. A press in a letterbox bar has no native position.
     PointerPressed(Option<(i32, i32)>),
+    /// Right mouse button press (native `0x459DB0`: cancel skip / close backlog / menu / `$SYSTEM_r_button_down`).
+    RightClick,
     KeyPressed(WindowKey),
     /// Hold/release fast-skip (Ctrl).
     SkipHold(bool),
+    /// Window close request (`WM_CLOSE` / `Escape`, native `0x459A00` / `0x459000`).
+    CloseRequested,
+    /// Immediate process quit (`SDL_EVENT_QUIT`).
     Quit,
 }
 
@@ -87,6 +92,14 @@ pub struct GameWindow {
 impl GameWindow {
     /// Open a resizable Vulkan 1.1 window on the SDL video thread.
     pub fn new(title: &str) -> Result<Self> {
+        unsafe {
+            // Keep WindowEvent::CloseRequested separate from Event::Quit so guest close
+            // confirmation scripts (`sys_close.nss`) can intercept the window close button.
+            sdl3::sys::hints::SDL_SetHint(
+                sdl3::sys::hints::SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE,
+                c"0".as_ptr(),
+            );
+        }
         let sdl = sdl3::init().context("initializing SDL")?;
         let events = sdl.event_pump()?;
         let window = sdl
@@ -224,7 +237,7 @@ impl GameWindow {
                     window_id,
                     win_event: WindowEvent::CloseRequested,
                     ..
-                } if window_id == id => InputEvent::Quit,
+                } if window_id == id => InputEvent::CloseRequested,
                 Event::Window {
                     window_id,
                     win_event: WindowEvent::MouseLeave,
@@ -252,7 +265,13 @@ impl GameWindow {
                     window_id,
                     mouse_btn: MouseButton::Right,
                     ..
-                } if window_id == id => InputEvent::KeyPressed(WindowKey::TextErase),
+                } if window_id == id => InputEvent::RightClick,
+                Event::KeyDown {
+                    window_id,
+                    keycode: Some(Keycode::Escape),
+                    repeat: false,
+                    ..
+                } if window_id == id => InputEvent::CloseRequested,
                 Event::KeyDown {
                     window_id,
                     keycode: Some(Keycode::LCtrl | Keycode::RCtrl),
@@ -274,9 +293,9 @@ impl GameWindow {
                     Some(Keycode::Down) => WindowKey::Down,
                     Some(Keycode::Left) => WindowKey::Left,
                     Some(Keycode::Right) => WindowKey::Right,
-                    Some(Keycode::Return | Keycode::KpEnter | Keycode::Space) => WindowKey::Confirm,
+                    Some(Keycode::Return | Keycode::KpEnter) => WindowKey::Confirm,
                     Some(Keycode::A) => WindowKey::Auto,
-                    Some(Keycode::H) => WindowKey::TextErase,
+                    Some(Keycode::H | Keycode::Space) => WindowKey::TextErase,
                     _ => WindowKey::Other,
                 }),
                 _ => continue,
@@ -518,6 +537,109 @@ mod tests {
             assert!(second.elapsed >= first.elapsed);
             drop(window);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 presentation device"]
+    fn poll_input_maps_close_requested_space_escape_and_right_click() -> Result<()> {
+        use sdl3::sys::events::{
+            SDL_Event, SDL_EventType, SDL_KeyboardEvent, SDL_MouseButtonEvent, SDL_PushEvent,
+            SDL_QuitEvent, SDL_WindowEvent,
+        };
+        use sdl3::sys::keycode::{SDLK_ESCAPE, SDLK_RETURN, SDLK_SPACE};
+        use sdl3::sys::mouse::SDL_BUTTON_RIGHT;
+
+        let _guard = SDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut window = open_test_window()?;
+        // Drain any initial window creation events.
+        let _ = window.poll_input()?;
+        let win_id = window.canvas.window().id();
+
+        unsafe {
+            let mut close_ev = SDL_Event {
+                window: SDL_WindowEvent {
+                    r#type: SDL_EventType::WINDOW_CLOSE_REQUESTED,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut close_ev));
+
+            let mut esc_ev = SDL_Event {
+                key: SDL_KeyboardEvent {
+                    r#type: SDL_EventType::KEY_DOWN,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    scancode: sdl3::sys::scancode::SDL_Scancode::ESCAPE,
+                    key: SDLK_ESCAPE,
+                    down: true,
+                    repeat: false,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut esc_ev));
+
+            let mut space_ev = SDL_Event {
+                key: SDL_KeyboardEvent {
+                    r#type: SDL_EventType::KEY_DOWN,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    scancode: sdl3::sys::scancode::SDL_Scancode::SPACE,
+                    key: SDLK_SPACE,
+                    down: true,
+                    repeat: false,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut space_ev));
+
+            let mut enter_ev = SDL_Event {
+                key: SDL_KeyboardEvent {
+                    r#type: SDL_EventType::KEY_DOWN,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    scancode: sdl3::sys::scancode::SDL_Scancode::RETURN,
+                    key: SDLK_RETURN,
+                    down: true,
+                    repeat: false,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut enter_ev));
+
+            let mut rclick_ev = SDL_Event {
+                button: SDL_MouseButtonEvent {
+                    r#type: SDL_EventType::MOUSE_BUTTON_DOWN,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    button: SDL_BUTTON_RIGHT as u8,
+                    down: true,
+                    clicks: 1,
+                    x: 100.0,
+                    y: 100.0,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut rclick_ev));
+
+            let mut quit_ev = SDL_Event {
+                quit: SDL_QuitEvent {
+                    r#type: SDL_EventType::QUIT,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut quit_ev));
+        }
+
+        let polled = window.poll_input()?;
+        assert_eq!(
+            polled.events,
+            vec![
+                InputEvent::CloseRequested,
+                InputEvent::CloseRequested,
+                InputEvent::KeyPressed(WindowKey::TextErase),
+                InputEvent::KeyPressed(WindowKey::Confirm),
+                InputEvent::RightClick,
+                InputEvent::Quit,
+            ]
+        );
         Ok(())
     }
 }

@@ -225,6 +225,10 @@ impl Vulkan {
         &self.device.name
     }
 
+    pub fn max_texture_size(&self) -> u32 {
+        self.device.limits.max_image_dimension2_d
+    }
+
     pub fn has_graphics_cube_pass(&self) -> bool {
         self.cube_pass.is_some()
     }
@@ -332,6 +336,9 @@ impl Vulkan {
         let (frame_index, had_resident) = self.pool.begin_frame();
         if let Err(error) = self.compose_inner(clear, draws, limit, frame_index, had_resident) {
             self.pool.reset_resident_state();
+            if let Some(cube_pass) = self.cube_pass.as_mut() {
+                cube_pass.reset_cached_faces();
+            }
             return Err(error);
         }
         // The submission fence signaled and host readback memory was invalidated, while this
@@ -593,5 +600,84 @@ impl Drop for Vulkan {
             device.destroy_descriptor_set_layout(self.scene_set_layout, None);
             device.destroy_descriptor_set_layout(self.blend_set_layout, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{SurfaceId, SurfaceKey};
+    use crate::render::{BlendMode, CubeFace, CubeSpec, Rect, Surface, FRAME_HEIGHT, FRAME_WIDTH};
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 compute device"]
+    fn compose_error_resets_cube_pass_cached_faces_and_recovers_on_next_frame() -> Result<()> {
+        let mut gpu = Vulkan::new()?;
+        if !gpu.has_graphics_cube_pass() {
+            return Ok(());
+        }
+        let face_pixels: Vec<Vec<u8>> = (0..6u8)
+            .map(|fi| {
+                [
+                    fi.wrapping_mul(40),
+                    255 - fi.wrapping_mul(30),
+                    64 + fi.wrapping_mul(25),
+                    255,
+                ]
+                .repeat(8 * 8)
+            })
+            .collect();
+        let make_cube_layer = |base_id: u64| Layer {
+            surface: Surface::Cube(CubeSpec {
+                faces: std::array::from_fn(|fi| CubeFace {
+                    pixels: &face_pixels[fi],
+                    size: 8,
+                    stride: 32,
+                    key: Some(SurfaceKey {
+                        id: SurfaceId(base_id + fi as u64),
+                        revision: 1,
+                    }),
+                }),
+                pos: [0, 0, 0],
+                rot_deg: [15.0, 30.0, 0.0],
+                scale: [1000, 1000, 1000],
+                fov_deg: 60,
+            }),
+            destination: Rect {
+                x: 0,
+                y: 0,
+                width: FRAME_WIDTH,
+                height: FRAME_HEIGHT,
+            },
+            clip: None,
+            has_alpha: false,
+            opacity: 255,
+            mode: BlendMode::Normal,
+            smoothing: false,
+            mask: None,
+            transition: None,
+        };
+
+        // Frame 1 succeeds and caches 6 persistent cube faces.
+        let frame1 = gpu.compose(0xFF00_0000, &[make_cube_layer(1)])?.to_vec();
+        assert_eq!(gpu.cube_pass.as_ref().unwrap().cached_face_count(), 6);
+
+        // Frame 2 reuses those 6 faces (keeping them hot) and overflows MAX_CACHED_FACES (18)
+        // with 3 additional distinct cubes (24 faces total), forcing compose_inner to fail.
+        let overflow_layers = [
+            make_cube_layer(1),
+            make_cube_layer(100),
+            make_cube_layer(200),
+            make_cube_layer(300),
+        ];
+        assert!(gpu.compose(0xFF00_0000, &overflow_layers).is_err());
+        assert_eq!(gpu.cube_pass.as_ref().unwrap().cached_face_count(), 0);
+        assert_eq!(gpu.upload_stats().resident_surfaces, 0);
+
+        // Frame 3 re-uploads cleanly and reproduces Frame 1 bit-for-bit.
+        let frame3 = gpu.compose(0xFF00_0000, &[make_cube_layer(1)])?.to_vec();
+        assert_eq!(gpu.cube_pass.as_ref().unwrap().cached_face_count(), 6);
+        assert_eq!(frame1, frame3);
+        Ok(())
     }
 }

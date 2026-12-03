@@ -194,7 +194,8 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
         rows.splice(fallback..=fallback, ["0\tmain\t1343", "0\tmain\t1390"]);
     }
     let (old_backup, old_speed) = saved_speeds.unzip();
-    let backup_after_branch = Some(old_speed.unwrap_or(3.));
+    let initial_speed = Some(old_speed.unwrap_or(3.));
+    let backup_after_branch = initial_speed;
     let mut rows = rows.into_iter().peekable();
     while let Some(row) = rows.next() {
         // The last native row records dispatch at the first wildcard Fade,
@@ -212,15 +213,15 @@ fn compare_boot(saved_speeds: Option<(f64, f64)>) -> Result<()> {
         let (frame, pc, fields) = match result {
             Ok(Some(step)) => {
                 match (ctx.frame(step.frame).name.as_slice(), step.pc) {
-                    (b"main", 1030) => assert_play_speeds(&vm, old_backup, old_speed),
+                    (b"main", 1030) => assert_play_speeds(&vm, old_backup, initial_speed),
                     (b"main", 1212) => {
-                        assert_play_speeds(&vm, Some(old_backup.unwrap_or(0.)), old_speed);
+                        assert_play_speeds(&vm, Some(old_backup.unwrap_or(0.)), initial_speed);
                     }
                     (b"main", 1238) => {
                         assert_eq!(step.action, Action::Branch(saved_speeds.is_some()))
                     }
                     (b"main", 1343 | 1472) => {
-                        assert_play_speeds(&vm, backup_after_branch, old_speed)
+                        assert_play_speeds(&vm, backup_after_branch, initial_speed)
                     }
                     (b"main", 1390) => assert_eq!(step.action, Action::Skip),
                     (b"main", 1612) => assert_play_speeds(&vm, backup_after_branch, Some(3.)),

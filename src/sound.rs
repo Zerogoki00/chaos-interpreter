@@ -5,6 +5,7 @@ mod sdl;
 
 use crate::vfs::{Asset, Vfs};
 use anyhow::Result;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use mixer::{
     centibels_to_linear, native_gain_linear, native_pan_gains, native_pcm_amplitude_16,
@@ -15,6 +16,15 @@ pub use sdl::SdlAudio;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SoundId(pub u64);
+
+impl SoundId {
+    /// Allocate a globally unique audio track ID so concurrent gameplay and overlay scenes
+    /// can never collide inside the shared [`AudioBackend`].
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {

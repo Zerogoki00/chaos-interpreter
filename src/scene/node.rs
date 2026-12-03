@@ -1,6 +1,14 @@
 use super::effects::{BezierMove, BlurState, DrawEffectState, ShakeState};
 use super::time::Tween;
 use crate::render::{BlendMode, QuadCornersMode, Rect, SpanTable};
+use std::sync::OnceLock;
+
+/// Lazily computed scanline span tables for a sprite and its motion-blur trail echoes.
+#[derive(Debug, Default)]
+pub(crate) struct LazySpans {
+    pub main: Vec<SpanTable>,
+    pub trails: Vec<Option<SpanTable>>,
+}
 
 /// The native display list orders equal-priority nodes by their registration ID.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,8 +72,7 @@ pub struct Node {
     pub chip: Option<Rect>,
     pub(crate) blur: Option<BlurState>,
     pub(crate) draw_effect: Option<DrawEffectState>,
-    pub(crate) span_cache: Vec<SpanTable>,
-    pub(crate) trail_span_cache: Vec<Option<SpanTable>>,
+    pub(crate) spans: OnceLock<LazySpans>,
 }
 
 impl Node {
@@ -106,9 +113,14 @@ impl Node {
             chip: None,
             blur: None,
             draw_effect: None,
-            span_cache: Vec::new(),
-            trail_span_cache: Vec::new(),
+            spans: OnceLock::new(),
         }
+    }
+
+    /// Mark cached scanline spans dirty so the next `Scene::layers()` recomputes them lazily.
+    #[inline]
+    pub(crate) fn invalidate_spans(&mut self) {
+        let _ = self.spans.take();
     }
 
     pub(crate) fn drawable(&self) -> bool {

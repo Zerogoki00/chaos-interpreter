@@ -1,9 +1,12 @@
 use super::color::read_color;
 use super::effects::SurfaceFilter;
-use super::{decimal, integer_token, qualify, sprite_position, Kind, Object, Scene, SceneScope};
+use super::{
+    decimal, integer_token, qualify, sprite_position, Kind, Object, Scene, SceneScope,
+    UserFileReader,
+};
 use crate::image::{decode_image, ImageSurface};
 use crate::sound::AudioBackend;
-use crate::vfs::Asset;
+use crate::vfs::{display_bytes, Asset};
 use anyhow::{Context, Result};
 use std::rc::Rc;
 
@@ -27,6 +30,8 @@ impl TextureArgs {
 #[derive(Clone)]
 pub enum TextureSource {
     Asset(Asset),
+    /// Loaded from the host's user-writable save store (e.g. `#SYSTEM_save_path/0001/thum.npf`).
+    UserFile(Vec<u8>),
     Screen,
     Video,
     Color(u32),
@@ -109,6 +114,7 @@ impl Scene {
         &self,
         source: &[u8],
         record_gallery: bool,
+        user_reader: Option<UserFileReader<'_>>,
     ) -> Result<Option<(LoadedImage, Option<Vec<u8>>)>> {
         match source {
             b"" => return Ok(None),
@@ -143,6 +149,25 @@ impl Scene {
             }
             _ => {}
         }
+        // Route `#SYSTEM_save_path` images (e.g. save slot `thum.npf`) to `Host::read_user_file`.
+        if let Some(read_user) = user_reader {
+            if let Some(bytes) = read_user(source)? {
+                let Some(surface) = decode_image(&bytes)
+                    .with_context(|| format!("loading user texture {}", display_bytes(source)))?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some((
+                    LoadedImage {
+                        source: TextureSource::UserFile(source.to_vec()),
+                        source_path: Some(source.to_vec()),
+                        surface: Rc::new(surface),
+                        filter: SurfaceFilter::default(),
+                    },
+                    None,
+                )));
+            }
+        }
         let Some(asset) = self.vfs.find(source)? else {
             return Ok(None);
         };
@@ -173,16 +198,17 @@ impl Scene {
         &self,
         scope: SceneScope<'_>,
         source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
     ) -> Result<Option<(LoadedImage, Option<Vec<u8>>)>> {
         if matches!(source, b"" | b"SCREEN" | b"VIDEO") {
-            return self.file_image(source, true);
+            return self.file_image(source, true, user_reader);
         }
         if source.contains(&b'/') {
             if let Some(image) = self.named_image(scope, source) {
                 return Ok(Some((image, None)));
             }
         }
-        match self.file_image(source, true)? {
+        match self.file_image(source, true, user_reader)? {
             Some(found) => Ok(Some(found)),
             None => Ok(self.named_image(scope, source).map(|image| (image, None))),
         }
@@ -194,11 +220,14 @@ impl Scene {
         &self,
         scope: SceneScope<'_>,
         source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
     ) -> Result<Option<LoadedImage>> {
         if matches!(source, b"" | b"SCREEN" | b"VIDEO") {
-            return Ok(self.file_image(source, false)?.map(|(image, _)| image));
+            return Ok(self
+                .file_image(source, false, user_reader)?
+                .map(|(image, _)| image));
         }
-        match self.file_image(source, false)? {
+        match self.file_image(source, false, user_reader)? {
             Some((image, _)) => Ok(Some(image)),
             None => Ok(self.named_image(scope, source)),
         }
@@ -209,9 +238,11 @@ impl Scene {
         &mut self,
         scope: SceneScope<'_>,
         args: &TextureArgs,
+        user_reader: Option<UserFileReader<'_>>,
         audio: &mut dyn AudioBackend,
     ) -> Result<Option<Vec<u8>>> {
-        let Some((image, gallery)) = self.texture_image_source(scope, &args.source)? else {
+        let Some((image, gallery)) = self.texture_image_source(scope, &args.source, user_reader)?
+        else {
             return Ok(None);
         };
         let Some((target_manager, canonical_name)) =
@@ -250,7 +281,6 @@ impl Scene {
                     })
                 },
             );
-            self.refresh_spans();
         } else {
             self.remove_at(target_manager, &canonical_name, audio);
         }
@@ -271,6 +301,7 @@ impl Scene {
         w_tok: &[u8],
         h_tok: &[u8],
         source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
         audio: &mut dyn AudioBackend,
     ) -> Result<Option<Vec<u8>>> {
         let (Some(src_x), Some(src_y), Some(w), Some(h)) = (
@@ -284,7 +315,7 @@ impl Scene {
         if w <= 0 || h <= 0 || name.is_empty() {
             return Ok(None);
         }
-        let Some((image, gallery)) = self.texture_image_source(scope, source)? else {
+        let Some((image, gallery)) = self.texture_image_source(scope, source, user_reader)? else {
             return Ok(None);
         };
         let Some((target_manager, canonical_name)) =
@@ -328,7 +359,6 @@ impl Scene {
                     })
                 },
             );
-            self.refresh_spans();
         } else {
             self.remove_at(target_manager, &canonical_name, audio);
         }
@@ -346,6 +376,7 @@ impl Scene {
         w_tok: &[u8],
         h_tok: &[u8],
         source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
         audio: &mut dyn AudioBackend,
     ) -> Result<Option<Vec<u8>>> {
         let (Some(src_x), Some(src_y), Some(w), Some(h)) = (
@@ -359,7 +390,7 @@ impl Scene {
         if w <= 0 || h <= 0 || name.is_empty() {
             return Ok(None);
         }
-        let Some((image, gallery)) = self.file_image(source, true)? else {
+        let Some((image, gallery)) = self.file_image(source, true, user_reader)? else {
             return Ok(None);
         };
         let Some((target_manager, canonical_name)) =
@@ -457,6 +488,7 @@ impl Scene {
         scope: SceneScope<'_>,
         target: &[u8],
         source: &[u8],
+        user_reader: Option<UserFileReader<'_>>,
     ) -> Result<()> {
         if target.is_empty() || source.is_empty() {
             return Ok(());
@@ -465,7 +497,7 @@ impl Scene {
         if ids.is_empty() {
             return Ok(());
         }
-        let Some(new_image) = self.mask_image_source(scope, source)? else {
+        let Some(new_image) = self.mask_image_source(scope, source, user_reader)? else {
             return Ok(());
         };
         for id in ids {
@@ -479,6 +511,7 @@ impl Scene {
                     // Native `0x442908..0x4429F3`: rebuilds default `0x470A40` quad corners while
                     // copying the previous pivot (`+0xd8/+0xe0`) verbatim without shifting corners.
                     tex.node.corners_mode = crate::render::QuadCornersMode::Default;
+                    tex.node.invalidate_spans();
                 }
                 Some(Object::Image { image, .. }) | Some(Object::Mask { image, .. }) => {
                     *image = new_image.clone();
@@ -486,7 +519,6 @@ impl Scene {
                 _ => {}
             }
         }
-        self.refresh_spans();
         Ok(())
     }
 }

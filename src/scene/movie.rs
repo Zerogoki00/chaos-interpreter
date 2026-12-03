@@ -8,18 +8,17 @@ use std::ops::Deref;
 use std::path::Path;
 use std::rc::Rc;
 
-/// Reserved audio track ID for fullscreen foreground `MoviePlay` (never collides with scene `ObjectId`).
-pub const FOREGROUND_MOVIE_SOUND_ID: SoundId = SoundId(u64::MAX);
-
 /// Fullscreen foreground movie started by `MoviePlay(path, allowInterrupt)` (`0x40F150`, `0x4560C0`).
 pub struct ForegroundMovie {
     pub guest_path: Vec<u8>,
     pub allow_interrupt: bool,
     pub saved_skip: i32,
+    sound_id: SoundId,
     decoder: MovieDecoder,
     started_at: u64,
     last_copy: u64,
     has_audio: bool,
+    pub(crate) menu_suspended: bool,
 }
 
 impl ForegroundMovie {
@@ -36,20 +35,27 @@ impl ForegroundMovie {
         else {
             return Ok(None);
         };
-        let has_audio = audio.create_movie_audio(FOREGROUND_MOVIE_SOUND_ID, file)?;
+        let sound_id = SoundId::next();
+        let has_audio = audio.create_movie_audio(sound_id, file)?;
         if has_audio {
-            audio.set_loop(FOREGROUND_MOVIE_SOUND_ID, false);
-            audio.set_playback(FOREGROUND_MOVIE_SOUND_ID, Playback::Playing);
+            audio.set_loop(sound_id, false);
+            audio.set_playback(sound_id, Playback::Playing);
         }
         Ok(Some(Self {
             guest_path,
             allow_interrupt,
             saved_skip,
+            sound_id,
             decoder,
             started_at: now,
             last_copy: now,
             has_audio,
+            menu_suspended: false,
         }))
+    }
+
+    pub fn sound_id(&self) -> SoundId {
+        self.sound_id
     }
 
     pub fn path(&self) -> &Path {
@@ -112,15 +118,17 @@ impl ForegroundMovie {
             guest_path,
             allow_interrupt,
             saved_skip,
+            sound_id: SoundId::next(),
             decoder,
             started_at,
             last_copy,
             has_audio: false,
+            menu_suspended: false,
         })
     }
 
     pub fn next_deadline(&self, now: u64) -> Option<u64> {
-        if self.decoder.finished() {
+        if self.decoder.finished() || self.menu_suspended {
             return None;
         }
         if let Some(dur) = self.decoder.duration_ms().filter(|&d| d > 0) {
@@ -134,7 +142,7 @@ impl ForegroundMovie {
     }
 
     pub fn advance_to(&mut self, now: u64, audio: &mut dyn AudioBackend) -> Result<()> {
-        if self.decoder.finished() {
+        if self.decoder.finished() || self.menu_suspended {
             return Ok(());
         }
         let elapsed = now.saturating_sub(self.started_at);
@@ -151,7 +159,7 @@ impl ForegroundMovie {
             })?;
             self.last_copy = now;
             if self.decoder.finished() && self.has_audio {
-                audio.remove(FOREGROUND_MOVIE_SOUND_ID);
+                audio.remove(self.sound_id);
                 self.has_audio = false;
             }
         }
@@ -160,8 +168,26 @@ impl ForegroundMovie {
 
     pub fn stop(&mut self, audio: &mut dyn AudioBackend) {
         if self.has_audio {
-            audio.remove(FOREGROUND_MOVIE_SOUND_ID);
+            audio.remove(self.sound_id);
             self.has_audio = false;
+        }
+    }
+
+    pub(crate) fn suspend_for_overlay(&mut self, audio: &mut dyn AudioBackend) {
+        if !self.decoder.finished() && !self.menu_suspended {
+            self.menu_suspended = true;
+            if self.has_audio {
+                audio.set_playback(self.sound_id, Playback::Paused);
+            }
+        }
+    }
+
+    pub(crate) fn resume_from_overlay(&mut self, audio: &mut dyn AudioBackend) {
+        if self.menu_suspended {
+            self.menu_suspended = false;
+            if self.has_audio && !self.decoder.finished() {
+                audio.set_playback(self.sound_id, Playback::Playing);
+            }
         }
     }
 }
@@ -176,6 +202,7 @@ pub(crate) enum MovieClock {
 /// A scene movie owns its decoder and presents the current sample through the sprite compositor.
 pub struct Movie {
     pub(crate) node: Node,
+    pub(crate) sound_id: SoundId,
     pub(crate) guest_path: Vec<u8>,
     pub(crate) packed_alpha: bool,
     decoder: MovieDecoder,
@@ -184,13 +211,14 @@ pub struct Movie {
     pub(crate) last_copy: u64,
     pub(crate) seek_offset_ms: u64,
     pub(crate) has_audio: bool,
+    pub(crate) menu_suspended: bool,
     pub(crate) filtered_surface: Option<Rc<ImageSurface>>,
     pub(crate) filter: SurfaceFilter,
 }
 
 impl Movie {
     pub fn sound_id(&self) -> SoundId {
-        SoundId(self.node.id.0)
+        self.sound_id
     }
 
     pub fn has_audio(&self) -> bool {
@@ -341,6 +369,7 @@ impl Movie {
         }
         Ok(Self {
             node,
+            sound_id: SoundId::next(),
             guest_path,
             packed_alpha,
             decoder,
@@ -349,12 +378,34 @@ impl Movie {
             last_copy,
             seek_offset_ms,
             has_audio: false,
+            menu_suspended: false,
             filtered_surface: None,
             filter: SurfaceFilter::default(),
         })
     }
 
+    pub(super) fn suspend_for_overlay(&mut self, audio: &mut dyn AudioBackend) {
+        if matches!(self.clock, MovieClock::Playing { .. }) && !self.menu_suspended {
+            self.menu_suspended = true;
+            if self.has_audio {
+                audio.set_playback(self.sound_id(), Playback::Paused);
+            }
+        }
+    }
+
+    pub(super) fn resume_from_overlay(&mut self, audio: &mut dyn AudioBackend) {
+        if self.menu_suspended {
+            self.menu_suspended = false;
+            if self.has_audio && matches!(self.clock, MovieClock::Playing { .. }) {
+                audio.set_playback(self.sound_id(), Playback::Playing);
+            }
+        }
+    }
+
     pub(super) fn advance_to(&mut self, now: u64, audio: &mut dyn AudioBackend) -> Result<()> {
+        if self.menu_suspended {
+            return Ok(());
+        }
         let MovieClock::Playing { started_at } = self.clock else {
             return Ok(());
         };
@@ -527,15 +578,15 @@ impl Scene {
             } else {
                 MovieClock::Playing { started_at: now }
             };
-            let next_id = super::ObjectId(self.last_order + 1);
-            let has_audio = audio.create_movie_audio(SoundId(next_id.0), &file)?;
+            let sound_id = SoundId::next();
+            let has_audio = audio.create_movie_audio(sound_id, &file)?;
             if has_audio {
-                audio.set_loop(SoundId(next_id.0), looping);
+                audio.set_loop(sound_id, looping);
                 if matches!(clock, MovieClock::Playing { .. }) {
-                    audio.set_playback(SoundId(next_id.0), Playback::Playing);
+                    audio.set_playback(sound_id, Playback::Playing);
                 }
             }
-            let id = self.insert_object(
+            self.insert_object(
                 target_manager,
                 &canonical_name,
                 Kind::Movie,
@@ -546,6 +597,7 @@ impl Scene {
                 |node| {
                     Object::Movie(Box::new(Movie {
                         node,
+                        sound_id,
                         guest_path: path.to_vec(),
                         packed_alpha,
                         decoder,
@@ -554,13 +606,12 @@ impl Scene {
                         last_copy: now,
                         seek_offset_ms: 0,
                         has_audio,
+                        menu_suspended: false,
                         filtered_surface: None,
                         filter: SurfaceFilter::default(),
                     }))
                 },
             );
-            debug_assert_eq!(id, next_id);
-            self.refresh_spans();
         } else {
             self.remove_at(target_manager, &canonical_name, audio);
         }

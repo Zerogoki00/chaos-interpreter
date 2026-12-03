@@ -1,7 +1,21 @@
-use super::{Kind, Node, Object, ObjectId, Scene, SceneScope};
+use super::{Node, Object, ObjectId, Scene, SceneScope};
 use crate::sound::{AudioBackend, NullAudio, Playback};
 
 pub(crate) const STATES: [&[u8]; 4] = [b"MouseUsual", b"MouseOver", b"MouseLeave", b"MouseClick"];
+
+/// Interactive widget category managed by the scene focus/pointer router.
+/// Designed to generalize cleanly across `CreateChoice` and Phase 5 `CreateScrollbar` / `CreateBacklog`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InteractiveKind {
+    Choice,
+}
+
+/// Currently focused interactive target in the scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusTarget {
+    pub id: ObjectId,
+    pub kind: InteractiveKind,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProcessEvent {
@@ -28,9 +42,27 @@ pub enum ProcessEvent {
     },
 }
 
+impl Object {
+    pub(crate) fn interactive_kind(&self) -> Option<InteractiveKind> {
+        match self {
+            Self::Choice { .. } => Some(InteractiveKind::Choice),
+            _ => None,
+        }
+    }
+}
+
 impl Scene {
+    pub fn focused_target(&self) -> Option<FocusTarget> {
+        let id = self.focus?;
+        let kind = self.objects.get(&id)?.interactive_kind()?;
+        Some(FocusTarget { id, kind })
+    }
+
     pub fn focused_choice(&self) -> Option<&[u8]> {
-        self.node(self.focus?).map(|n| n.name.as_slice())
+        let target = self.focused_target()?;
+        (target.kind == InteractiveKind::Choice)
+            .then(|| self.node(target.id).map(|n| n.name.as_slice()))
+            .flatten()
     }
 
     pub fn take_process_events(&mut self) -> Vec<ProcessEvent> {
@@ -183,16 +215,39 @@ impl Scene {
         }
     }
 
-    fn choice_of(&self, node: &Node) -> Option<ObjectId> {
+    fn interactive_owner_of(&self, node: &Node) -> Option<FocusTarget> {
         let mut cursor = Some(node.id);
         while let Some(id) = cursor {
-            let current = self.node(id)?;
-            if current.kind == Kind::Choice {
-                return Some(id);
+            let obj = self.objects.get(&id)?;
+            if let Some(kind) = obj.interactive_kind() {
+                return Some(FocusTarget { id, kind });
             }
-            cursor = current.parent;
+            cursor = obj.node().parent;
         }
         None
+    }
+
+    fn interactive_hit_children(&self, target: FocusTarget) -> Vec<&Node> {
+        match target.kind {
+            InteractiveKind::Choice => self
+                .node(target.id)
+                .map_or_else(Vec::new, |choice| self.default_hit_children(choice)),
+        }
+    }
+
+    pub(crate) fn target_matches_choice(
+        &self,
+        manager: u64,
+        choice_name: &[u8],
+        case_target: &[u8],
+    ) -> bool {
+        if case_target.starts_with(b"@") {
+            let Some(node) = self.node_at(manager, choice_name) else {
+                return false;
+            };
+            return self.matches(node, case_target, Some(manager));
+        }
+        choice_name == case_target
     }
 
     pub(super) fn choice_visible(&self, node: &Node) -> bool {
@@ -246,14 +301,17 @@ impl Scene {
         let target = position.and_then(|(x, y)| {
             self.objects
                 .values()
-                .filter_map(|obj| match obj {
-                    Object::Choice { node, .. } if managers.contains(&node.manager) => Some(node),
-                    _ => None,
+                .filter_map(|obj| {
+                    let kind = obj.interactive_kind()?;
+                    let node = obj.node();
+                    managers
+                        .contains(&node.manager)
+                        .then_some(FocusTarget { id: node.id, kind })
                 })
-                .flat_map(|choice| {
-                    self.default_hit_children(choice)
+                .flat_map(|owner| {
+                    self.interactive_hit_children(owner)
                         .into_iter()
-                        .map(move |node| (node, choice.id))
+                        .map(move |node| (node, owner.id))
                 })
                 .filter(|(node, _)| self.hit(node, x, y))
                 .max_by_key(|(node, _)| (node.priority, node.id))
@@ -274,33 +332,37 @@ impl Scene {
     ) -> Option<(i32, i32)> {
         let direction = direction.to_ascii_uppercase();
         let origin = self
-            .focus
-            .filter(|&id| self.node(id).is_some_and(|n| managers.contains(&n.manager)))
+            .focused_target()
+            .filter(|t| {
+                self.node(t.id)
+                    .is_some_and(|n| managers.contains(&n.manager))
+            })
             .or_else(|| {
-                self.objects.values().find_map(|obj| match obj {
-                    Object::Choice { node, .. } if managers.contains(&node.manager) => {
-                        Some(node.id)
-                    }
-                    _ => None,
+                self.objects.values().find_map(|obj| {
+                    let kind = obj.interactive_kind()?;
+                    let node = obj.node();
+                    managers
+                        .contains(&node.manager)
+                        .then_some(FocusTarget { id: node.id, kind })
                 })
             })?;
         let target = self
-            .default_hit_children(self.node(origin)?)
+            .interactive_hit_children(origin)
             .into_iter()
             .find_map(|n| self.links.get(&(n.id, direction.clone())))
             .and_then(|&id| self.node(id))
             .filter(|n| managers.contains(&n.manager));
         if let Some(target) = target {
-            let choice = self.choice_of(target)?;
+            let owner = self.interactive_owner_of(target)?;
             let (w, h) = self.dimensions(target);
             let center = (
                 target.x.saturating_add(w / 2),
                 target.y.saturating_add(h / 2),
             );
-            self.focus_in(managers, Some(choice), audio);
+            self.focus_in(managers, Some(owner.id), audio);
             Some(center)
         } else {
-            self.focus_in(managers, Some(origin), audio);
+            self.focus_in(managers, Some(origin.id), audio);
             None
         }
     }
@@ -315,13 +377,16 @@ impl Scene {
         managers: &[u64],
         audio: &mut dyn AudioBackend,
     ) -> Option<(u64, Vec<u8>)> {
-        let id = self.focus?;
-        let choice = self.node(id)?;
+        let target = self.focused_target()?;
+        if target.kind != InteractiveKind::Choice {
+            return None;
+        }
+        let choice = self.node(target.id)?;
         if !managers.contains(&choice.manager) {
             return None;
         }
         let result = (choice.manager, choice.name.clone());
-        self.activate_state(id, b"MouseClick", audio);
+        self.activate_state(target.id, b"MouseClick", audio);
         Some(result)
     }
 }

@@ -124,6 +124,7 @@ fn tex(scene: &mut Scene, name: &[u8], file: &[u8]) -> Result<()> {
             y: b"0".into(),
             source: file.into(),
         },
+        None,
         &mut NullAudio,
     )?;
     Ok(())
@@ -636,6 +637,7 @@ fn tree_links_and_subtree_deletion_clean_up_nested_processes_and_sounds() -> Res
             function: b"Tick".into(),
         }]
     );
+    let sfx_audio_id = s.sounds().get(b"root/branch/sfx").unwrap().sound_id;
     audio.calls.clear();
 
     command_in(
@@ -654,7 +656,7 @@ fn tree_links_and_subtree_deletion_clean_up_nested_processes_and_sounds() -> Res
         s.take_process_events(),
         vec![ProcessEvent::Delete { id: worker_id }]
     );
-    assert_eq!(audio.calls, vec![AudioCall::Remove(SoundId(sound_id.0))]);
+    assert_eq!(audio.calls, vec![AudioCall::Remove(sfx_audio_id)]);
 
     // Replacing `root/sibling` removes the old node from `root.children` and appends the new one.
     rect(&mut s, b"root/sibling", 5, b"blue")?;

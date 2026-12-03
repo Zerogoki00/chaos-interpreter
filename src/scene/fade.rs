@@ -54,7 +54,7 @@ impl Scene {
         if ids.is_empty() {
             return Ok(());
         }
-        let now = self.now;
+        let now = self.action_now;
         let ease = Ease::parse(args.ease.as_deref().unwrap_or_default());
         let token = args.opacity.as_deref().context("missing Fade argument 3")?;
         let relative = token.strip_prefix(b"@");

@@ -1,6 +1,6 @@
 use super::read_text::script_basename;
 use super::select::Selection;
-use super::{Activation, Chapter, FrameId, Vm};
+use super::{Activation, Chapter, FrameId, Value, Vm};
 use crate::host::HostRequest;
 use crate::scene::{
     decimal, integer_token, ActionMask, ActionWaitState, ObjectId, ProcessEvent, Scene, TextEvent,
@@ -135,7 +135,7 @@ pub(crate) enum Wake {
 }
 
 impl Wake {
-    fn from_wait_kind(now: u64, kind: WaitKind) -> Self {
+    fn from_wait_kind(now: u64, kind: WaitKind, play_speed_mult: f64) -> Self {
         match kind {
             WaitKind::Time { ms } => Self::Time(now.saturating_add(ms)),
             WaitKind::Key { timeout_ms } => Self::Key(timeout_ms.map(|ms| now.saturating_add(ms))),
@@ -148,13 +148,28 @@ impl Wake {
                 manager,
                 target,
                 mask,
-                timeout: timeout_ms.map(|ms| now.saturating_add(ms)),
+                timeout: timeout_ms.map(|ms| {
+                    // Native `0x439A50`: `(unsigned int)((double)elapsed * sub_466A20()) >= a4`.
+                    let scaled = if (play_speed_mult - 1.0).abs() < f64::EPSILON || ms == 0 {
+                        ms
+                    } else {
+                        ((ms as f64) / play_speed_mult.max(f64::MIN_POSITIVE)).ceil() as u64
+                    };
+                    now.saturating_add(scaled)
+                }),
             },
             WaitKind::Movie => Self::Movie,
         }
     }
 
-    fn ready(&self, now: u64, skip: bool, scene: &Scene, audio: &dyn AudioBackend) -> bool {
+    fn ready(
+        &self,
+        now: u64,
+        skip: bool,
+        play_speed_mult: f64,
+        scene: &Scene,
+        audio: &dyn AudioBackend,
+    ) -> bool {
         match self {
             Self::Time(end) => now >= *end,
             Self::Key(end) => skip || end.is_some_and(|limit| now >= limit),
@@ -166,7 +181,13 @@ impl Wake {
             } => {
                 timeout.is_some_and(|limit| now >= limit)
                     || matches!(
-                        scene.action_wait_state(Some(*manager), target, *mask, audio),
+                        scene.action_wait_state_scaled(
+                            Some(*manager),
+                            target,
+                            *mask,
+                            play_speed_mult,
+                            audio
+                        ),
                         ActionWaitState::Idle
                     )
             }
@@ -198,7 +219,13 @@ impl Wake {
                 target,
                 mask,
                 timeout,
-            } => match scene.action_wait_state(Some(*manager), target, *mask, audio) {
+            } => match scene.action_wait_state_scaled(
+                Some(*manager),
+                target,
+                *mask,
+                text_params.play_speed_mult,
+                audio,
+            ) {
                 ActionWaitState::Idle => Some(now),
                 ActionWaitState::Active { next_ms } => {
                     let mut best = next_ms.map(|ms| now.saturating_add(ms));
@@ -254,9 +281,7 @@ pub(super) fn inline_action_wait(
 }
 
 /// Standalone `WaitAction` / `WaitPlay` / `WaitFade` / `WaitMove` / `WaitZoom` / `WaitRotate` / `WaitShake`
-/// timeout parser matching native `0x40CBD0`–`0x40D410` -> `0x439A50`:
-/// omitted, 4-char ASCII case-insensitive `"NULL"` prefix, exact `"TRUE"`, or negative integer -> unbounded (`None`);
-/// `0` (or unrecognized non-numeric string) -> immediate return; positive integer -> bounded `Some(ms)`.
+/// timeout parser matching native `0x40CBD0`–`0x40D410` -> `0x439A50`.
 pub(super) fn standalone_action_wait(
     manager: u64,
     target: &[u8],
@@ -293,12 +318,13 @@ pub(super) fn standalone_action_wait(
 
 impl Vm {
     pub(crate) fn text_tick_params(&self) -> TextTickParams<'_> {
+        let overlay = self.is_overlay_active();
         TextTickParams {
-            play_speed_mult: self.system.play_speed_multiplier(),
+            play_speed_mult: self.play_speed_multiplier(),
             text_speed: self.system.text_speed,
             text_interval: self.system.text_interval,
-            skip: self.system.skip,
-            text_auto: self.system.text_auto,
+            skip: if overlay { 0 } else { self.system.skip },
+            text_auto: !overlay && self.system.text_auto,
             text_auto_lock: self.system.text_auto_lock,
             auto_wait_per_character: self.system.auto_wait_per_character,
             auto_text_break_voice: self.system.auto_text_break_voice,
@@ -311,24 +337,26 @@ impl Vm {
     }
 
     pub(crate) fn tick_texts(&mut self) -> Result<()> {
-        if self.scene.is_none() {
+        if self.active_ctx().scene.is_none() {
             return Ok(());
         }
-        // Identify the active chapter file for per-file read-text checkpoints.
+        let is_overlay = self.is_overlay_active();
         let active_chapter = self
+            .active_ctx()
             .processes
             .first()
             .and_then(|p| p.stack.last())
             .map(|a| (a.chapter, a.id.slot));
         let skip_absolute = self.system.skip_absolute;
+        let play_speed_mult = self.play_speed_multiplier();
         let mut cancel_skip = false;
         let events = {
             let params = TextTickParams {
-                play_speed_mult: self.system.play_speed_multiplier(),
+                play_speed_mult,
                 text_speed: self.system.text_speed,
                 text_interval: self.system.text_interval,
-                skip: self.system.skip,
-                text_auto: self.system.text_auto,
+                skip: if is_overlay { 0 } else { self.system.skip },
+                text_auto: !is_overlay && self.system.text_auto,
                 text_auto_lock: self.system.text_auto_lock,
                 auto_wait_per_character: self.system.auto_wait_per_character,
                 auto_text_break_voice: self.system.auto_text_break_voice,
@@ -338,15 +366,18 @@ impl Vm {
                 icon_pos_x: self.system.position_x_text_icon,
                 icon_pos_y: self.system.position_y_text_icon,
             };
-            let scene = self.scene.as_mut().unwrap();
+            let scene = match self.overlay.as_mut() {
+                Some(ov) => ov.scene.as_mut().unwrap(),
+                None => self.gameplay.scene.as_mut().unwrap(),
+            };
             scene.text_erase = self.system.text_erase;
             let audio = self.host.audio_mut();
             let read_text = &mut self.read_text;
             let sources = &self.sources;
             let mut check_read = |source_file: Option<&[u8]>, file_offset: usize| -> bool {
-                // Native `0x40B9C0:247` + `0x46BEB0:53`: check read-text bitmap in the `Text`
-                // object's own owning script file (not `nss/function.nss` when `TypeBegin` is on
-                // top of the call stack!).
+                if is_overlay {
+                    return true;
+                }
                 let file = source_file
                     .and_then(|wanted| {
                         sources
@@ -370,11 +401,7 @@ impl Vm {
         };
         if cancel_skip {
             self.system.skip = 0;
-            if self.variables.get(b"$SYSTEM_skip").is_some() {
-                let _ = self
-                    .variables
-                    .set(b"$SYSTEM_skip", super::Value::Number(0.0));
-            }
+            let _ = self.variables.set(b"$SYSTEM_skip", Value::Number(0.0));
         }
         for event in events {
             match event {
@@ -392,24 +419,32 @@ impl Vm {
                     )?;
                 }
                 TextEvent::BacklogVoice { path, class } => {
-                    self.backlog.push_voice(&path, &class);
+                    if !is_overlay {
+                        self.backlog.push_voice(&path, &class);
+                    }
                 }
                 TextEvent::BacklogChar(code) => {
-                    self.backlog.push_char(code);
+                    if !is_overlay {
+                        self.backlog.push_char(code);
+                    }
                 }
                 TextEvent::BacklogNewline => {
-                    self.backlog.push_newline();
+                    if !is_overlay {
+                        self.backlog.push_newline();
+                    }
+                }
+                TextEvent::LastTextClear => {
+                    self.clear_last_text();
+                }
+                TextEvent::LastTextChar(code) => {
+                    self.push_last_text_char(code);
                 }
                 TextEvent::ClearTextErase => {
                     self.system.text_erase = false;
-                    if let Some(scene) = &mut self.scene {
-                        scene.text_erase = false;
-                    }
-                    if self.variables.get(b"$SYSTEM_text_erase").is_some() {
-                        let _ = self
-                            .variables
-                            .set(b"$SYSTEM_text_erase", super::Value::Number(0.0));
-                    }
+                    self.set_scene_text_erase(false);
+                    let _ = self
+                        .variables
+                        .set(b"$SYSTEM_text_erase", Value::Number(0.0));
                 }
             }
         }
@@ -423,18 +458,22 @@ impl Vm {
         source_file: Option<&[u8]>,
         body_offset: usize,
     ) -> Result<()> {
-        let fg = self.processes.first();
-        let Some((chapter, prefix)) = fg
-            .and_then(|p| p.stack.last())
-            .map(|a| (a.chapter, a.prefix.clone()))
-        else {
-            if let Some(scene) = &mut self.scene {
-                scene.complete_text_inline(text_id, self.now_ms);
+        let (chapter_prefix, clock_ms) = {
+            let ctx = self.active_ctx();
+            (
+                ctx.processes
+                    .first()
+                    .and_then(|p| p.stack.last())
+                    .map(|a| (a.chapter, a.prefix.clone())),
+                ctx.clock_ms,
+            )
+        };
+        let Some((chapter, prefix)) = chapter_prefix else {
+            if let Some(scene) = self.active_ctx_mut().scene.as_mut() {
+                scene.complete_text_inline(text_id, clock_ms);
             }
             return Ok(());
         };
-        // Find matching Kind::Inline frame at `body_offset` in the Text's own source file first
-        // (`0x46F720`), falling back to `chapter.slots()` for legacy snapshots.
         let find_in_slot = |slot: usize| -> Option<FrameId> {
             self.sources
                 .files
@@ -470,97 +509,134 @@ impl Vm {
             })
             .or_else(|| chapter.slots().find_map(find_in_slot));
         let Some(entry) = found else {
-            if let Some(scene) = &mut self.scene {
-                scene.complete_text_inline(text_id, self.now_ms);
+            if let Some(scene) = self.active_ctx_mut().scene.as_mut() {
+                scene.complete_text_inline(text_id, clock_ms);
             }
             return Ok(());
         };
         let mut worker = Process::new(None, prefix, entry, body_offset, chapter);
         worker.inline_owner = Some(text_id);
-        if let Some(i) = self
-            .processes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find_map(|(i, p)| {
-                (p.object_id.is_none() && p.inline_owner.is_none() && p.stack.is_empty())
-                    .then_some(i)
-            })
-        {
-            self.processes[i] = worker;
+        let ctx = self.active_ctx_mut();
+        if let Some(i) = ctx.processes.iter().enumerate().skip(1).find_map(|(i, p)| {
+            (p.object_id.is_none() && p.inline_owner.is_none() && p.stack.is_empty()).then_some(i)
+        }) {
+            ctx.processes[i] = worker;
         } else {
-            self.processes.push(worker);
+            ctx.processes.push(worker);
         }
         Ok(())
     }
 
-    /// Retire any inline `{...}` workers whose owning `Text` object no longer exists in the scene
-    /// (deleted, replaced by a new `LoadText`/`CreateText`, or disused-pruned).
+    /// Retire any inline `{...}` workers whose owning `Text` object no longer exists in the scene.
     pub(super) fn reconcile_inline_workers(&mut self) {
-        let Some(scene) = &self.scene else {
+        let ctx = self.active_ctx_mut();
+        let Some(scene) = &ctx.scene else {
             return;
         };
-        for i in 1..self.processes.len() {
-            if let Some(owner) = self.processes[i].inline_owner {
+        for i in 1..ctx.processes.len() {
+            if let Some(owner) = ctx.processes[i].inline_owner {
                 if scene.node(owner).is_none() {
-                    self.processes[i].stop();
-                    self.processes[i].inline_owner = None;
-                    self.processes[i].prefix = None;
+                    ctx.processes[i].stop();
+                    ctx.processes[i].inline_owner = None;
+                    ctx.processes[i].prefix = None;
                 }
             }
         }
     }
 
-    /// Wake active `Wait(ms)` (`Wake::Time`) processes on skip press edge, matching native
-    /// `0x466B30:20` (`SetEvent(dword_566BEC)`) -> `0x40DA70:94-96`.
+    /// Wake active `Wait(ms)` (`Wake::Time`) processes and rescale bounded `WaitAction` timeouts
+    /// on skip press edge (`0x466B30:20`, `0x439A50`).
     pub(super) fn wake_time_waits_for_skip(&mut self) {
-        for process in self.processes.iter_mut().filter(|p| !p.paused) {
-            if matches!(
-                process.wait,
+        let ctx = self.active_ctx_mut();
+        let now = ctx.clock_ms;
+        for process in ctx.processes.iter_mut().filter(|p| !p.paused) {
+            match &mut process.wait {
                 Some(Wait::Call {
-                    on: Wake::Time(_),
+                    on: Wake::Time(_), ..
+                }) => {
+                    process.resume();
+                }
+                Some(Wait::Call {
+                    on:
+                        Wake::Action {
+                            timeout: Some(limit),
+                            ..
+                        },
                     ..
-                })
-            ) {
-                process.resume();
+                }) if *limit > now => {
+                    let rem = limit.saturating_sub(now);
+                    *limit = now.saturating_add(((rem as f64) / 32.0).ceil() as u64);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Wake active `Wait::Choice` processes in the active context (`SetEvent(dword_566BF0)`),
+    /// re-entering the `select` body with `selected_choice = None` so pre-case checks run.
+    pub(crate) fn wake_choice_waits(&mut self) {
+        let ctx = self.active_ctx_mut();
+        for process in ctx.processes.iter_mut().filter(|p| !p.paused) {
+            if let Some(Wait::Choice(selection)) = process.wait {
+                if let Some(top) = process.stack.last_mut() {
+                    top.pc = selection.body + 1;
+                    top.selecting = Some((selection, None));
+                    process.wait = None;
+                }
             }
         }
     }
 
     fn finish_foreground_movie(&mut self) {
-        let saved_skip = if let Some(scene) = &mut self.scene {
-            if let Some(mut fg) = scene.foreground_movie.take() {
-                fg.stop(self.host.audio_mut());
-                Some(fg.saved_skip)
+        let saved_skip = {
+            let (scene, host) = self.active_scene_and_host_mut();
+            if let Some(scene) = scene {
+                if let Some(mut fg) = scene.foreground_movie.take() {
+                    fg.stop(host.audio_mut());
+                    Some(fg.saved_skip)
+                } else {
+                    None
+                }
             } else {
                 None
             }
-        } else {
-            None
         };
         if let Some(skip) = saved_skip {
             if !self.system.skip_lock {
                 self.system.skip = skip;
-                if self.variables.get(b"$SYSTEM_skip").is_some() {
-                    let _ = self
-                        .variables
-                        .set(b"$SYSTEM_skip", super::Value::Number(f64::from(skip)));
-                }
+                let _ = self
+                    .variables
+                    .set(b"$SYSTEM_skip", Value::Number(f64::from(skip)));
             }
         }
     }
 
-    /// Set the monotonic host clock in milliseconds and sample active scene actions.
+    /// Advance the monotonic host clock in milliseconds and sample only the active execution context
+    /// (keeping gameplay's logical clock frozen while an overlay runs, while streaming live BGM).
     pub fn advance_to(&mut self, ms: u64) -> Result<()> {
-        ensure!(ms >= self.now_ms, "guest clock cannot move backwards");
-        self.now_ms = ms;
+        ensure!(ms >= self.host_time_ms, "guest clock cannot move backwards");
+        let dt = ms.saturating_sub(self.host_time_ms);
+        self.host_time_ms = ms;
         self.host.set_guest_time_ms(ms);
-        if let Some(scene) = &mut self.scene {
-            scene.text_erase = self.system.text_erase;
-            scene.advance_to_with(ms, self.host.audio_mut())?;
+        let mult = self.play_speed_multiplier();
+        let text_erase = self.system.text_erase;
+        let ctx_ms = {
+            let ctx = self.active_ctx_mut();
+            ctx.clock_ms = ctx.clock_ms.saturating_add(dt);
+            ctx.clock_ms
+        };
+        {
+            let (scene, host) = self.active_scene_and_host_mut();
+            if let Some(scene) = scene {
+                scene.text_erase = text_erase;
+                scene.advance_to_scaled(ctx_ms, mult, ms, host.audio_mut())?;
+            } else {
+                host.audio_mut().sync_clock_ms(ms);
+            }
         }
         self.reconcile_inline_workers();
         if self
+            .active_ctx()
             .scene
             .as_ref()
             .and_then(|s| s.foreground_movie.as_ref())
@@ -575,35 +651,44 @@ impl Vm {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        let scene = self.scene.as_ref()?;
+        let ctx = self.active_ctx();
+        let scene = ctx.scene.as_ref()?;
         let audio = self.host.audio();
         let params = self.text_tick_params();
-        self.processes
+        let ctx_deadline = ctx
+            .processes
             .iter()
             .filter(|p| !p.paused)
             .filter_map(|p| match &p.wait {
-                Some(Wait::Call { on, .. }) => on.deadline(self.now_ms, &params, scene, audio),
+                Some(Wait::Call { on, .. }) => on.deadline(ctx.clock_ms, &params, scene, audio),
                 _ => None,
             })
-            .min()
+            .min()?;
+        Some(
+            self.host_time_ms
+                .saturating_add(ctx_deadline.saturating_sub(ctx.clock_ms)),
+        )
     }
 
     pub fn waiting_for_text_input(&self) -> bool {
-        self.scene
+        self.active_ctx()
+            .scene
             .as_ref()
             .is_some_and(Scene::waiting_for_text_input)
     }
 
     pub fn waiting_for_movie(&self) -> bool {
-        self.scene
+        self.active_ctx()
+            .scene
             .as_ref()
             .and_then(|s| s.foreground_movie.as_ref())
             .is_some_and(|fg| !fg.is_finished())
     }
 
     pub(super) fn choice_managers(&self) -> Vec<u64> {
+        let ctx = self.active_ctx();
         let mut managers = Vec::new();
-        for process in self.processes.iter().filter(|p| !p.paused) {
+        for process in ctx.processes.iter().filter(|p| !p.paused) {
             if matches!(process.wait, Some(Wait::Choice(_))) {
                 let manager = process.stack.last().unwrap().chapter.instance;
                 if !managers.contains(&manager) {
@@ -615,17 +700,19 @@ impl Vm {
     }
 
     pub fn waiting_for_choice(&self) -> bool {
-        self.processes
+        self.active_ctx()
+            .processes
             .iter()
             .any(|p| !p.paused && matches!(p.wait, Some(Wait::Choice(_))))
     }
 
     pub fn pointer(&mut self, point: Option<(i32, i32)>) {
-        self.pointer_position = point;
+        self.active_ctx_mut().pointer_position = point;
         let managers = self.choice_managers();
         if !managers.is_empty() {
-            if let Some(scene) = &mut self.scene {
-                scene.pointer_in(&managers, point, self.host.audio_mut());
+            let (scene, host) = self.active_scene_and_host_mut();
+            if let Some(scene) = scene {
+                scene.pointer_in(&managers, point, host.audio_mut());
             }
             let applied = self.apply_process_events();
             debug_assert!(applied.is_ok());
@@ -635,10 +722,10 @@ impl Vm {
     pub fn navigate(&mut self, direction: &[u8]) -> Option<(i32, i32)> {
         let managers = self.choice_managers();
         let center = if !managers.is_empty() {
-            let center = self
-                .scene
-                .as_mut()
-                .and_then(|scene| scene.navigate_in(&managers, direction, self.host.audio_mut()));
+            let center = {
+                let (scene, host) = self.active_scene_and_host_mut();
+                scene.and_then(|scene| scene.navigate_in(&managers, direction, host.audio_mut()))
+            };
             let applied = self.apply_process_events();
             debug_assert!(applied.is_ok());
             center
@@ -646,9 +733,8 @@ impl Vm {
             None
         };
         if let Some(point) = center {
-            self.pointer_position = Some(point);
+            self.active_ctx_mut().pointer_position = Some(point);
         }
-        self.key_pressed();
         center
     }
 
@@ -663,6 +749,7 @@ impl Vm {
 
     fn try_interrupt_foreground_movie(&mut self) -> bool {
         let Some(fg) = self
+            .active_ctx()
             .scene
             .as_ref()
             .and_then(|s| s.foreground_movie.as_ref())
@@ -673,7 +760,6 @@ impl Vm {
             self.finish_foreground_movie();
             self.wake_ready();
         }
-        // Always consume input while a foreground movie is on screen.
         true
     }
 
@@ -683,12 +769,17 @@ impl Vm {
         }
         let managers = self.choice_managers();
         if !managers.is_empty() {
-            if let Some((manager, name)) = self
-                .scene
-                .as_mut()
-                .and_then(|scene| scene.confirm_choice_in(&managers, self.host.audio_mut()))
-            {
-                for process in self.processes.iter_mut().filter(|p| !p.paused) {
+            let confirmed = {
+                let (scene, host) = self.active_scene_and_host_mut();
+                scene.and_then(|scene| scene.confirm_choice_in(&managers, host.audio_mut()))
+            };
+            if let Some((manager, name)) = confirmed {
+                for process in self
+                    .active_ctx_mut()
+                    .processes
+                    .iter_mut()
+                    .filter(|p| !p.paused)
+                {
                     let Some(Wait::Choice(selection)) = process.wait else {
                         continue;
                     };
@@ -697,34 +788,38 @@ impl Vm {
                         continue;
                     }
                     top.pc = selection.body + 1;
-                    top.selecting = Some((selection, name.clone()));
+                    top.selecting = Some((selection, Some(name.clone())));
                     process.wait = None;
                 }
                 let active = self.choice_managers();
-                if let Some(scene) = &mut self.scene {
+                if let Some(scene) = self.active_ctx_mut().scene.as_mut() {
                     scene.clear_inactive_focus(&active);
                 }
                 let applied = self.apply_process_events();
                 debug_assert!(applied.is_ok());
+                return;
             }
         }
         self.key_pressed();
     }
 
     /// Hold/release fast-skip (`Ctrl`), respecting `$SYSTEM_skip_lock`, `$SYSTEM_menu_lock`,
-    /// and active fullscreen `MoviePlay`.
+    /// active overlay mode, and fullscreen `MoviePlay`.
     pub fn set_skip(&mut self, active: bool) {
-        if active && (self.system.skip_lock || self.system.menu_lock || self.waiting_for_movie()) {
+        if active
+            && (self.system.skip_lock
+                || self.system.menu_lock
+                || self.is_overlay_active()
+                || self.waiting_for_movie())
+        {
             return;
         }
         let val = i32::from(active);
         if self.system.skip != val {
             self.system.skip = val;
-            if self.variables.get(b"$SYSTEM_skip").is_some() {
-                let _ = self
-                    .variables
-                    .set(b"$SYSTEM_skip", super::Value::Number(f64::from(val)));
-            }
+            let _ = self
+                .variables
+                .set(b"$SYSTEM_skip", Value::Number(f64::from(val)));
             if active {
                 self.wake_time_waits_for_skip();
                 let _ = self.tick_texts();
@@ -739,31 +834,26 @@ impl Vm {
             return;
         }
         self.system.text_auto = !self.system.text_auto;
-        if self.variables.get(b"$SYSTEM_text_auto").is_some() {
-            let _ = self.variables.set(
-                b"$SYSTEM_text_auto",
-                super::Value::Number(if self.system.text_auto { 1.0 } else { 0.0 }),
-            );
-        }
+        let _ = self.variables.set(
+            b"$SYSTEM_text_auto",
+            Value::Number(if self.system.text_auto { 1.0 } else { 0.0 }),
+        );
         let _ = self.tick_texts();
         self.wake_ready();
     }
 
-    /// Toggle hiding `Hideable` dialogue layers (`$SYSTEM_text_erase`), respecting locks.
+    /// Toggle hiding `Hideable` dialogue layers (`$SYSTEM_text_erase`), respecting
+    /// `$SYSTEM_text_erase_lock` (`0x459000` -> `0x466CC0`).
     pub fn toggle_text_erase(&mut self) {
-        if self.system.text_erase_lock || self.system.menu_lock {
+        if self.system.text_erase_lock {
             return;
         }
         self.system.text_erase = !self.system.text_erase;
-        if let Some(scene) = &mut self.scene {
-            scene.text_erase = self.system.text_erase;
-        }
-        if self.variables.get(b"$SYSTEM_text_erase").is_some() {
-            let _ = self.variables.set(
-                b"$SYSTEM_text_erase",
-                super::Value::Number(if self.system.text_erase { 1.0 } else { 0.0 }),
-            );
-        }
+        self.set_scene_text_erase(self.system.text_erase);
+        let _ = self.variables.set(
+            b"$SYSTEM_text_erase",
+            Value::Number(if self.system.text_erase { 1.0 } else { 0.0 }),
+        );
     }
 
     /// Deliver a press to WaitKey calls, active dialogue prompts, or interruptible MoviePlay.
@@ -773,18 +863,19 @@ impl Vm {
         }
         if self.system.text_erase {
             self.system.text_erase = false;
-            if let Some(scene) = &mut self.scene {
-                scene.text_erase = false;
-            }
-            if self.variables.get(b"$SYSTEM_text_erase").is_some() {
-                let _ = self
-                    .variables
-                    .set(b"$SYSTEM_text_erase", super::Value::Number(0.0));
-            }
+            self.set_scene_text_erase(false);
+            let _ = self
+                .variables
+                .set(b"$SYSTEM_text_erase", Value::Number(0.0));
             return;
         }
         let mut woke_key = false;
-        for process in self.processes.iter_mut().filter(|p| !p.paused) {
+        for process in self
+            .active_ctx_mut()
+            .processes
+            .iter_mut()
+            .filter(|p| !p.paused)
+        {
             if matches!(
                 process.wait,
                 Some(Wait::Call {
@@ -797,7 +888,11 @@ impl Vm {
             }
         }
         if !woke_key {
-            let consumed = self.scene.as_mut().is_some_and(Scene::handle_text_click);
+            let consumed = self
+                .active_ctx_mut()
+                .scene
+                .as_mut()
+                .is_some_and(Scene::handle_text_click);
             if consumed {
                 let _ = self.tick_texts();
                 self.wake_ready();
@@ -806,20 +901,25 @@ impl Vm {
     }
 
     pub(super) fn wake_ready(&mut self) {
-        let Some(scene) = &self.scene else { return };
+        let skip = !self.is_overlay_active() && self.system.skip != 0;
+        let mult = self.play_speed_multiplier();
         let audio = self.host.audio();
-        let skip = self.system.skip != 0;
-        for i in 0..self.processes.len() {
-            if self.processes[i].paused {
+        let ctx = match self.overlay.as_mut() {
+            Some(ov) => ov,
+            None => &mut self.gameplay,
+        };
+        let Some(scene) = &ctx.scene else { return };
+        for i in 0..ctx.processes.len() {
+            if ctx.processes[i].paused {
                 continue;
             }
-            let ready = match &self.processes[i].wait {
-                Some(Wait::Call { on, .. }) => on.ready(self.now_ms, skip, scene, audio),
-                Some(Wait::Initializer(worker)) => !self.processes[*worker].initializing,
+            let ready = match &ctx.processes[i].wait {
+                Some(Wait::Call { on, .. }) => on.ready(ctx.clock_ms, skip, mult, scene, audio),
+                Some(Wait::Initializer(worker)) => !ctx.processes[*worker].initializing,
                 _ => false,
             };
             if ready {
-                self.processes[i].resume();
+                ctx.processes[i].resume();
             }
         }
     }
@@ -827,17 +927,21 @@ impl Vm {
     pub(super) fn apply_outcome(&mut self, outcome: CommandOutcome, resume: usize) -> Result<()> {
         match outcome {
             CommandOutcome::Continue => {
-                self.processes[self.running].stack.last_mut().unwrap().pc = resume;
+                let ctx = self.active_ctx_mut();
+                ctx.processes[ctx.running].stack.last_mut().unwrap().pc = resume;
             }
             CommandOutcome::Wait(kind) => {
-                let on = Wake::from_wait_kind(self.now_ms, kind);
-                let keep_waiting = !on.ready(
-                    self.now_ms,
-                    self.system.skip != 0,
-                    self.scene.as_ref().unwrap(),
-                    self.host.audio(),
-                );
-                let process = &mut self.processes[self.running];
+                let skip = !self.is_overlay_active() && self.system.skip != 0;
+                let mult = self.play_speed_multiplier();
+                let audio = self.host.audio();
+                let ctx = match self.overlay.as_mut() {
+                    Some(ov) => ov,
+                    None => &mut self.gameplay,
+                };
+                let on = Wake::from_wait_kind(ctx.clock_ms, kind, mult);
+                let keep_waiting =
+                    !on.ready(ctx.clock_ms, skip, mult, ctx.scene.as_ref().unwrap(), audio);
+                let process = &mut ctx.processes[ctx.running];
                 if keep_waiting {
                     process.wait = Some(Wait::Call { resume, on });
                 } else {
@@ -849,38 +953,74 @@ impl Vm {
                 self.restored_during_step = true;
             }
             CommandOutcome::Reset => {
+                // Native `0x410320` -> `0x4546D0` -> `0x451070`: persist common + ReadTextMap,
+                // clear backlog and both execution contexts/audio, reload common + re-seed
+                // `#SYSTEM_*`, and preserve `$` scenario variables (including `$Logo = 1`).
+                let _ = self.save_common();
+                self.backlog.clear();
+                self.video_capture = None;
+                self.last_text_buf.clear();
+                self.teardown_all_contexts();
+                let _ = self.load_common_into_vars();
+                self.seed_system_common_variables();
+                self.rebuild_system_state_after_reset();
                 self.host.on_request(HostRequest::Reset);
-                self.halt();
+                self.restored_during_step = true;
             }
             CommandOutcome::Exit => {
+                let _ = self.save_common();
+                self.teardown_all_contexts();
                 self.host.on_request(HostRequest::Exit);
-                self.halt();
+                self.restored_during_step = true;
             }
         }
         Ok(())
     }
 
-    fn halt(&mut self) {
-        self.finish_foreground_movie();
-        for process in &mut self.processes {
+    pub(crate) fn teardown_all_contexts(&mut self) {
+        if let Some(mut overlay) = self.overlay.take() {
+            if let Some(scene) = overlay.scene.as_mut() {
+                if let Some(mut fg) = scene.foreground_movie.take() {
+                    fg.stop(self.host.audio_mut());
+                }
+                scene.clear_all_audio(self.host.audio_mut());
+                scene.clear_inactive_focus(&[]);
+            }
+            for process in &mut overlay.processes {
+                process.stop();
+                process.inline_owner = None;
+            }
+        }
+        let _ = self.variables.set(b"$SYSTEM_intrude", Value::Number(0.0));
+        if let Some(scene) = self.gameplay.scene.as_mut() {
+            if let Some(mut fg) = scene.foreground_movie.take() {
+                fg.stop(self.host.audio_mut());
+            }
+            scene.clear_all_audio(self.host.audio_mut());
+            scene.clear_inactive_focus(&[]);
+        }
+        for process in &mut self.gameplay.processes {
             let oid = process.object_id;
             process.stop();
             process.inline_owner = None;
-            if let (Some(id), Some(scene)) = (oid, &mut self.scene) {
+            if let (Some(id), Some(scene)) = (oid, &mut self.gameplay.scene) {
                 scene.set_process_active(id, false);
             }
-        }
-        if let Some(scene) = &mut self.scene {
-            scene.clear_inactive_focus(&[]);
         }
     }
 
     pub(super) fn apply_process_events(&mut self) -> Result<()> {
-        let Some(scene) = &mut self.scene else {
-            return Ok(());
+        let events = {
+            let Some(scene) = self.active_ctx_mut().scene.as_mut() else {
+                return Ok(());
+            };
+            scene.take_process_events()
         };
+        if events.is_empty() {
+            return Ok(());
+        }
         let mut cleared_wait = false;
-        for event in scene.take_process_events() {
+        for event in events {
             match event {
                 ProcessEvent::Create {
                     id,
@@ -888,10 +1028,13 @@ impl Vm {
                     object,
                     function,
                 } => {
-                    let chapter = self.processes[self.running]
-                        .stack
-                        .last()
-                        .map_or(self.processes[self.running].chapter, |a| a.chapter);
+                    let chapter = {
+                        let ctx = self.active_ctx();
+                        ctx.processes[ctx.running]
+                            .stack
+                            .last()
+                            .map_or(ctx.processes[ctx.running].chapter, |a| a.chapter)
+                    };
                     debug_assert_eq!(chapter.instance, manager);
                     let entry = self
                         .sources
@@ -904,67 +1047,64 @@ impl Vm {
                     if !worker.initializing {
                         worker.wait = Some(Wait::Start);
                     }
-                    // One native frame has one worker thread. Rebinding a function
-                    // retires its previous stack and timers, even under another name.
-                    for i in 1..self.processes.len() {
-                        let old = &self.processes[i];
-                        if old.chapter == chapter
-                            && old.object_id.is_some()
-                            && (old.object_id == Some(id) || old.entry == entry)
-                        {
+                    let count = self.active_ctx().processes.len();
+                    for i in 1..count {
+                        let should_retire = {
+                            let old = &self.active_ctx().processes[i];
+                            old.chapter == chapter
+                                && old.object_id.is_some()
+                                && (old.object_id == Some(id) || old.entry == entry)
+                        };
+                        if should_retire {
                             self.retire_worker(i);
                             cleared_wait = true;
                         }
                     }
                     let initializing = worker.initializing;
+                    let ctx = self.active_ctx_mut();
                     let i = if let Some(i) =
-                        self.processes
-                            .iter()
-                            .enumerate()
-                            .skip(1)
-                            .find_map(|(i, p)| {
-                                (p.object_id.is_none() && p.inline_owner.is_none()).then_some(i)
-                            }) {
-                        self.processes[i] = worker;
+                        ctx.processes.iter().enumerate().skip(1).find_map(|(i, p)| {
+                            (p.object_id.is_none() && p.inline_owner.is_none()).then_some(i)
+                        }) {
+                        ctx.processes[i] = worker;
                         i
                     } else {
-                        self.processes.push(worker);
-                        self.processes.len() - 1
+                        ctx.processes.push(worker);
+                        ctx.processes.len() - 1
                     };
-                    if let Some(scene) = &mut self.scene {
+                    if let Some(scene) = &mut ctx.scene {
                         scene.set_process_active(id, initializing);
                     }
-                    if self.processes[i].initializing
-                        && self.running != i
-                        && !self.processes[self.running].stack.is_empty()
+                    let running = ctx.running;
+                    if ctx.processes[i].initializing
+                        && running != i
+                        && !ctx.processes[running].stack.is_empty()
                     {
-                        self.processes[self.running].wait = Some(Wait::Initializer(i));
+                        ctx.processes[running].wait = Some(Wait::Initializer(i));
                     }
                 }
                 ProcessEvent::Start { id } => {
                     let Some(i) = self.worker(id) else {
                         continue;
                     };
-                    let p = &mut self.processes[i];
-                    let frame = &self.sources.files[p.entry.slot].frames[p.entry.frame];
-                    p.stack = vec![Activation::new(
-                        p.entry,
-                        frame.begin,
-                        p.chapter,
-                        p.prefix.clone(),
-                    )];
+                    let entry = self.active_ctx().processes[i].entry;
+                    let begin = self.sources.files[entry.slot].frames[entry.frame].begin;
+                    let ctx = self.active_ctx_mut();
+                    let p = &mut ctx.processes[i];
+                    p.stack = vec![Activation::new(p.entry, begin, p.chapter, p.prefix.clone())];
                     p.initializing = false;
                     p.paused = false;
                     p.wait = None;
-                    if let Some(scene) = &mut self.scene {
+                    if let Some(scene) = &mut ctx.scene {
                         scene.set_process_active(id, true);
                     }
                     cleared_wait = true;
                 }
                 ProcessEvent::Stop { id } => {
                     if let Some(i) = self.worker(id) {
-                        self.processes[i].stop();
-                        if let Some(scene) = &mut self.scene {
+                        let ctx = self.active_ctx_mut();
+                        ctx.processes[i].stop();
+                        if let Some(scene) = &mut ctx.scene {
                             scene.set_process_active(id, false);
                         }
                         cleared_wait = true;
@@ -978,20 +1118,20 @@ impl Vm {
                 }
                 ProcessEvent::Pause { id } => {
                     if let Some(i) = self.worker(id) {
-                        self.processes[i].paused = true;
+                        self.active_ctx_mut().processes[i].paused = true;
                         cleared_wait = true;
                     }
                 }
                 ProcessEvent::Resume { id } => {
                     if let Some(i) = self.worker(id) {
-                        self.processes[i].paused = false;
+                        self.active_ctx_mut().processes[i].paused = false;
                     }
                 }
             }
         }
         if cleared_wait {
             let managers = self.choice_managers();
-            if let Some(scene) = &mut self.scene {
+            if let Some(scene) = self.active_ctx_mut().scene.as_mut() {
                 scene.clear_inactive_focus(&managers);
             }
         }
@@ -999,18 +1139,20 @@ impl Vm {
     }
 
     fn retire_worker(&mut self, i: usize) {
-        let oid = self.processes[i].object_id;
-        let inline_owner = self.processes[i].inline_owner.take();
-        self.processes[i].stop();
-        self.processes[i].object_id = None;
-        self.processes[i].prefix = None;
-        if let (Some(id), Some(scene)) = (oid, &mut self.scene) {
+        let ctx = self.active_ctx_mut();
+        let oid = ctx.processes[i].object_id;
+        let inline_owner = ctx.processes[i].inline_owner.take();
+        let clock_ms = ctx.clock_ms;
+        ctx.processes[i].stop();
+        ctx.processes[i].object_id = None;
+        ctx.processes[i].prefix = None;
+        if let (Some(id), Some(scene)) = (oid, &mut ctx.scene) {
             scene.set_process_active(id, false);
         }
-        if let (Some(text_id), Some(scene)) = (inline_owner, &mut self.scene) {
-            scene.complete_text_inline(text_id, self.now_ms);
+        if let (Some(text_id), Some(scene)) = (inline_owner, &mut ctx.scene) {
+            scene.complete_text_inline(text_id, clock_ms);
         }
-        for parent in &mut self.processes {
+        for parent in &mut ctx.processes {
             if matches!(parent.wait, Some(Wait::Initializer(child)) if child == i) {
                 parent.wait = None;
             }
@@ -1018,6 +1160,9 @@ impl Vm {
     }
 
     fn worker(&self, id: ObjectId) -> Option<usize> {
-        self.processes.iter().position(|p| p.object_id == Some(id))
+        self.active_ctx()
+            .processes
+            .iter()
+            .position(|p| p.object_id == Some(id))
     }
 }

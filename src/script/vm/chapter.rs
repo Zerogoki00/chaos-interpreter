@@ -60,7 +60,7 @@ impl Sources {
         (sources, chapter)
     }
 
-    fn open(
+    pub(crate) fn open(
         &mut self,
         vfs: Option<&Vfs>,
         path: &[u8],
@@ -135,7 +135,6 @@ impl Sources {
             if normalize_guest_path(path) == self.initial_root_path {
                 return Ok(self.initial_slots.clone());
             }
-            // Surface the standard VFS missing-file error for unknown chapter paths.
             vfs.resolve(path)?;
             unreachable!()
         } else if normalize_guest_path(path) == self.initial_root_path {
@@ -170,23 +169,37 @@ impl Vm {
             .windows(2)
             .position(|bytes| bytes == b"->")
             .map_or((operand, &[][..]), |i| (&operand[..i], &operand[i + 2..]));
-        let process = &self.processes[self.running];
-        let caller = process.stack.last().unwrap();
-        let local = caller.chapter;
+        let (running, caller_slot, local, caller_prefix) = {
+            let ctx = self.active_ctx();
+            let process = &ctx.processes[ctx.running];
+            let caller = process.stack.last().unwrap();
+            (
+                ctx.running,
+                caller.id.slot,
+                caller.chapter,
+                caller.prefix.clone(),
+            )
+        };
         let scene_call = keyword == b"call_scene";
         let destination = if scene_call {
-            // A file-qualified scene loads additional slots into the *current* context.
             ensure!(
                 path.starts_with(b"@"),
                 "file-qualified call_scene is pending"
             );
-            let slot = caller.id.slot;
             let name = if label.is_empty() { b"Main" } else { label };
-            self.sources.files[slot]
+            self.sources.files[caller_slot]
                 .frames
                 .iter()
                 .position(|f| f.kind == Kind::Scene && f.name == name)
-                .map(|frame| (FrameId { slot, frame }, local))
+                .map(|frame| {
+                    (
+                        FrameId {
+                            slot: caller_slot,
+                            frame,
+                        },
+                        local,
+                    )
+                })
         } else if path.starts_with(b"@") {
             local.slots().find_map(|slot| {
                 let frame = self.sources.files[slot]
@@ -198,9 +211,8 @@ impl Vm {
         } else if path.is_empty() {
             None
         } else {
-            // Only the native foreground runner follows external context links.
             ensure!(
-                self.running == 0,
+                running == 0,
                 "external call_chapter from a worker is pending"
             );
             self.sources.open(
@@ -210,32 +222,37 @@ impl Vm {
             )?
         };
         let Some((id, chapter)) = destination else {
-            // The native keyword consumes an unresolved destination without suspending its caller.
-            self.processes[self.running].stack.last_mut().unwrap().pc = resume;
+            let ctx = self.active_ctx_mut();
+            ctx.processes[ctx.running].stack.last_mut().unwrap().pc = resume;
             return Ok(Action::Skip);
         };
-        let frame = &self.sources.files[id.slot].frames[id.frame];
+        let (frame_name, frame_body) = {
+            let frame = &self.sources.files[id.slot].frames[id.frame];
+            (frame.name.clone(), frame.body)
+        };
         let prefix = if scene_call {
-            let name = process.qualify(frame.name.clone());
-            let scope = SceneScope::new(local.instance, caller.prefix.as_deref());
-            if let Some(scene) = &mut self.scene {
+            let name = self.active_ctx().processes[running].qualify(frame_name);
+            let scope = SceneScope::new(local.instance, caller_prefix.as_deref());
+            let (scene, host) = self.active_scene_and_host_mut();
+            if let Some(scene) = scene {
                 scene.execute_command_in(
                     scope,
                     b"CreateName",
                     std::slice::from_ref(&name),
-                    self.host.audio_mut(),
+                    host.audio_mut(),
                 )?;
             }
             Some(Rc::from(name))
         } else {
             None
         };
-        let activation = Activation::new(id, frame.body, chapter, prefix);
-        let process = &mut self.processes[self.running];
+        let activation = Activation::new(id, frame_body, chapter, prefix);
+        let ctx = self.active_ctx_mut();
+        let process = &mut ctx.processes[running];
         process.stack.last_mut().unwrap().pc = resume;
         process.stack.push(activation);
-        if self.running == 0 {
-            self.needs_present_process_sync = true;
+        if running == 0 {
+            ctx.needs_present_process_sync = true;
         }
         Ok(if scene_call {
             Action::CallScene(id)
@@ -245,59 +262,94 @@ impl Vm {
     }
 
     pub(super) fn return_frame(&mut self) -> Result<()> {
-        let process = &mut self.processes[self.running];
-        let frame = process.stack.last().unwrap();
-        let kind = self.sources.files[frame.id.slot].frames[frame.id.frame].kind;
-        let caller = process.stack.iter().rev().nth(1);
-        let external = caller.is_some_and(|a| a.chapter != frame.chapter);
-        if caller.is_some() && matches!(kind, Kind::Chapter | Kind::Scene) {
-            if let Some(scene) = &mut self.scene {
+        let (running, is_overlay, kind, external, has_caller, frame_chapter, frame_prefix) = {
+            let ctx = self.active_ctx();
+            let process = &ctx.processes[ctx.running];
+            let frame = process.stack.last().unwrap();
+            let kind = self.sources.files[frame.id.slot].frames[frame.id.frame].kind;
+            let caller = process.stack.iter().rev().nth(1);
+            let external = caller.is_some_and(|a| a.chapter != frame.chapter);
+            (
+                ctx.running,
+                ctx.is_overlay,
+                kind,
+                external,
+                caller.is_some(),
+                frame.chapter,
+                frame.prefix.clone(),
+            )
+        };
+
+        let mut deleted_same_context_scene = false;
+        if has_caller && matches!(kind, Kind::Chapter | Kind::Scene) {
+            let (scene, host) = self.active_scene_and_host_mut();
+            if let Some(scene) = scene {
                 if external {
-                    // The external context owns a manager. Its teardown frees locked roots too.
-                    scene.drop_manager(frame.chapter.instance, self.host.audio_mut());
+                    scene.drop_manager(frame_chapter.instance, host.audio_mut());
                 } else {
-                    // 0x45EF20 applies ordinary Delete to a same-context chapter or scene.
-                    let scope = SceneScope::new(frame.chapter.instance, frame.prefix.as_deref());
+                    let scope = SceneScope::new(frame_chapter.instance, frame_prefix.as_deref());
                     scene.execute_command_in(
                         scope,
                         b"Delete",
-                        &[frame.prefix.as_deref().unwrap_or(b"*").into()],
-                        self.host.audio_mut(),
+                        &[frame_prefix.as_deref().unwrap_or(b"*").into()],
+                        host.audio_mut(),
                     )?;
+                    deleted_same_context_scene = true;
                 }
             }
         }
-        let chapter = process.stack.pop().unwrap().chapter;
-        let finished_object = process
-            .stack
-            .is_empty()
-            .then_some(process.object_id)
-            .flatten();
-        let finished_inline = process
-            .stack
-            .is_empty()
-            .then(|| process.inline_owner.take())
-            .flatten();
-        if process.stack.is_empty() {
-            process.initializing = false;
-            if let (Some(id), Some(scene)) = (finished_object, &mut self.scene) {
-                scene.set_process_active(id, false);
+        if deleted_same_context_scene {
+            self.reconcile_inline_workers();
+        }
+
+        let (chapter, stack_empty, finished_object, finished_inline, clock_ms) = {
+            let ctx = self.active_ctx_mut();
+            let clock_ms = ctx.clock_ms;
+            let process = &mut ctx.processes[running];
+            let chapter = process.stack.pop().unwrap().chapter;
+            let stack_empty = process.stack.is_empty();
+            let finished_object = stack_empty.then_some(process.object_id).flatten();
+            let finished_inline = stack_empty.then(|| process.inline_owner.take()).flatten();
+            if stack_empty {
+                process.initializing = false;
+            }
+            (
+                chapter,
+                stack_empty,
+                finished_object,
+                finished_inline,
+                clock_ms,
+            )
+        };
+
+        if stack_empty {
+            if is_overlay && running == 0 {
+                // Overlay foreground script finished -> tear down overlay and resume gameplay (`0x45BF60`).
+                self.close_overlay();
+                self.restored_during_step = true;
+                return Ok(());
+            }
+            if let Some(id) = finished_object {
+                if let Some(scene) = self.active_ctx_mut().scene.as_mut() {
+                    scene.set_process_active(id, false);
+                }
             }
             if let Some(text_id) = finished_inline {
-                if let Some(scene) = &mut self.scene {
-                    scene.complete_text_inline(text_id, self.now_ms);
+                if let Some(scene) = self.active_ctx_mut().scene.as_mut() {
+                    scene.complete_text_inline(text_id, clock_ms);
                 }
                 self.tick_texts()?;
                 self.wake_ready();
             }
         } else {
-            if self.running == 0 {
-                self.needs_present_process_sync = true;
+            let ctx = self.active_ctx_mut();
+            if running == 0 {
+                ctx.needs_present_process_sync = true;
             }
             if external {
-                self.locals
+                ctx.locals
                     .retain(|(instance, _), _| *instance != chapter.instance);
-                for worker in &mut self.processes {
+                for worker in &mut ctx.processes {
                     worker.retire_chapter(chapter);
                 }
             }

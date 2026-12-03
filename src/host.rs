@@ -1,13 +1,14 @@
 //! Host platform abstraction for clocks, audio, persistence, display profile, and window requests.
 
 use crate::sound::{AudioBackend, NullAudio, SoftwareAudio};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Broken-down calendar date and time for `DateTime(...)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +48,53 @@ impl WallDateTime {
             minute,
             second,
         }
+    }
+
+    /// Convert Unix epoch seconds into local wall-clock calendar fields (matching Win32 `GetLocalTime`).
+    pub fn from_unix_secs_local(secs: i64) -> Self {
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            #[repr(C)]
+            struct Tm {
+                tm_sec: i32,
+                tm_min: i32,
+                tm_hour: i32,
+                tm_mday: i32,
+                tm_mon: i32,
+                tm_year: i32,
+                tm_wday: i32,
+                tm_yday: i32,
+                tm_isdst: i32,
+                tm_gmtoff: i64,
+                tm_zone: *const i8,
+            }
+            extern "C" {
+                fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+            }
+            let mut out = std::mem::MaybeUninit::<Tm>::zeroed();
+            let ptr = unsafe { localtime_r(&secs, out.as_mut_ptr()) };
+            if !ptr.is_null() {
+                let tm = unsafe { out.assume_init() };
+                return Self {
+                    year: tm.tm_year + 1900,
+                    month: tm.tm_mon + 1,
+                    day: tm.tm_mday,
+                    hour: tm.tm_hour,
+                    minute: tm.tm_min,
+                    second: tm.tm_sec.clamp(0, 59),
+                };
+            }
+        }
+        Self::from_unix_secs(secs)
+    }
+
+    /// Read the current host local date and time (`GetLocalTime` equivalent for `DateTime(...)`).
+    pub fn now_local() -> Self {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self::from_unix_secs_local(secs)
     }
 }
 
@@ -123,10 +171,64 @@ pub trait Host: 'static {
     fn write_user_file(&mut self, _path: &[u8], _bytes: &[u8]) -> Result<()> {
         bail!("host file writes are not configured")
     }
+    /// True when this host persists user-writable files (such as save thumbnails under
+    /// `#SYSTEM_save_path`), so write failures should propagate instead of being skipped.
+    fn supports_user_files(&self) -> bool {
+        false
+    }
+    /// Guest-visible virtual prefix seeded into `#SYSTEM_save_path` (`0x4510E0`).
+    fn save_path(&self) -> Vec<u8> {
+        b"save".to_vec()
+    }
     fn display_profile(&self) -> DisplayProfile {
         DisplayProfile::default()
     }
     fn on_request(&mut self, _request: HostRequest) {}
+}
+
+/// Normalize a guest-relative path on CP932 character boundaries (`\` -> `/`, strip leading
+/// `file:`, `./`, and `/`) without corrupting CP932 trail byte `0x5C` (e.g. `ソ`, `表`).
+pub fn normalize_user_path(path: &[u8]) -> Vec<u8> {
+    let stripped = if path
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file:"))
+    {
+        &path[5..]
+    } else {
+        path
+    };
+    let mut out = Vec::with_capacity(stripped.len());
+    let mut i = 0;
+    while i < stripped.len() {
+        let w = crate::vfs::guest_char_width(stripped, i);
+        if w == 1 && stripped[i] == b'\\' {
+            out.push(b'/');
+        } else {
+            out.extend_from_slice(&stripped[i..i + w]);
+        }
+        i += w;
+    }
+    while out.starts_with(b"./") {
+        out.drain(..2);
+    }
+    while out.starts_with(b"/") {
+        out.remove(0);
+    }
+    out
+}
+
+/// True when `guest_path` lies under `save_path` (e.g. `"save/0001/thum.npf"`).
+pub fn is_under_save_path(guest_path: &[u8], save_path: &[u8]) -> bool {
+    let norm_path = normalize_user_path(guest_path);
+    let mut norm_save = normalize_user_path(save_path);
+    while norm_save.ends_with(b"/") {
+        norm_save.pop();
+    }
+    if norm_save.is_empty() || norm_path.len() <= norm_save.len() {
+        return false;
+    }
+    norm_path[..norm_save.len()].eq_ignore_ascii_case(&norm_save)
+        && norm_path[norm_save.len()] == b'/'
 }
 
 /// Deterministic in-memory host used by headless execution and tests.
@@ -263,6 +365,8 @@ impl Host for HeadlessHost {
     fn delete_save(&mut self, slot: u32) -> Result<()> {
         self.saves.remove(&slot);
         self.save_data.remove(&slot);
+        let thum = format!("save/{slot:04}/thum.npf");
+        self.files.remove(thum.as_bytes());
         Ok(())
     }
 
@@ -276,12 +380,21 @@ impl Host for HeadlessHost {
     }
 
     fn read_user_file(&self, path: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.files.get(path).cloned())
+        let norm = normalize_user_path(path);
+        Ok(self
+            .files
+            .get(&norm)
+            .or_else(|| self.files.get(path))
+            .cloned())
     }
 
     fn write_user_file(&mut self, path: &[u8], bytes: &[u8]) -> Result<()> {
-        self.files.insert(path.to_vec(), bytes.to_vec());
+        self.files.insert(normalize_user_path(path), bytes.to_vec());
         Ok(())
+    }
+
+    fn supports_user_files(&self) -> bool {
+        true
     }
 
     fn display_profile(&self) -> DisplayProfile {
@@ -346,7 +459,9 @@ impl DiskSaveStore {
     }
 
     pub fn delete_save(&self, slot: u32) -> Result<()> {
-        remove_optional(&self.slot_path(slot))
+        remove_optional(&self.slot_path(slot))?;
+        let thum = self.root.join(format!("{slot:04}")).join("thum.npf");
+        remove_optional(&thum)
     }
 
     pub fn write_common(&self, bytes: &[u8]) -> Result<()> {
@@ -355,6 +470,59 @@ impl DiskSaveStore {
 
     pub fn read_common(&self) -> Result<Option<Vec<u8>>> {
         read_optional(&self.common_path())
+    }
+
+    /// Resolve a guest-relative user file path (e.g. `save/0001/thum.npf` or `0001/cmt.npf`)
+    /// safely inside `self.root`, rejecting path traversal attempts.
+    pub fn user_file_path(&self, guest_path: &[u8], save_prefix: &[u8]) -> Result<PathBuf> {
+        ensure!(!guest_path.contains(&0), "user file path contains NUL byte");
+        let norm = normalize_user_path(guest_path);
+        let mut prefix = normalize_user_path(save_prefix);
+        while prefix.ends_with(b"/") {
+            prefix.pop();
+        }
+        let rel_bytes = if !prefix.is_empty()
+            && norm.len() > prefix.len()
+            && norm[..prefix.len()].eq_ignore_ascii_case(&prefix)
+            && norm[prefix.len()] == b'/'
+        {
+            &norm[prefix.len() + 1..]
+        } else {
+            norm.as_slice()
+        };
+        ensure!(!rel_bytes.is_empty(), "empty user file path");
+        let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(rel_bytes);
+        let mut full = self.root.clone();
+        let mut components = 0usize;
+        for seg in decoded.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            ensure!(
+                seg != ".." && !seg.contains(':') && !seg.contains('\\'),
+                "unsafe user file path segment {:?}",
+                seg
+            );
+            full.push(seg);
+            components += 1;
+        }
+        ensure!(components > 0, "empty user file path after normalization");
+        Ok(full)
+    }
+
+    pub fn read_user_file(&self, guest_path: &[u8], save_prefix: &[u8]) -> Result<Option<Vec<u8>>> {
+        let path = self.user_file_path(guest_path, save_prefix)?;
+        read_optional(&path)
+    }
+
+    pub fn write_user_file(
+        &self,
+        guest_path: &[u8],
+        save_prefix: &[u8],
+        bytes: &[u8],
+    ) -> Result<()> {
+        let path = self.user_file_path(guest_path, save_prefix)?;
+        write_atomic(&path, bytes)
     }
 }
 
@@ -584,6 +752,65 @@ mod tests {
         assert!(host.audio().is_playing(id));
         assert_eq!(host.audio().position_ms(id), 50);
         assert_eq!(host.audio().remain_ms(id), 950);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_save_store_user_files_strip_save_prefix_and_reject_traversal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = DiskSaveStore::new(dir.path().join("saves"));
+        assert!(is_under_save_path(b"save/0001/thum.npf", b"save"));
+        assert!(is_under_save_path(b"SAVE\\0001\\thum.npf", b"save"));
+        assert!(!is_under_save_path(b"cg/bg/a.jpg", b"save"));
+
+        store.write_user_file(b"save/0001/thum.npf", b"save", b"NPSI_DATA")?;
+        assert_eq!(
+            store.read_user_file(b"save/0001/thum.npf", b"save")?,
+            Some(b"NPSI_DATA".to_vec())
+        );
+        assert_eq!(
+            store.read_user_file(b"0001/thum.npf", b"save")?,
+            Some(b"NPSI_DATA".to_vec())
+        );
+        // Deleting slot 1 removes its thumbnail too.
+        store.delete_save(1)?;
+        assert_eq!(store.read_user_file(b"save/0001/thum.npf", b"save")?, None);
+
+        // Traversal and NUL bytes must be rejected.
+        assert!(store.read_user_file(b"save/../secret", b"save").is_err());
+        assert!(store.write_user_file(b"../escape", b"save", b"x").is_err());
+        assert!(store.read_user_file(b"save/a\0b", b"save").is_err());
+
+        // Local wall time helper produces valid calendar fields.
+        let now = WallDateTime::now_local();
+        assert!((1970..=3000).contains(&now.year));
+        assert!((1..=12).contains(&now.month));
+        assert!((1..=31).contains(&now.day));
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_user_path_preserves_cp932_0x5c_trail_bytes_and_strips_file_prefix() -> Result<()> {
+        // CP932 `ソ` = 0x83 0x5C, `表` = 0x95 0x5C: trail byte 0x5C must NOT become `/`.
+        let cp932_path = b"file:save\\\x83\x5c\x95\x5c\\thum.npf";
+        assert_eq!(
+            normalize_user_path(cp932_path),
+            b"save/\x83\x5c\x95\x5c/thum.npf"
+        );
+        assert!(is_under_save_path(cp932_path, b"save"));
+
+        let dir = tempfile::tempdir()?;
+        let store = DiskSaveStore::new(dir.path().join("saves"));
+        let resolved = store.user_file_path(cp932_path, b"save")?;
+        assert_eq!(
+            resolved,
+            dir.path().join("saves").join("ソ表").join("thum.npf")
+        );
+        store.write_user_file(cp932_path, b"save", b"CP932_OK")?;
+        assert_eq!(
+            store.read_user_file(b"save/\x83\x5c\x95\x5c/thum.npf", b"save")?,
+            Some(b"CP932_OK".to_vec())
+        );
         Ok(())
     }
 }

@@ -7,12 +7,30 @@
 //! - Tracks `rows` (`BacklogRow`, native `+0x14`), `lines` (`BacklogLine`, native `+0x10`),
 //!   and `enabled` (`EnableBacklog`, native `+0x08`).
 
+use crate::config::SystemConfig;
 use crate::vfs::guest_char_width;
 
 /// Default characters per row from `system/system.ini` (`[バックログ] word_in_row=30`).
 pub const DEFAULT_WORD_IN_ROW: usize = 30;
 /// Maximum row width enforced by the native backlog initializer (`0x4022A3`).
 pub const MAX_WORD_IN_ROW: usize = 32;
+
+/// Decode a CP932 byte string into 16-bit native code units (matching `0x46D820` / `0x46D850`).
+pub(crate) fn decode_cp932_units(bytes: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let len = guest_char_width(bytes, offset);
+        let unit = match bytes[offset..offset + len] {
+            [hi, lo] => u16::from_be_bytes([hi, lo]),
+            [single] => u16::from(single),
+            _ => unreachable!(),
+        };
+        out.push(unit);
+        offset += len;
+    }
+    out
+}
 
 /// Structured record appended by `SetBacklog` / dialogue commit for clean inspection and snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +52,8 @@ pub struct Backlog {
     pub dirty: bool,
     pub entries: Vec<BacklogEntry>,
     streaming_entry_open: bool,
+    bad_start: Vec<u16>,
+    bad_end: Vec<u16>,
 }
 
 impl Default for Backlog {
@@ -58,7 +78,29 @@ impl Backlog {
             dirty: false,
             entries: Vec::new(),
             streaming_entry_open: false,
+            bad_start: Vec::new(),
+            bad_end: Vec::new(),
         }
+    }
+
+    /// Construct a backlog configured with `word_in_row` and native `bad_start` / `bad_end`
+    /// kinsoku prohibition lists from `SystemConfig` (`0x402010`, `0x46A670`, `0x403680`).
+    pub fn with_config(config: &SystemConfig) -> Self {
+        Self {
+            bad_start: config.bad_start.clone(),
+            bad_end: config.bad_end.clone(),
+            ..Self::with_word_in_row(config.word_in_row)
+        }
+    }
+
+    pub fn set_kinsoku_units(&mut self, bad_start: Vec<u16>, bad_end: Vec<u16>) {
+        self.bad_start = bad_start;
+        self.bad_end = bad_end;
+    }
+
+    pub fn set_kinsoku(&mut self, bad_start: &[u8], bad_end: &[u8]) {
+        self.bad_start = decode_cp932_units(bad_start);
+        self.bad_end = decode_cp932_units(bad_end);
     }
 
     /// Reset buffer, counters, and active display availability (`ClearBacklog`, native `0x4023C0`).
@@ -193,27 +235,48 @@ impl Backlog {
             dirty,
             entries,
             streaming_entry_open,
+            bad_start: Vec::new(),
+            bad_end: Vec::new(),
         }
     }
 
-    /// Append one 16-bit code unit following `0x403680` wrapping and newline coalescing.
+    /// Append one 16-bit code unit following native `0x403680` kinsoku wrapping and newline coalescing.
     fn push_code_unit(&mut self, unit: u16) {
         if unit == 0 {
             self.dirty = true;
             return;
         }
-        if unit == 0x000A && matches!(self.code_units.last(), Some(0x000D | 0x0009)) {
+        let mut to_push = unit;
+        // Native `0x403736..0x403774`: line-start prohibited char (`bad_start`, `0x46D820`)
+        // following `0x000A` or `0x000D` replaces the break and hangs before a `0x0009` soft wrap.
+        if matches!(self.code_units.last(), Some(0x000A | 0x000D)) && self.bad_start.contains(&unit)
+        {
+            self.rows = self.rows.saturating_sub(1);
+            if let Some(last) = self.code_units.last_mut() {
+                *last = unit;
+            }
+            to_push = 0x0009;
+        } else if unit == 0x000A && matches!(self.code_units.last(), Some(0x000D | 0x0009)) {
             self.code_units.pop();
             self.rows = self.rows.saturating_sub(1);
         }
-        self.code_units.push(unit);
-        if matches!(unit, 0x000A | 0x000D | 0x0009) {
+
+        self.code_units.push(to_push);
+        if matches!(to_push, 0x000A | 0x000D | 0x0009) {
             self.rows += 1;
             self.current_col = 0;
         } else {
             self.current_col += 1;
             if self.current_col >= clamp_word_in_row(self.word_in_row) {
-                self.code_units.push(0x000D);
+                // Native `0x4037C2..0x4037F0`: line-end prohibited char (`bad_end`, `0x46D850`)
+                // inserts `0x0009` before the character rather than `0x000D` after it.
+                if self.bad_end.contains(&to_push) {
+                    self.code_units.pop();
+                    self.code_units.push(0x0009);
+                    self.code_units.push(to_push);
+                } else {
+                    self.code_units.push(0x000D);
+                }
                 self.rows += 1;
                 self.current_col = 0;
             }
@@ -352,5 +415,45 @@ mod tests {
         assert!(!log.dirty);
         assert_eq!((log.rows(), log.lines(), log.current_col), (0, 0, 0));
         assert!(log.entries.is_empty());
+    }
+
+    #[test]
+    fn kinsoku_bad_start_and_bad_end_match_native_0x403680() {
+        let mut log = Backlog::with_word_in_row(4);
+        // bad_start: `、` (0x8141) and `!`; bad_end: `「` (0x8175) and `(`.
+        log.set_kinsoku(&[0x81, 0x41, b'!'], &[0x81, 0x75, b'(']);
+
+        // 4 chars wrap with 0x000D, then bad_start `、` replaces 0x000D and appends 0x0009.
+        log.push(&[b'a', b'b', b'c', b'd', 0x81, 0x41], None, None);
+        // Trailing \n after 0x0009 coalesces into 0x000A, keeping rows = 1!
+        assert_eq!(log.rows(), 1);
+        assert_eq!(
+            log.code_units,
+            vec![
+                b'a' as u16,
+                b'b' as u16,
+                b'c' as u16,
+                b'd' as u16,
+                0x8141,
+                0x000A
+            ]
+        );
+
+        // bad_end `「` at column 4 pulls `「` after a 0x0009 soft wrap instead of trailing 0x000D.
+        log.clear();
+        log.push(&[b'x', b'y', b'z', 0x81, 0x75, b'w'], None, None);
+        assert_eq!(log.rows(), 2);
+        assert_eq!(
+            log.code_units,
+            vec![
+                b'x' as u16,
+                b'y' as u16,
+                b'z' as u16,
+                0x0009,
+                0x8175,
+                b'w' as u16,
+                0x000A,
+            ]
+        );
     }
 }

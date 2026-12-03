@@ -273,33 +273,48 @@ impl Variables {
     }
 }
 
+#[cfg(test)]
 pub(super) fn assign(
     bytes: &[u8],
     vars: &mut Variables,
     ctx: &dyn EvalContext,
 ) -> Result<(Vec<u8>, Value, SystemWrites)> {
+    let (written, system_writes) = evaluate_statement(bytes, vars, ctx)?;
+    let (name, value) = written.context("assignment did not store a value")?;
+    Ok((name, value, system_writes))
+}
+
+pub(super) type EvaluatedStatement = (Option<(Vec<u8>, Value)>, SystemWrites);
+
+/// Evaluate any NSS expression statement (`0x45C410` -> `0x45DD40` / `0x42D1F0`):
+/// - plain `$var = expr` / `#var = expr` assignments,
+/// - compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `.=`) and prefix/postfix `++`/`--`,
+/// - parenthesized or unary expressions starting with `(`, `+`, `-`,
+/// - standalone read-only variable/expression statements (e.g. `extra_gallery.nss:82` `$page――;`).
+pub(super) fn evaluate_statement(
+    bytes: &[u8],
+    vars: &mut Variables,
+    ctx: &dyn EvalContext,
+) -> Result<EvaluatedStatement> {
     let (name, op) = split_token(bytes);
-    ensure!(
-        variable(name) && name.len() > 1,
-        "invalid assignment target {:?}",
-        display_bytes(name)
-    );
     let mut parser = Parser::new(bytes, vars, ctx);
-    if let Some(rhs) = op.strip_prefix(b"=") {
-        parser.rest = rhs;
-        let value = parser.logical()?;
-        parser.writes.push((name, value));
-    } else {
-        ensure!(
-            op.starts_with(b"+="),
-            "unsupported assignment {:?}",
-            display_bytes(bytes)
-        );
-        parser.logical()?;
-    }
+    let assigned_target =
+        if variable(name) && name.len() > 1 && op.starts_with(b"=") && !op.starts_with(b"==") {
+            parser.rest = &op[1..];
+            let value = parser.logical()?;
+            parser.writes.push((name, value));
+            Some(name)
+        } else {
+            parser.logical()?;
+            parser.writes.last().map(|(key, _)| *key)
+        };
     let system_writes = parser.finish()?;
-    let stored = vars.get(name).context("assignment did not store a value")?;
-    Ok((name.into(), stored.clone(), system_writes))
+    let result = assigned_target.and_then(|target| {
+        vars.get(target)
+            .cloned()
+            .map(|value| (target.to_vec(), value))
+    });
+    Ok((result, system_writes))
 }
 
 pub(super) fn test_condition(
@@ -309,6 +324,9 @@ pub(super) fn test_condition(
 ) -> Result<(bool, SystemWrites)> {
     let mut parser = Parser::new(bytes, vars, ctx);
     let taken = parser.logical()?.number()? as i32 != 0;
+    // Native `0x42D2B0` ignores unmatched trailing `)` after a balanced condition
+    // (present in shipped `nss/sys_backlog.nss:65,73,82`).
+    while parser.eat(b")") {}
     let system_writes = parser.finish()?;
     Ok((taken, system_writes))
 }
@@ -614,14 +632,30 @@ impl<'s, 'v, 'c> Parser<'s, 'v, 'c> {
     }
 
     fn atom(&mut self) -> Result<Value> {
-        let stacked_addend_prefix =
-            self.in_addend && matches!(self.rest, [b'+' | b'-' | b'!', b'+' | b'-' | b'!', ..]);
+        let prefix_inc_dec = is_prefix_inc_dec(self.rest);
+        let stacked_addend_prefix = self.in_addend
+            && !prefix_inc_dec
+            && matches!(self.rest, [b'+' | b'-' | b'!', b'+' | b'-' | b'!', ..]);
         ensure!(
-            !stacked_addend_prefix
-                && !self.rest.starts_with(b"++")
-                && !self.rest.starts_with(b"--"),
+            !stacked_addend_prefix,
             "multiple unary prefixes are pending"
         );
+        if prefix_inc_dec {
+            let delta = if self.eat(b"++") {
+                1.0
+            } else {
+                let _ = self.eat(b"--");
+                -1.0
+            };
+            let (token, rest) = split_token(self.rest);
+            ensure!(
+                variable(token) && token.len() > 1,
+                "invalid prefix increment/decrement target {:?}",
+                display_bytes(token)
+            );
+            self.rest = rest;
+            return self.variable_atom(token, Some(delta));
+        }
         if let Some(value) = self.try_intrinsic()? {
             return Ok(value);
         }
@@ -643,7 +677,7 @@ impl<'s, 'v, 'c> Parser<'s, 'v, 'c> {
             let (text, rest) = quoted_text(self.rest).context("unclosed quoted operand")?;
             self.rest = rest;
             if self.get(text).is_some() {
-                return self.variable_atom(text);
+                return self.variable_atom(text, None);
             }
             return Ok(Value::Text(text.into()));
         }
@@ -651,7 +685,7 @@ impl<'s, 'v, 'c> Parser<'s, 'v, 'c> {
         ensure!(!token.is_empty(), "missing expression operand");
         self.rest = rest;
         if variable(token) {
-            self.variable_atom(token)
+            self.variable_atom(token, None)
         } else if let Some(value) = boolean_literal(token) {
             ensure!(
                 !self.in_addend || self.rest.is_empty(),
@@ -672,29 +706,148 @@ impl<'s, 'v, 'c> Parser<'s, 'v, 'c> {
         }
     }
 
-    fn variable_atom(&mut self, name: &'s [u8]) -> Result<Value> {
-        ensure!(
-            !self.rest.starts_with(b"++") && !self.rest.starts_with(b"--"),
-            "postfix increment and decrement are pending"
-        );
-        if !self.eat(b"+=") {
-            return Ok(self.get(name).cloned().unwrap_or(Value::Number(0.0)));
+    fn variable_atom(&mut self, name: &'s [u8], prefix_delta: Option<f64>) -> Result<Value> {
+        // String variable path (`0x430DD4..0x430EB4`):
+        // - `++`, `--`, `-=`, `*=`, `/=` are native no-ops preserving the Text value,
+        // - `+=` and `.=` evaluate an arithmetic/string RHS (`0x42D720`) and append its text.
+        if let Some(Value::Text(existing)) = self.get(name).cloned() {
+            if self.eat(b"++") || self.eat(b"--") {
+                return Ok(Value::Text(existing));
+            }
+            if self.eat(b"-=") || self.eat(b"*=") || self.eat(b"/=") {
+                if !self.rest.is_empty() && !matches!(self.rest[0], b')' | b',' | b'&' | b'|') {
+                    let _ = self.arithmetic()?;
+                }
+                return Ok(Value::Text(existing));
+            }
+            if self.eat(b"+=") || self.eat(b".=") {
+                ensure!(name.len() > 1, "empty string += variable name");
+                let rhs = self.arithmetic()?;
+                let mut out = match self.get(name) {
+                    Some(Value::Text(s)) => s.clone(),
+                    _ => existing,
+                };
+                out.extend_from_slice(&rhs.token());
+                let value = Value::Text(out);
+                self.writes.push((name, value.clone()));
+                return Ok(value);
+            }
+            return Ok(Value::Text(existing));
         }
-        ensure!(name.len() > 1, "empty += variable name");
-        // The numeric += handler consumes one atom, then reads the current destination.
-        let was_in_addend = std::mem::replace(&mut self.in_addend, true);
-        let right = self.atom();
-        self.in_addend = was_in_addend;
-        let right = right?.number().context("numeric += operand required")?;
-        let left = match self.get(name) {
+
+        // Numeric / unset variable path (`0x430899..0x430DC3`).
+        let mut cur = match self.get(name) {
             Some(Value::Number(n)) => *n,
-            Some(Value::Text(_)) => bail!("text += is pending"),
+            Some(Value::Text(_)) => unreachable!(),
             None => 0.0,
         };
-        let value = Value::Number(left + right);
-        self.writes.push((name, value.clone()));
-        Ok(value)
+        if let Some(delta) = prefix_delta {
+            ensure!(name.len() > 1, "empty prefix ++/-- variable name");
+            cur += delta;
+            self.writes.push((name, Value::Number(cur)));
+        }
+        let mut ret = cur;
+
+        if self.eat(b"++") {
+            ensure!(name.len() > 1, "empty postfix ++ variable name");
+            cur += 1.0;
+            self.writes.push((name, Value::Number(cur)));
+        }
+        if self.eat(b"--") {
+            ensure!(name.len() > 1, "empty postfix -- variable name");
+            cur -= 1.0;
+            self.writes.push((name, Value::Number(cur)));
+        }
+        if self.eat(b"+=") {
+            ensure!(name.len() > 1, "empty += variable name");
+            // Native `0x430A0A`: numeric `+=` consumes one atom (`sub_42E890`), then reads LHS.
+            let was_in_addend = std::mem::replace(&mut self.in_addend, true);
+            let right = self.atom();
+            self.in_addend = was_in_addend;
+            let right = right?.number().context("numeric += operand required")?;
+            let left = match self.get(name) {
+                Some(Value::Number(n)) => *n,
+                Some(Value::Text(_)) => bail!("numeric += operand required"),
+                None => 0.0,
+            };
+            cur = left + right;
+            self.writes.push((name, Value::Number(cur)));
+            ret = cur;
+        }
+        if self.eat(b"-=") {
+            ensure!(name.len() > 1, "empty -= variable name");
+            // Native `0x430ACC`: snapshots LHS before evaluating full arithmetic RHS (`sub_42D720`).
+            let left = match self.get(name) {
+                Some(Value::Number(n)) => *n,
+                _ => 0.0,
+            };
+            let right = self
+                .arithmetic()?
+                .number()
+                .context("numeric -= operand required")?;
+            cur = left - right;
+            self.writes.push((name, Value::Number(cur)));
+            ret = cur;
+        }
+        if self.eat(b"*=") {
+            ensure!(name.len() > 1, "empty *= variable name");
+            let right = self
+                .arithmetic()?
+                .number()
+                .context("numeric *= operand required")?;
+            let left = match self.get(name) {
+                Some(Value::Number(n)) => *n,
+                _ => 0.0,
+            };
+            cur = left * right;
+            self.writes.push((name, Value::Number(cur)));
+            ret = cur;
+        }
+        if self.eat(b"/=") {
+            ensure!(name.len() > 1, "empty /= variable name");
+            let right = self
+                .arithmetic()?
+                .number()
+                .context("numeric /= operand required")?;
+            // Native `0x430C48`: divisor 0.0 substitutes 1.0 rather than trapping.
+            let div = if right == 0.0 { 1.0 } else { right };
+            let left = match self.get(name) {
+                Some(Value::Number(n)) => *n,
+                _ => 0.0,
+            };
+            cur = left / div;
+            self.writes.push((name, Value::Number(cur)));
+            ret = cur;
+        }
+        if self.eat(b"%=") {
+            ensure!(name.len() > 1, "empty %= variable name");
+            let right = self
+                .arithmetic()?
+                .number()
+                .context("numeric %= operand required")?;
+            // Native `0x430D0B`: zero integer divisor substitutes 1.
+            let div = if right == 0.0 || (right as i32) == 0 {
+                1
+            } else {
+                right as i32
+            };
+            let left = match self.get(name) {
+                Some(Value::Number(n)) => *n as i32,
+                _ => 0,
+            };
+            cur = f64::from(left.wrapping_rem(div));
+            self.writes.push((name, Value::Number(cur)));
+            ret = cur;
+        }
+        Ok(Value::Number(ret))
     }
+}
+
+fn is_prefix_inc_dec(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        [b'+', b'+', b'$' | b'#', ..] | [b'-', b'-', b'$' | b'#', ..]
+    )
 }
 
 fn boolean_literal(token: &[u8]) -> Option<bool> {
@@ -837,6 +990,59 @@ mod tests {
         let (_, neg, _) = assign(b"$b=Integer(-2.9)", &mut vars, &ctx)?;
         assert_eq!(pos, Value::Number(2.0));
         assert_eq!(neg, Value::Number(-2.0));
+        Ok(())
+    }
+
+    #[test]
+    fn compound_operators_inc_dec_string_concat_readonly_and_trailing_paren() -> Result<()> {
+        let mut vars = Variables::default();
+        let ctx = PendingEvalContext;
+
+        // Prefix & postfix ++ / --.
+        let (w, _) = evaluate_statement(b"$x++", &mut vars, &ctx)?;
+        assert_eq!(w, Some((b"$x".to_vec(), Value::Number(1.0))));
+        let (_, old, _) = assign(b"$old=$x++", &mut vars, &ctx)?;
+        assert_eq!(old, Value::Number(1.0));
+        assert_eq!(vars.get(b"$x"), Some(&Value::Number(2.0)));
+        let (_, new_v, _) = assign(b"$new=++$x", &mut vars, &ctx)?;
+        assert_eq!(new_v, Value::Number(3.0));
+        let (_, dec_old, _) = assign(b"$do=$x--", &mut vars, &ctx)?;
+        assert_eq!(dec_old, Value::Number(3.0));
+        assert_eq!(vars.get(b"$x"), Some(&Value::Number(2.0)));
+        let (_, dec_new, _) = assign(b"$dn=--$x", &mut vars, &ctx)?;
+        assert_eq!(dec_new, Value::Number(1.0));
+
+        // -=, *=, /= (incl. /0 -> 1), %= (incl. %0 -> 1).
+        vars.set(b"$n", Value::Number(10.0))?;
+        evaluate_statement(b"$n-=2+1", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$n"), Some(&Value::Number(7.0)));
+        evaluate_statement(b"$n*=3", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$n"), Some(&Value::Number(21.0)));
+        evaluate_statement(b"$n/=3", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$n"), Some(&Value::Number(7.0)));
+        evaluate_statement(b"$n/=0", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$n"), Some(&Value::Number(7.0)));
+        evaluate_statement(b"$n%=4", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$n"), Some(&Value::Number(3.0)));
+        evaluate_statement(b"$n%=0", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$n"), Some(&Value::Number(0.0)));
+
+        // String += and .= and no-op ++/-- on Text.
+        vars.set(b"$s", Value::Text(b"ab".to_vec()))?;
+        evaluate_statement(b"$s+=\"cd\"", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$s"), Some(&Value::Text(b"abcd".to_vec())));
+        evaluate_statement(b"$s.=3", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$s"), Some(&Value::Text(b"abcd3".to_vec())));
+        evaluate_statement(b"$s++", &mut vars, &ctx)?;
+        assert_eq!(vars.get(b"$s"), Some(&Value::Text(b"abcd3".to_vec())));
+
+        // Standalone read-only variable statement (e.g. extra_gallery.nss:82 `$page――;`).
+        let (ro, _) = evaluate_statement(b"$page\x81\x5c\x81\x5c", &mut vars, &ctx)?;
+        assert!(ro.is_none());
+
+        // Trailing unmatched `)` in condition (`sys_backlog.nss:65,73,82`).
+        let (taken, _) = test_condition(b"(!0||!$missing))", &mut vars, &ctx)?;
+        assert!(taken);
         Ok(())
     }
 }
