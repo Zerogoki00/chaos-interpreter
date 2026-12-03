@@ -64,9 +64,44 @@ struct GlyphKey {
 }
 
 enum LoadedFont {
-    FreeType(Face),
+    FreeType {
+        face: Face,
+        metrics: Option<VerticalMetrics>,
+    },
     Fallback,
 }
+
+/// Unscaled vertical design metrics used for Windows GDI / Wine `LOGFONT.lfHeight` scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerticalMetrics {
+    units_per_em: u16,
+    /// Design-unit ascent (`OS/2 usWinAscent`, or `hhea.Ascender` / `face.ascender` fallback).
+    ascent: i32,
+    /// Positive design-unit descent (`|i16(OS/2 usWinDescent)|`, or `-hhea.Descender` fallback).
+    descent: i32,
+}
+
+impl VerticalMetrics {
+    #[inline]
+    fn cell_sum(self) -> i32 {
+        self.ascent.saturating_add(self.descent)
+    }
+}
+
+/// Prefix of FreeType's `TT_HoriHeader` (`<freetype/tttables.h>`), ABI-stable since FreeType 2.0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TtHoriHeaderPrefix {
+    version: freetype::ffi::FT_Fixed,
+    ascender: freetype::ffi::FT_Short,
+    descender: freetype::ffi::FT_Short,
+    line_gap: freetype::ffi::FT_Short,
+}
+
+/// Default cell height used by Windows GDI / Wine when `LOGFONTA.lfHeight == 0` (`0x42C15D`).
+const DEFAULT_GDI_HEIGHT: i32 = 16;
+/// Maximum `y_ppem` accepted by FreeType (`FT_UShort::MAX`), matching Wine's `MAX_PPEM`.
+const MAX_PPEM: u32 = u16::MAX as u32;
 
 /// Per-scene FreeType font loader and rasterized glyph cache.
 pub struct FontEngine {
@@ -125,14 +160,16 @@ impl FontEngine {
         let missing_in_primary = !ch.is_whitespace()
             && matches!(
                 &self.loaded[face_idx],
-                LoadedFont::FreeType(face) if face.get_char_index(ch as usize).unwrap_or(0) == 0
+                LoadedFont::FreeType { face, .. }
+                    if face.get_char_index(ch as usize).unwrap_or(0) == 0
             );
         let effective_idx = if missing_in_primary {
             let fb_idx = self.resolve_fallback_face_index();
             if fb_idx != face_idx
                 && matches!(
                     &self.loaded[fb_idx],
-                    LoadedFont::FreeType(face) if face.get_char_index(ch as usize).unwrap_or(0) != 0
+                    LoadedFont::FreeType { face, .. }
+                        if face.get_char_index(ch as usize).unwrap_or(0) != 0
                 )
             {
                 fb_idx
@@ -143,7 +180,9 @@ impl FontEngine {
             face_idx
         };
         let glyph = match &mut self.loaded[effective_idx] {
-            LoadedFont::FreeType(face) => rasterize_freetype(face, style, code),
+            LoadedFont::FreeType { face, metrics } => {
+                rasterize_freetype(face, *metrics, style, code)
+            }
             LoadedFont::Fallback => rasterize_fallback(style, code),
         };
         let rc = Rc::new(glyph);
@@ -151,11 +190,9 @@ impl FontEngine {
         rc
     }
 
-    /// Approximate line height for `style` (used for empty lines / `<BR>`).
+    /// GDI `tmHeight` for `style` (used as fallback when `y_spacing == 0` on empty lines).
     pub fn line_height(&mut self, style: &FontStyle) -> i32 {
-        self.rasterize(style, b' ' as u16)
-            .line_height
-            .max(style.size.max(1))
+        self.rasterize(style, b' ' as u16).line_height.max(1)
     }
 
     fn resolve_face_index(&mut self, face_name: &[u8]) -> usize {
@@ -208,14 +245,16 @@ impl FontEngine {
 
         for candidate in &candidates {
             if let Ok(Some(loose_path)) = self.vfs.find_loose(candidate) {
-                if let Ok(face) = lib.new_face(&loose_path, 0) {
-                    return LoadedFont::FreeType(face);
+                if let Ok(mut face) = lib.new_face(&loose_path, 0) {
+                    let metrics = extract_vertical_metrics(&mut face);
+                    return LoadedFont::FreeType { face, metrics };
                 }
             }
             if let Ok(Some(asset)) = self.vfs.find(candidate) {
                 if let Ok(bytes) = asset.read_all() {
-                    if let Ok(face) = lib.new_memory_face(Rc::new(bytes), 0) {
-                        return LoadedFont::FreeType(face);
+                    if let Ok(mut face) = lib.new_memory_face(Rc::new(bytes), 0) {
+                        let metrics = extract_vertical_metrics(&mut face);
+                        return LoadedFont::FreeType { face, metrics };
                     }
                 }
             }
@@ -224,8 +263,9 @@ impl FontEngine {
         // 2. Fallback to system TTF/OTF/TTC fonts on Linux (important for synthetic tempdir tests).
         for sys_path in system_font_candidates() {
             if sys_path.exists() {
-                if let Ok(face) = lib.new_face(&sys_path, 0) {
-                    return LoadedFont::FreeType(face);
+                if let Ok(mut face) = lib.new_face(&sys_path, 0) {
+                    let metrics = extract_vertical_metrics(&mut face);
+                    return LoadedFont::FreeType { face, metrics };
                 }
             }
         }
@@ -272,9 +312,196 @@ fn system_font_candidates() -> Vec<PathBuf> {
     paths
 }
 
-fn rasterize_freetype(face: &mut Face, style: &FontStyle, code: u16) -> RasterizedGlyph {
-    let size = style.size.max(1);
-    let _ = face.set_pixel_sizes(0, size as u32);
+/// Normalize broken signed-short `OS/2.usWinDescent` values, matching Wine's `get_fixed_windescent`.
+#[inline]
+fn fixed_win_descent(us_win_descent: u16) -> i32 {
+    i32::from((us_win_descent as i16).unsigned_abs())
+}
+
+/// Extract Windows GDI / Wine vertical design metrics (`OS/2 usWinAscent`/`usWinDescent`, falling
+/// back to SFNT `hhea`, then FreeType face ascender/descender).
+fn extract_vertical_metrics(face: &mut Face) -> Option<VerticalMetrics> {
+    if !face.is_scalable() {
+        return None;
+    }
+    let units_per_em = face.raw().units_per_EM;
+    if units_per_em == 0 {
+        return None;
+    }
+
+    if face.is_sfnt() {
+        let face_ptr = face.raw_mut() as *mut freetype::ffi::FT_FaceRec;
+        let os2_ptr = unsafe {
+            freetype::ffi::FT_Get_Sfnt_Table(face_ptr, freetype::ffi::FT_SFNT_OS2)
+                as *const freetype::ffi::TT_OS2
+        };
+        if !os2_ptr.is_null() {
+            let os2 = unsafe { *os2_ptr };
+            if os2.version != 0xFFFF {
+                let win_ascent = i32::from(os2.usWinAscent);
+                let win_descent = fixed_win_descent(os2.usWinDescent);
+                if win_ascent + win_descent > 0 {
+                    return Some(VerticalMetrics {
+                        units_per_em,
+                        ascent: win_ascent,
+                        descent: win_descent,
+                    });
+                }
+            }
+        }
+
+        let hhea_ptr = unsafe {
+            freetype::ffi::FT_Get_Sfnt_Table(face_ptr, freetype::ffi::FT_SFNT_HHEA)
+                as *const TtHoriHeaderPrefix
+        };
+        if !hhea_ptr.is_null() {
+            let hhea = unsafe { *hhea_ptr };
+            let asc = i32::from(hhea.ascender);
+            let desc = -i32::from(hhea.descender);
+            if asc + desc > 0 {
+                return Some(VerticalMetrics {
+                    units_per_em,
+                    ascent: asc,
+                    descent: desc,
+                });
+            }
+        }
+    }
+
+    let asc = i32::from(face.ascender());
+    let desc = -i32::from(face.descender());
+    if asc + desc > 0 {
+        return Some(VerticalMetrics {
+            units_per_em,
+            ascent: asc,
+            descent: desc,
+        });
+    }
+    None
+}
+
+/// Exact positive Windows `MulDiv(a, b, c)` (round half away from zero) using `i128` intermediates.
+#[inline]
+fn mul_div_round_pos(a: i64, b: i64, c: i64) -> i64 {
+    debug_assert!(a >= 0 && b >= 0 && c > 0);
+    let num = i128::from(a) * i128::from(b) + i128::from(c) / 2;
+    (num / i128::from(c)) as i64
+}
+
+/// Widen `FT_Pos` (`c_long`, 32-bit on LP32/LLP64 and 64-bit on LP64) to `i64`.
+#[inline]
+#[allow(clippy::useless_conversion)]
+fn ft_pos_to_i64(v: freetype::ffi::FT_Pos) -> i64 {
+    i64::from(v)
+}
+
+/// Symmetric round-to-nearest for signed 26.6 fixed-point FreeType pixel coordinates.
+#[inline]
+fn round_26_6(v: i64) -> i32 {
+    let rounded = if v >= 0 {
+        v.saturating_add(32) >> 6
+    } else {
+        let mag = (v.unsigned_abs().saturating_add(32)) >> 6;
+        -(mag.min(i64::MAX as u64) as i64)
+    };
+    rounded.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Convert a Win32 `LOGFONTA.lfHeight` into FreeType pixels-per-EM (`ppem`), matching Windows GDI
+/// and Wine `win32u/freetype.c`'s `calc_ppem_for_height`.
+///
+/// Native `ChäoS; HEAd.exe` (`0x432866`, `0x4329A6`, `0x432AA0`) writes positive script sizes into
+/// `lfHeight`, requesting **cell height** (`tmAscent + tmDescent`). Negative `lfHeight` requests
+/// EM height directly, and `0` selects the GDI default height (`16`).
+fn calc_ppem_for_lf_height(lf_height: i32, metrics: Option<VerticalMetrics>) -> u32 {
+    let height = if lf_height == 0 {
+        DEFAULT_GDI_HEIGHT
+    } else {
+        lf_height
+    };
+    if height > 0 {
+        if let Some(vm) = metrics {
+            let cell_sum = vm.cell_sum();
+            if vm.units_per_em > 0 && cell_sum > 0 {
+                let ppem = mul_div_round_pos(
+                    i64::from(vm.units_per_em),
+                    i64::from(height),
+                    i64::from(cell_sum),
+                );
+                return ppem.clamp(1, i64::from(MAX_PPEM)) as u32;
+            }
+        }
+        (height as u32).clamp(1, MAX_PPEM)
+    } else {
+        height.unsigned_abs().clamp(1, MAX_PPEM)
+    }
+}
+
+/// Compute Win32 `TEXTMETRIC` `(tmAscent, tmHeight)` for a FreeType face scaled to `ppem`,
+/// matching Wine `win32u/freetype.c` (`scale_value` via `FT_MulFix(..., y_scale)`).
+fn gdi_text_metrics(face: &Face, metrics: Option<VerticalMetrics>, ppem: u32) -> (i32, i32) {
+    if let Some(vm) = metrics {
+        if let Some(m) = face.size_metrics() {
+            if m.y_scale > 0 {
+                let scaled_asc = unsafe {
+                    freetype::ffi::FT_MulFix(vm.ascent as freetype::ffi::FT_Long, m.y_scale)
+                } as i64;
+                let scaled_desc = unsafe {
+                    freetype::ffi::FT_MulFix(vm.descent as freetype::ffi::FT_Long, m.y_scale)
+                } as i64;
+                let tm_ascent = round_26_6(scaled_asc).max(0);
+                let tm_descent = round_26_6(scaled_desc).max(0);
+                let tm_height = tm_ascent.saturating_add(tm_descent).max(1);
+                return (tm_ascent, tm_height);
+            }
+        }
+        if vm.units_per_em > 0 {
+            let tm_ascent = if vm.ascent > 0 {
+                mul_div_round_pos(
+                    i64::from(vm.ascent),
+                    i64::from(ppem),
+                    i64::from(vm.units_per_em),
+                )
+                .clamp(0, i64::from(i32::MAX)) as i32
+            } else {
+                0
+            };
+            let tm_descent = if vm.descent > 0 {
+                mul_div_round_pos(
+                    i64::from(vm.descent),
+                    i64::from(ppem),
+                    i64::from(vm.units_per_em),
+                )
+                .clamp(0, i64::from(i32::MAX)) as i32
+            } else {
+                0
+            };
+            let tm_height = tm_ascent.saturating_add(tm_descent).max(1);
+            return (tm_ascent, tm_height);
+        }
+    }
+
+    if let Some(m) = face.size_metrics() {
+        let asc = round_26_6(ft_pos_to_i64(m.ascender)).max(0);
+        let desc = (-round_26_6(ft_pos_to_i64(m.descender))).max(0);
+        let h = round_26_6(ft_pos_to_i64(m.height))
+            .max(asc.saturating_add(desc))
+            .max(1);
+        return (asc, h);
+    }
+
+    let eff = (ppem as i32).max(1);
+    (((eff * 4 + 2) / 5).clamp(1, eff), eff)
+}
+
+fn rasterize_freetype(
+    face: &mut Face,
+    metrics: Option<VerticalMetrics>,
+    style: &FontStyle,
+    code: u16,
+) -> RasterizedGlyph {
+    let ppem = calc_ppem_for_lf_height(style.size, metrics);
+    let _ = face.set_pixel_sizes(0, ppem);
 
     // Apply synthetic italic shear (`<I>`) or reset transform to identity.
     let mut matrix = if style.italic {
@@ -300,15 +527,7 @@ fn rasterize_freetype(face: &mut Face, style: &FontStyle, code: u16) -> Rasteriz
         .load_char(ch as usize, LoadFlag::RENDER | LoadFlag::TARGET_NORMAL)
         .is_ok();
 
-    let (ascent, line_height) = face
-        .size_metrics()
-        .map(|m| {
-            let asc = ((m.ascender + 32) >> 6) as i32;
-            let desc = ((m.descender - 32) >> 6) as i32;
-            let h = (((m.height + 32) >> 6) as i32).max(asc - desc).max(size);
-            (asc.max(0), h)
-        })
-        .unwrap_or((size * 4 / 5, size));
+    let (ascent, line_height) = gdi_text_metrics(face, metrics, ppem);
 
     if !loaded {
         return rasterize_fallback(style, code);
@@ -321,8 +540,13 @@ fn rasterize_freetype(face: &mut Face, style: &FontStyle, code: u16) -> Rasteriz
     let pitch = bitmap.pitch();
     let buffer = bitmap.buffer();
 
-    let raw_adv = ((slot.advance().x + 32) >> 6) as i32;
-    let default_adv = if code > 0xFF { size } else { (size / 2).max(1) };
+    let raw_adv = round_26_6(ft_pos_to_i64(slot.advance().x));
+    let ppem_i32 = (ppem as i32).max(1);
+    let default_adv = if code > 0xFF {
+        ppem_i32
+    } else {
+        (ppem_i32 / 2).max(1)
+    };
     let cell_inc_x = if raw_adv > 0 { raw_adv } else { default_adv };
     let origin_x = slot.bitmap_left();
     let top_offset = ascent - slot.bitmap_top();
@@ -375,20 +599,33 @@ fn rasterize_freetype(face: &mut Face, style: &FontStyle, code: u16) -> Rasteriz
 }
 
 /// Deterministic fallback glyph when no TrueType/OpenType font is available at all.
+/// Follows GDI positive-`lfHeight` cell-height and negative-`lfHeight` EM-height conventions.
 fn rasterize_fallback(style: &FontStyle, code: u16) -> RasterizedGlyph {
-    let size = style.size.max(4);
+    let lf = if style.size == 0 {
+        DEFAULT_GDI_HEIGHT
+    } else {
+        style.size
+    };
+    let (em, line_height) = if lf > 0 {
+        let cell_h = lf.clamp(1, MAX_PPEM as i32);
+        let em = ((cell_h * 3 + 2) / 4).max(1);
+        (em, cell_h)
+    } else {
+        let em = lf.unsigned_abs().clamp(1, MAX_PPEM) as i32;
+        let cell_h = ((em * 4 + 2) / 3).max(em);
+        (em, cell_h)
+    };
+    let ascent = ((line_height * 4 + 2) / 5).clamp(1, line_height);
     let is_wide = code > 0xFF;
-    let cell_inc_x = if is_wide { size } else { (size / 2).max(2) };
-    let line_height = size + (size / 5).max(1);
-    let ascent = (size * 4 / 5).max(1);
+    let cell_inc_x = if is_wide { em } else { (em / 2).max(1) };
 
     let is_space = matches!(code, 0x20 | 0x09 | 0x8140);
     if is_space {
         return compose_native_glyph(&[], 0, 0, 0, ascent, cell_inc_x, ascent, line_height, style);
     }
 
-    let bw = (cell_inc_x - 2).max(2) as usize;
-    let bh = (ascent - 1).max(2) as usize;
+    let bw = (cell_inc_x - 2).max(1) as usize;
+    let bh = (ascent - 1).max(1) as usize;
     let mut gray = vec![0u8; bw * bh];
     // Simple crisp glyph box so tests verify real painted pixels even without system fonts.
     for y in 0..bh {
@@ -398,7 +635,19 @@ fn rasterize_fallback(style: &FontStyle, code: u16) -> RasterizedGlyph {
             }
         }
     }
-    compose_native_glyph(&gray, bw, bh, 1, 1, cell_inc_x, ascent, line_height, style)
+    let origin_x = i32::from(cell_inc_x > bw as i32);
+    let top_offset = (ascent - bh as i32).max(0);
+    compose_native_glyph(
+        &gray,
+        bw,
+        bh,
+        origin_x,
+        top_offset,
+        cell_inc_x,
+        ascent,
+        line_height,
+        style,
+    )
 }
 
 #[inline]
@@ -748,6 +997,407 @@ mod tests {
         let mut surface = allocate_text_surface(64, 64)?;
         blit_glyph(&mut surface, 8, 8, &around);
         assert!(surface.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn gdi_ppem_scaling_and_edge_cases_match_wine() {
+        let arial_tahoma = VerticalMetrics {
+            units_per_em: 2048,
+            ascent: 2189,
+            descent: 555,
+        };
+        assert_eq!(calc_ppem_for_lf_height(24, Some(arial_tahoma)), 18);
+        assert_eq!(calc_ppem_for_lf_height(20, Some(arial_tahoma)), 15);
+        assert_eq!(calc_ppem_for_lf_height(16, Some(arial_tahoma)), 12);
+        assert_eq!(calc_ppem_for_lf_height(12, Some(arial_tahoma)), 9);
+        assert_eq!(calc_ppem_for_lf_height(0, Some(arial_tahoma)), 12);
+        assert_eq!(calc_ppem_for_lf_height(1, Some(arial_tahoma)), 1);
+        // Negative lfHeight requests EM height directly.
+        assert_eq!(calc_ppem_for_lf_height(-24, Some(arial_tahoma)), 24);
+        assert_eq!(calc_ppem_for_lf_height(-18, Some(arial_tahoma)), 18);
+        assert_eq!(calc_ppem_for_lf_height(-1, Some(arial_tahoma)), 1);
+        // Extreme sizes clamp safely without overflow.
+        assert_eq!(
+            calc_ppem_for_lf_height(i32::MAX, Some(arial_tahoma)),
+            MAX_PPEM
+        );
+        assert_eq!(
+            calc_ppem_for_lf_height(i32::MIN, Some(arial_tahoma)),
+            MAX_PPEM
+        );
+
+        // As-NovaRegular (OS/2 vs hhea fallback).
+        let as_nova_os2 = VerticalMetrics {
+            units_per_em: 1000,
+            ascent: 966,
+            descent: 286,
+        };
+        assert_eq!(calc_ppem_for_lf_height(24, Some(as_nova_os2)), 19);
+        assert_eq!(calc_ppem_for_lf_height(20, Some(as_nova_os2)), 16);
+
+        let as_nova_hhea = VerticalMetrics {
+            units_per_em: 1000,
+            ascent: 966,
+            descent: 306,
+        };
+        assert_eq!(calc_ppem_for_lf_height(24, Some(as_nova_hhea)), 19);
+        assert_eq!(calc_ppem_for_lf_height(20, Some(as_nova_hhea)), 16);
+
+        // Tall cell where raw MulDiv rounds to 0 must clamp to ppem >= 1.
+        let tall = VerticalMetrics {
+            units_per_em: 1000,
+            ascent: 2000,
+            descent: 1000,
+        };
+        assert_eq!(calc_ppem_for_lf_height(1, Some(tall)), 1);
+
+        // Missing vertical metrics falls back directly to requested size.
+        assert_eq!(calc_ppem_for_lf_height(24, None), 24);
+        assert_eq!(calc_ppem_for_lf_height(0, None), 16);
+        assert_eq!(calc_ppem_for_lf_height(-20, None), 20);
+
+        // Wine's get_fixed_windescent normalizes signed shorts stored in u16.
+        assert_eq!(fixed_win_descent(555), 555);
+        assert_eq!(fixed_win_descent((-555i16) as u16), 555);
+        assert_eq!(fixed_win_descent(0x8000), 32768);
+        assert_eq!(fixed_win_descent(0), 0);
+    }
+
+    #[test]
+    fn round_26_6_is_symmetric_for_negative_descenders() {
+        assert_eq!(round_26_6(0), 0);
+        assert_eq!(round_26_6(31), 0);
+        assert_eq!(round_26_6(32), 1);
+        assert_eq!(round_26_6(-31), 0);
+        assert_eq!(round_26_6(-32), -1);
+        // Previously `((-320 - 32) >> 6)` gave -6 for exact -5.00 px!
+        assert_eq!(round_26_6(-320), -5);
+        assert_eq!(round_26_6(-312), -5);
+        assert_eq!(round_26_6(1231), 19);
+        assert_eq!(round_26_6(1280), 20);
+    }
+
+    #[test]
+    fn fallback_rasterizer_handles_positive_zero_negative_tiny_and_decorated_sizes() {
+        let base = FontStyle {
+            face: Vec::new(),
+            size: 24,
+            weight: 500,
+            fill_rgb: 0x00FF_FFFF,
+            outline_rgb: 0x0000_0000,
+            direction: 0,
+            italic: false,
+            underline: false,
+            strikeout: false,
+        };
+        let pos = rasterize_fallback(&base, b'A' as u16);
+        assert_eq!(pos.line_height, 24);
+        assert!(pos.width > 0 && pos.height > 0 && pos.cell_inc_x > 0);
+
+        let zero = rasterize_fallback(
+            &FontStyle {
+                size: 0,
+                ..base.clone()
+            },
+            b'A' as u16,
+        );
+        assert_eq!(zero.line_height, DEFAULT_GDI_HEIGHT);
+
+        let neg = rasterize_fallback(
+            &FontStyle {
+                size: -24,
+                ..base.clone()
+            },
+            0x82A0,
+        );
+        assert_eq!(neg.cell_inc_x, 24);
+        assert!(neg.line_height > 24);
+
+        let tiny_dec = rasterize_fallback(
+            &FontStyle {
+                size: 1,
+                direction: 0x1111,
+                underline: true,
+                strikeout: true,
+                ..base.clone()
+            },
+            b'A' as u16,
+        );
+        assert_eq!(tiny_dec.line_height, 1);
+        assert!(tiny_dec.width > 0 && tiny_dec.height > 0);
+        assert!(tiny_dec.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+
+        let space = rasterize_fallback(&base, b' ' as u16);
+        assert_eq!((space.width, space.height), (0, 0));
+        assert_eq!(space.line_height, 24);
+    }
+
+    #[test]
+    fn freetype_distinguishes_positive_cell_height_from_negative_em_and_decorations() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let vfs = Vfs::mount(dir.path())?;
+        let mut engine = FontEngine::new(vfs);
+
+        let base = FontStyle {
+            face: b"ArialTahomaUnicod MS".to_vec(),
+            size: 24,
+            weight: 500,
+            fill_rgb: 0x00FF_FFFF,
+            outline_rgb: 0x0010_2030,
+            direction: 0,
+            italic: false,
+            underline: false,
+            strikeout: false,
+        };
+        let cell24 = engine.rasterize(&base, b'A' as u16);
+        let em24 = engine.rasterize(
+            &FontStyle {
+                size: -24,
+                ..base.clone()
+            },
+            b'A' as u16,
+        );
+        assert!(
+            (23..=25).contains(&cell24.line_height),
+            "positive lfHeight=24 should produce cell height ~24, got {}",
+            cell24.line_height
+        );
+        assert!(
+            em24.line_height > cell24.line_height,
+            "negative lfHeight=-24 (EM=24) must have larger line_height ({}) than cell height=24 ({})",
+            em24.line_height,
+            cell24.line_height
+        );
+        assert!(
+            em24.cell_inc_x > cell24.cell_inc_x,
+            "negative lfHeight=-24 must advance wider ({}) than cell height=24 ({})",
+            em24.cell_inc_x,
+            cell24.cell_inc_x
+        );
+
+        let zero = engine.rasterize(
+            &FontStyle {
+                size: 0,
+                ..base.clone()
+            },
+            b'A' as u16,
+        );
+        let def16 = engine.rasterize(
+            &FontStyle {
+                size: 16,
+                ..base.clone()
+            },
+            b'A' as u16,
+        );
+        assert_eq!(zero.line_height, def16.line_height);
+        assert_eq!(zero.cell_inc_x, def16.cell_inc_x);
+
+        let tiny = engine.rasterize(
+            &FontStyle {
+                size: 1,
+                ..base.clone()
+            },
+            b'A' as u16,
+        );
+        assert!(tiny.line_height >= 1 && tiny.cell_inc_x >= 1);
+
+        let decorated = engine.rasterize(
+            &FontStyle {
+                weight: 700,
+                direction: 0x0101,
+                italic: true,
+                underline: true,
+                strikeout: true,
+                ..base
+            },
+            b'A' as u16,
+        );
+        assert!(decorated.width > cell24.width);
+        assert!(decorated.height >= cell24.height);
+        assert!(decorated.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the analyzed game installation"]
+    fn installed_bundled_fonts_match_gdi_wine_metrics_and_hhea_fallback() -> Result<()> {
+        let game_dir = std::env::var_os("NSS_GAME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".."));
+        let vfs = Vfs::mount(&game_dir)?;
+        let mut engine = FontEngine::new(vfs);
+
+        // 1. ArialTahomaUnicod MS.ttf: upem=2048, usWinAscent=2189, usWinDescent=555 (sum=2744).
+        let arial_24 = FontStyle {
+            face: b"ArialTahomaUnicod MS".to_vec(),
+            size: 24,
+            weight: 500,
+            fill_rgb: 0x00FF_FFFF,
+            outline_rgb: 0x0000_0000,
+            direction: 0x0101, // LEFTDOWN
+            italic: false,
+            underline: false,
+            strikeout: false,
+        };
+        let cyr_t_bytes = guest_bytes("Т")?;
+        let cyr_t_code = u16::from_be_bytes([cyr_t_bytes[0], cyr_t_bytes[1]]);
+        let g_t = engine.rasterize(&arial_24, cyr_t_code);
+        assert_eq!(g_t.line_height, 24, "ArialTahomaUnicod MS size=24 tmHeight");
+        assert_eq!(g_t.top_offset, 5, "tmAscent(19) - bitmap_top(14) = 5");
+        assert_eq!(g_t.cell_inc_x, 11);
+
+        // Count solid white fill rows of 'Т' (matches Wine screenshot cap height = 13 px).
+        let mut solid_rows = Vec::new();
+        for y in 0..g_t.height as usize {
+            let mut has_solid_white = false;
+            for x in 0..g_t.width as usize {
+                let i = (y * g_t.width as usize + x) * 4;
+                if g_t.pixels[i] == 255
+                    && g_t.pixels[i + 1] == 255
+                    && g_t.pixels[i + 2] == 255
+                    && g_t.pixels[i + 3] >= 200
+                {
+                    has_solid_white = true;
+                    break;
+                }
+            }
+            if has_solid_white {
+                solid_rows.push(y as i32);
+            }
+        }
+        assert_eq!(
+            solid_rows.len(),
+            13,
+            "solid cap height of Cyrillic Т at size=24"
+        );
+        assert_eq!(
+            g_t.top_offset + solid_rows[0],
+            6,
+            "solid cap top of Cyrillic Т sits at pen_y + 6 (Wine L1.y = 260 + 12 + 6 = 278)"
+        );
+
+        // Check size=20 (backlog / system.ini) and size=12 (ruby for size=24).
+        let arial_20 = FontStyle {
+            size: 20,
+            ..arial_24.clone()
+        };
+        assert_eq!(engine.line_height(&arial_20), 20);
+        let arial_12 = FontStyle {
+            size: 12,
+            ..arial_24.clone()
+        };
+        assert_eq!(engine.line_height(&arial_12), 12);
+
+        // Measure exact rendered pixel widths of ch00_001 [text004] lines against Wine screenshot.
+        let measure_solid_white_width =
+            |engine: &mut FontEngine, text: &str| -> Result<(i32, i32)> {
+                let raw = guest_bytes(text)?;
+                let mut surf = allocate_text_surface(512, 48)?;
+                let mut pen_x = 8i32;
+                let mut p = 0;
+                while p < raw.len() {
+                    let w = crate::vfs::guest_char_width(&raw, p);
+                    let code = if w == 2 {
+                        u16::from_be_bytes([raw[p], raw[p + 1]])
+                    } else {
+                        u16::from(raw[p])
+                    };
+                    let g = engine.rasterize(&arial_24, code);
+                    blit_glyph(&mut surf, pen_x, 0, &g);
+                    pen_x += g.cell_inc_x;
+                    p += w;
+                }
+                let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+                for y in 0..surf.height as usize {
+                    for x in 0..surf.width as usize {
+                        let i = y * surf.stride + x * 4;
+                        if surf.pixels[i] == 255
+                            && surf.pixels[i + 1] == 255
+                            && surf.pixels[i + 2] == 255
+                            && surf.pixels[i + 3] >= 200
+                        {
+                            min_x = min_x.min(x as i32);
+                            max_x = max_x.max(x as i32);
+                        }
+                    }
+                }
+                Ok((pen_x - 8, max_x - min_x + 1))
+            };
+
+        let (adv1, vis1) = measure_solid_white_width(&mut engine, "Там разрушенный город...")?;
+        let (adv2, vis2) = measure_solid_white_width(&mut engine, "Там отчаяние...")?;
+        assert_eq!(adv1, 215);
+        assert_eq!(vis1, 213, "Line 1 solid white width must match Wine 213 px");
+        assert_eq!(adv2, 128);
+        assert_eq!(vis2, 126, "Line 2 solid white width must match Wine 126 px");
+
+        // 2. As-NovaRegular.ttf: OS/2 win=(966, 286) vs hhea=(966, -306).
+        let as_nova_path = game_dir.join("system/As-NovaRegular.ttf");
+        let lib = Library::init()?;
+        let mut nova_face = lib.new_face(&as_nova_path, 0)?;
+        let nova_metrics = extract_vertical_metrics(&mut nova_face)
+            .expect("As-NovaRegular must expose OS/2 vertical metrics");
+        assert_eq!(
+            nova_metrics,
+            VerticalMetrics {
+                units_per_em: 1000,
+                ascent: 966,
+                descent: 286,
+            }
+        );
+        let nova_24 = FontStyle {
+            face: b"As-NovaRegular".to_vec(),
+            ..arial_24.clone()
+        };
+        let nova_20 = FontStyle {
+            size: 20,
+            ..nova_24.clone()
+        };
+        assert_eq!(engine.line_height(&nova_24), 23);
+        assert_eq!(engine.line_height(&nova_20), 20);
+
+        // 3. Real hhea fallback when OS/2 table is absent: rename SFNT tag "OS/2" -> "XXXX" in memory.
+        let orig_nova = std::fs::read(&as_nova_path)?;
+        let mut stripped = orig_nova.clone();
+        let num_tables = u16::from_be_bytes([stripped[4], stripped[5]]) as usize;
+        let mut os2_table_offset = None;
+        for i in 0..num_tables {
+            let off = 12 + i * 16;
+            if &stripped[off..off + 4] == b"OS/2" {
+                os2_table_offset = Some(u32::from_be_bytes([
+                    stripped[off + 8],
+                    stripped[off + 9],
+                    stripped[off + 10],
+                    stripped[off + 11],
+                ]) as usize);
+                stripped[off..off + 4].copy_from_slice(b"XXXX");
+                break;
+            }
+        }
+        let os2_off =
+            os2_table_offset.expect("As-NovaRegular.ttf must contain an OS/2 SFNT directory entry");
+        let mut hhea_face = lib.new_memory_face(Rc::new(stripped), 0)?;
+        let hhea_metrics = extract_vertical_metrics(&mut hhea_face)
+            .expect("SFNT face without OS/2 must fall back to hhea");
+        assert_eq!(
+            hhea_metrics,
+            VerticalMetrics {
+                units_per_em: 1000,
+                ascent: 966,
+                descent: 306,
+            }
+        );
+
+        // 4. Real hhea fallback when OS/2 is present with zeroed usWinAscent/usWinDescent
+        //    (bytes 74..78 inside OS/2 table).
+        let mut zeroed_win = orig_nova;
+        zeroed_win[os2_off + 74..os2_off + 78].fill(0);
+        let mut zeroed_face = lib.new_memory_face(Rc::new(zeroed_win), 0)?;
+        let zeroed_metrics = extract_vertical_metrics(&mut zeroed_face)
+            .expect("OS/2 with zero winAscent+winDescent must fall back to hhea");
+        assert_eq!(zeroed_metrics, hhea_metrics);
         Ok(())
     }
 }

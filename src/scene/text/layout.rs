@@ -138,9 +138,18 @@ pub(crate) fn layout_text(
 
     let mut pen_x: i32 = 0;
     let mut pen_y: i32 = start_y;
-    // Native `0x46B070` initializes `line_step` (`v105`) to `y_spacing` (`a7`, e.g. 28 px for 24 px
-    // font in `SetText`) and grows it only if a glyph exceeds `y_spacing`.
-    let mut line_h: i32 = y_spacing.max(engine.line_height(&style));
+    // Native `0x46B070` / `0x46CF10` initialize `line_step` (`v105`) to `y_spacing` (`a7`, e.g.
+    // 28 px for 24 px font in `SetText`, 16 px in `CreateText`) and grow it only when a rendered
+    // glyph's `tmHeight` (`glyph.line_height`) exceeds `line_h`.
+    let base_y_step = y_spacing.max(0);
+    let mut line_h: i32 = base_y_step;
+    let step_for_line = |cur_h: i32, cur_style: &FontStyle, eng: &mut FontEngine| -> i32 {
+        if cur_h > 0 {
+            cur_h
+        } else {
+            eng.line_height(cur_style)
+        }
+    };
     let mut max_x: i32 = 0;
     let mut max_y: i32 = start_y;
 
@@ -301,9 +310,9 @@ pub(crate) fn layout_text(
                     center_line(&mut slots, line_start_slot, box_w);
                 }
                 pen_x = 0;
-                pen_y = pen_y.saturating_add(line_h.max(y_spacing).max(style.size));
+                pen_y = pen_y.saturating_add(step_for_line(line_h, &style, engine));
                 max_y = max_y.max(pen_y);
-                line_h = y_spacing.max(engine.line_height(&style));
+                line_h = base_y_step;
                 line_start_slot = slots.len();
                 overflowed_kinsoku = false;
                 just_pushed_k = false;
@@ -335,7 +344,7 @@ pub(crate) fn layout_text(
                 }
                 suppress_page_clear = false;
                 line_start_slot = slots.len();
-                line_h = y_spacing.max(engine.line_height(&style));
+                line_h = base_y_step;
                 let mut skip_p = next_p;
                 while skip_p < cur_raw.len() && matches!(cur_raw[skip_p], b'\r' | b'\n') {
                     skip_p += 1;
@@ -347,11 +356,11 @@ pub(crate) fn layout_text(
             if center_mode {
                 center_line(&mut slots, line_start_slot, box_w);
             }
-            let next_y = pen_y.saturating_add(line_h.max(y_spacing).max(style.size));
+            let next_y = pen_y.saturating_add(step_for_line(line_h, &style, engine));
             max_y = max_y.max(next_y);
             pen_x = 0;
             pen_y = next_y;
-            line_h = y_spacing.max(engine.line_height(&style));
+            line_h = base_y_step;
             just_ended_line = true;
             overflowed_kinsoku = false;
             line_start_slot = slots.len();
@@ -434,9 +443,9 @@ pub(crate) fn layout_text(
                             center_line(&mut slots, line_start_slot, box_w);
                         }
                         pen_x = 0;
-                        pen_y = pen_y.saturating_add(line_h.max(y_spacing).max(style.size));
+                        pen_y = pen_y.saturating_add(step_for_line(line_h, &style, engine));
                         max_y = max_y.max(pen_y);
-                        line_h = y_spacing.max(engine.line_height(&style));
+                        line_h = base_y_step;
                         overflowed_kinsoku = false;
                         just_pushed_k = false;
                         line_start_slot = slots.len();
@@ -490,7 +499,13 @@ pub(crate) fn layout_text(
                         continue;
                     }
                     if tag.eq_ignore_ascii_case(b"/MIDDLE") {
-                        middle_page(&mut slots, page_start_slot, box_h, pen_y + line_h);
+                        let eff_h = step_for_line(line_h, &style, engine);
+                        middle_page(
+                            &mut slots,
+                            page_start_slot,
+                            box_h,
+                            pen_y.saturating_add(eff_h),
+                        );
                         middle_mode = false;
                         advance(after_tag, &mut p, &mut val_buf);
                         continue;
@@ -549,7 +564,6 @@ pub(crate) fn layout_text(
                                 style.outline_rgb = rgb;
                             }
                         }
-                        line_h = line_h.max(engine.line_height(&style));
                         advance(after_tag, &mut p, &mut val_buf);
                         continue;
                     }
@@ -710,9 +724,9 @@ pub(crate) fn layout_text(
                     center_line(&mut slots[..prev_end_idx], line_start_slot, box_w);
                 }
                 pen_x = 0;
-                pen_y = pen_y.saturating_add(line_h.max(y_spacing).max(style.size));
+                pen_y = pen_y.saturating_add(step_for_line(line_h, &style, engine));
                 max_y = max_y.max(pen_y);
-                line_h = y_spacing.max(engine.line_height(&style));
+                line_h = base_y_step;
                 line_start_slot = prev_end_idx;
                 overflowed_kinsoku = false;
                 if is_load_text && box_h > 0 && pen_y >= box_h {

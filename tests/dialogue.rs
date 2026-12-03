@@ -1823,3 +1823,369 @@ fn vulkan_text_dirty_reveal_and_window_clip_matches_cpu() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn gdi_line_pitch_inline_font_size_ruby_create_text_auto_and_kinsoku_wrap() -> Result<()> {
+    let root = tempdir()?;
+    write_system_ini(root.path())?;
+    let script = cp932(concat!(
+        "\r\nchapter main {\r\n",
+        "    CreateWindow(\"box10\", 200, 50, 260, 800, 130, true);\r\n",
+        "    SetFont(\"ArialTahomaUnicod MS\", 24, #FFFFFF, #000000, 500, LEFTDOWN);\r\n",
+        "<PRE box10>\r\n",
+        "[text_4lines]\r\n",
+        "Line one\r\n",
+        "Line two\r\n",
+        "Line three\r\n",
+        "Line four\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text_4lines\", 720, 130, 0, 28);\r\n",
+        "    Request(\"@text_4lines\", PushText);\r\n",
+        // Inline `<FONT size=...>` line pitch: smaller inline size stays at y_spacing (16),
+        // larger inline size (32) expands only that line, then resets to y_spacing (20).
+        "    SetFont(\"ArialTahomaUnicod MS\", 20, #FFFFFF, #000000, 500, NONE);\r\n",
+        "<PRE box10>\r\n",
+        "[text_inline_small]\r\n",
+        "<FONT size=14>small1</FONT>\r\n",
+        "<FONT size=14>small2</FONT>\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text_inline_small\", 400, 200, 0, 16);\r\n",
+        "    Request(\"@text_inline_small\", PushText);\r\n",
+        "<PRE box10>\r\n",
+        "[text_inline_big]\r\n",
+        "A<FONT size=32>B</FONT>C\r\n",
+        "D\r\n",
+        "E\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text_inline_big\", 400, 200, 0, 20);\r\n",
+        "    Request(\"@text_inline_big\", PushText);\r\n",
+        // Ruby at size=24 -> ruby_size=12 fits cleanly inside start_y=12 strip.
+        "    SetFont(\"ArialTahomaUnicod MS\", 24, #FFFFFF, #000000, 500, LEFTDOWN);\r\n",
+        "<PRE box10>\r\n",
+        "[text_ruby]\r\n",
+        "<RUBY text=\"ふり\">漢字</RUBY>\r\n",
+        "</PRE>\r\n",
+        "    LoadText(\"main\", \"box10\", \"text_ruby\", 400, 200, 0, 28);\r\n",
+        "    Request(\"@text_ruby\", PushText);\r\n",
+        // CreateText Auto sizing & true kinsoku wrap at cell-height advances.
+        "    SetFont(\"ArialTahomaUnicod MS\", 20, #FFFFFF, #000000, 500, NONE);\r\n",
+        "    CreateText(\"auto_box\", 100, 0, 0, Auto, Auto, \"Hello\");\r\n",
+        "    Request(\"auto_box\", PushText);\r\n",
+        "    CreateText(\"ks_wrap\", 100, 0, 0, 62, 200, \"AAAA「B\");\r\n",
+        "    Request(\"ks_wrap\", PushText);\r\n",
+        "    CreateText(\"ke_hang\", 100, 0, 0, 42, 200, \"AAA。\");\r\n",
+        "    Request(\"ke_hang\", PushText);\r\n",
+        "}\r\n",
+    ));
+    fs::write(root.path().join("test.nss"), script)?;
+    let vfs = Vfs::mount(root.path())?;
+    let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    run_to_completion(&mut vm, 200)?;
+
+    let scene = vm.scene().unwrap();
+
+    // 1. 4 lines at size=24 with y_spacing=28 have exact 28 px pitch and fit inside box_h=130.
+    let t4 = scene.text(b"@text_4lines").unwrap();
+    let mut line_ys: Vec<i32> = t4
+        .slots
+        .iter()
+        .filter(|s| s.glyph.is_some())
+        .map(|s| s.y)
+        .collect();
+    line_ys.dedup();
+    assert_eq!(line_ys, vec![12, 40, 68, 96]);
+    assert!(
+        t4.surface.height <= 130,
+        "4 lines at 28px pitch must fit inside box_h=130, got {}",
+        t4.surface.height
+    );
+
+    // 2. `<FONT size=14>` with y_spacing=16 must NOT inflate pitch to outer size=20.
+    let t_small = scene.text(b"@text_inline_small").unwrap();
+    let mut small_ys: Vec<i32> = t_small
+        .slots
+        .iter()
+        .filter(|s| s.glyph.is_some())
+        .map(|s| s.y)
+        .collect();
+    small_ys.dedup();
+    assert_eq!(small_ys.len(), 2);
+    assert_eq!(
+        small_ys[1] - small_ys[0],
+        16,
+        "<FONT size=14> line with y_spacing=16 must step by 16 px, not outer size 20"
+    );
+
+    // 3. `<FONT size=32>` expands only the line it appears on, then resets to y_spacing=20.
+    let t_big = scene.text(b"@text_inline_big").unwrap();
+    let mut big_ys: Vec<i32> = t_big
+        .slots
+        .iter()
+        .filter(|s| s.glyph.is_some())
+        .map(|s| s.y)
+        .collect();
+    big_ys.dedup();
+    assert_eq!(big_ys.len(), 3);
+    assert!(
+        big_ys[1] - big_ys[0] >= 30,
+        "line with <FONT size=32> must grow past y_spacing=20, got {}",
+        big_ys[1] - big_ys[0]
+    );
+    assert_eq!(
+        big_ys[2] - big_ys[1],
+        20,
+        "following normal size=20 line must reset pitch to y_spacing=20"
+    );
+
+    // 4. Ruby at size=24 (ruby_rate=50% -> size=12) sits cleanly at ry=0 above start_y=12.
+    let t_ruby = scene.text(b"@text_ruby").unwrap();
+    let ruby_anchor = t_ruby.slots.iter().find(|s| !s.ruby.is_empty()).unwrap();
+    assert_eq!(ruby_anchor.y, 12);
+    for r in &ruby_anchor.ruby {
+        assert_eq!(r.style.size, 12);
+        assert_eq!(r.y, 0);
+        assert!(
+            r.glyph.line_height <= 13,
+            "ruby cell height at size=12 should be ~12 px, got {}",
+            r.glyph.line_height
+        );
+    }
+
+    // 5. CreateText Auto sizing includes +32 px padding around cell-height glyphs.
+    let auto_box = scene.text(b"auto_box").unwrap();
+    let last_slot = auto_box
+        .slots
+        .iter()
+        .rev()
+        .find(|s| s.glyph.is_some())
+        .unwrap();
+    let content_w = last_slot.x + last_slot.glyph.as_ref().unwrap().cell_inc_x;
+    assert!(auto_box.surface.width >= content_w + 32);
+    assert!(auto_box.surface.height >= 20 + 32);
+
+    // 6. Real kinsoku wrap verification (not vacuous at cell-height advances).
+    let ks = scene.text(b"ks_wrap").unwrap();
+    let first_a_y = ks.slots[0].y;
+    let quote_slot = ks.slots.iter().find(|s| s.code == Some(0x8175)).unwrap();
+    let b_slot = ks
+        .slots
+        .iter()
+        .find(|s| s.code == Some(u16::from(b'B')))
+        .unwrap();
+    assert!(
+        b_slot.y > first_a_y,
+        "B must actually wrap to line 2 in 62px box (got y={}, line1={})",
+        b_slot.y,
+        first_a_y
+    );
+    assert_eq!(
+        quote_slot.y, b_slot.y,
+        "bad_end `「` must pull onto line 2 with `B`"
+    );
+
+    let ke = scene.text(b"ke_hang").unwrap();
+    let ke_line1_y = ke.slots[0].y;
+    let period_slot = ke.slots.iter().find(|s| s.code == Some(0x8142)).unwrap();
+    let period_right = period_slot.x + period_slot.glyph.as_ref().unwrap().cell_inc_x;
+    assert!(
+        period_right > 42,
+        "period must actually overflow 42px box to exercise bad_start hanging (right={period_right})"
+    );
+    assert_eq!(
+        period_slot.y, ke_line1_y,
+        "bad_start `。` must hang on line 1 instead of wrapping"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn installed_ch00_001_text004_backlog_and_dialogue_match_wine_parity() -> Result<()> {
+    use std::path::PathBuf;
+
+    let game_dir = std::env::var_os("NSS_GAME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".."));
+    let vfs = Vfs::mount(&game_dir)?;
+    let ctx = ScriptContext::boot(&vfs)?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+
+    // Boot through the real logos & title screen, click NEW GAME (`タイトル開始`), then advance
+    // through `ch00_001_インターミッション０１` until `@text004` has all 4 lines revealed.
+    let mut now_ms = 0u64;
+    let mut clicked_start = false;
+    let mut revealed_text004 = false;
+    for _ in 0..200_000 {
+        match vm.step()? {
+            Some(_) => {}
+            None => {
+                if !clicked_start && vm.waiting_for_choice() {
+                    // Wait 1200ms after entering TitleSelect before clicking Start (110, 88).
+                    now_ms += 1200;
+                    vm.advance_to(now_ms)?;
+                    vm.click(Some((110, 88)));
+                    clicked_start = true;
+                    continue;
+                }
+                if let Some(scene) = vm.scene() {
+                    if let Some(t4) = scene.text(b"@text004") {
+                        let glyph_slots = t4.slots.iter().filter(|s| s.glyph.is_some()).count();
+                        let revealed_glyphs = t4.slots[..t4.slot_index.min(t4.slots.len())]
+                            .iter()
+                            .filter(|s| s.glyph.is_some())
+                            .count();
+                        if revealed_glyphs == glyph_slots && glyph_slots > 0 {
+                            revealed_text004 = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(next) = vm.next_deadline() {
+                    now_ms = next.max(now_ms + 1);
+                } else {
+                    now_ms += 100;
+                }
+                vm.advance_to(now_ms)?;
+                if clicked_start {
+                    vm.confirm();
+                }
+            }
+        }
+    }
+    assert!(
+        revealed_text004,
+        "failed to reach fully revealed ch00_001 @text004"
+    );
+
+    // 1. Verify `@text004` layout, box10 clip fit, and exact Wine screenshot pixel parity.
+    let scene = vm.scene().unwrap();
+    let t4 = scene.text(b"@text004").unwrap();
+    assert_eq!((t4.x, t4.y), (90, 260), "box10 (50,260) + Move(@40,@0)");
+    assert!(
+        t4.surface.height <= 130,
+        "all 4 lines of @text004 must fit inside box10 height=130 without clipping, got {}",
+        t4.surface.height
+    );
+
+    let mut slot_ys: Vec<i32> = t4
+        .slots
+        .iter()
+        .filter(|s| s.glyph.is_some())
+        .map(|s| s.y)
+        .collect();
+    slot_ys.dedup();
+    assert_eq!(
+        slot_ys,
+        vec![12, 40, 68, 96],
+        "ch00_001 [text004] 4 lines must have exact 28 px vertical pitch"
+    );
+
+    // Measure solid white fill spans directly on `@text004.surface` per 28-px line band,
+    // plus the initial `'Т'` (`x in 0..12`) cap top & cap height on each of the 4 lines.
+    let mut line_widths = Vec::new();
+    let mut cap_tops = Vec::new();
+    let mut cap_heights = Vec::new();
+    let mut line1_min_y = i32::MAX;
+    for (idx, &band_y0) in [12i32, 40, 68, 96].iter().enumerate() {
+        let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+        let (mut t_min_y, mut t_max_y) = (i32::MAX, i32::MIN);
+        for y in band_y0..(band_y0 + 28).min(t4.surface.height) {
+            for x in 0..t4.surface.width {
+                let i = y as usize * t4.surface.stride + x as usize * 4;
+                if t4.surface.pixels[i] == 255
+                    && t4.surface.pixels[i + 1] == 255
+                    && t4.surface.pixels[i + 2] == 255
+                    && t4.surface.pixels[i + 3] >= 200
+                {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    if idx == 0 {
+                        line1_min_y = line1_min_y.min(y);
+                    }
+                    if x < 12 {
+                        t_min_y = t_min_y.min(y);
+                        t_max_y = t_max_y.max(y);
+                    }
+                }
+            }
+        }
+        line_widths.push(max_x - min_x + 1);
+        cap_tops.push(t_min_y);
+        cap_heights.push(t_max_y - t_min_y + 1);
+    }
+
+    // Exact Wine screenshot measurements:
+    // Line 1 ("Там разрушенный город...") width = 213 px, cap top = pen_y(12) + 6 = 18 (screen y=278 -> +24 titlebar = 302; 'й' breve reaches y=17)
+    // Line 2 ("Там отчаяние...") width = 126 px, cap top = pen_y(40) + 6 = 46 (screen y=306 -> +24 titlebar = 330), pitch = 28 px, cap height = 13 px
+    assert_eq!(line_widths[0], 213, "Line 1 width must match Wine 213 px");
+    assert_eq!(line_widths[1], 126, "Line 2 width must match Wine 126 px");
+    assert_eq!(
+        line1_min_y, 17,
+        "Line 1 'й' breve accent sits 1 px above cap top"
+    );
+    assert_eq!(
+        cap_tops,
+        vec![18, 46, 74, 102],
+        "All 4 lines' 'Т' cap tops must sit at exact 28 px pitch (screen y = 278, 306, 334, 362)"
+    );
+    assert_eq!(
+        cap_heights,
+        vec![13, 13, 13, 13],
+        "All 4 lines' 'Т' cap heights must match Wine 13 px"
+    );
+
+    // Compose full 800x600 CPU frame and verify line 4 ("Там пустота...") is visible unclipped.
+    let layers = scene.layers();
+    let mut frame = vec![0u8; FRAME_BYTES];
+    compose_cpu(FRAME_CLEAR, &layers, &mut frame)?;
+    let mut line4_bright_pixels = 0usize;
+    for y in 360usize..378 {
+        for x in 90usize..220 {
+            let i = (y * FRAME_WIDTH as usize + x) * 4;
+            if frame[i] > 200 && frame[i + 1] > 200 && frame[i + 2] > 200 {
+                line4_bright_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        line4_bright_pixels > 50,
+        "Line 4 of @text004 must render unclipped inside box10 at screen y=360..378"
+    );
+
+    // 2. Open sys_backlog.nss overlay from live gameplay and verify size=20 GDI backlog rendering.
+    vm.mouse_wheel(1)?;
+    for _ in 0..5_000 {
+        if vm.step()?.is_none() {
+            if vm
+                .scene()
+                .and_then(|s| s.backlog_view(b"backlog"))
+                .is_some()
+            {
+                break;
+            }
+            if let Some(next) = vm.next_deadline() {
+                now_ms = next.max(now_ms + 1);
+                vm.advance_to(now_ms)?;
+            } else {
+                break;
+            }
+        }
+    }
+    let bv = vm
+        .scene()
+        .and_then(|s| s.backlog_view(b"backlog"))
+        .expect("sys_backlog.nss must create BacklogView");
+    assert_eq!(bv.font_style.size, 20);
+    assert!(bv.visible_row_count >= 4);
+    assert!(
+        bv.surface
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 0),
+        "BacklogView must paint visible Cyrillic glyphs at size=20"
+    );
+    Ok(())
+}
