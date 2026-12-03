@@ -8,13 +8,14 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Native Linux Vulkan/SDL3 player for NitroplusSystem2 (NSS) visual novels'
 arch=('x86_64')
-# Set to the project's SPDX license identifier when an upstream license is published.
-license=('custom')
+# Set to the project's SPDX license identifier (and install LICENSE under
+# /usr/share/licenses/${pkgname}/ if non-common) when an upstream license is published.
+license=('LicenseRef-custom')
 depends=(
   'ffmpeg'
   'freetype2'
-  'gcc-libs'
   'glibc'
+  'libgcc'
   'libjpeg-turbo'
   'sdl3'
   'vulkan-icd-loader'
@@ -33,7 +34,17 @@ source=()
 sha256sums=()
 
 _resolve_srcroot() {
-  local srcroot="${NSS_EMULATOR_SRCDIR:-${startdir}/../..}"
+  local srcroot
+  if [[ -n "${NSS_EMULATOR_SRCDIR:-}" ]]; then
+    if [[ "${NSS_EMULATOR_SRCDIR}" == /* ]]; then
+      srcroot="${NSS_EMULATOR_SRCDIR}"
+    else
+      # makepkg runs prepare() in ${srcdir}, so anchor relative overrides to ${startdir}.
+      srcroot="${startdir}/${NSS_EMULATOR_SRCDIR}"
+    fi
+  else
+    srcroot="${startdir}/../.."
+  fi
   if [[ ! -f "${srcroot}/Cargo.toml" || ! -f "${srcroot}/Cargo.lock" ]]; then
     echo "error: could not locate nss_emulator source root at '${srcroot}' (set NSS_EMULATOR_SRCDIR)" >&2
     return 1
@@ -65,12 +76,14 @@ prepare() {
     "${srcdir}/${pkgname}/packaging/nss-emulator.desktop"
 
   cd "${srcdir}/${pkgname}"
+  unset CARGO_BUILD_TARGET
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
   cd "${srcdir}/${pkgname}"
+  unset CARGO_BUILD_TARGET
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   export CARGO_TARGET_DIR="${srcdir}/target"
   # All four SPIR-V shaders are already embedded into the binary via include_bytes!.
@@ -79,6 +92,7 @@ build() {
 
 check() {
   cd "${srcdir}/${pkgname}"
+  unset CARGO_BUILD_TARGET
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   export CARGO_TARGET_DIR="${srcdir}/target"
   cargo test --frozen --release

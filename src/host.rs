@@ -434,16 +434,30 @@ impl DiskSaveStore {
 
     /// Compute the default user-writable save directory for a mounted game directory:
     /// `$XDG_DATA_HOME/nss_emulator/<game-dir-hash>/saves` or `$HOME/.local/share/...`.
+    /// Per the XDG Base Directory Specification, empty or relative `XDG_DATA_HOME` values
+    /// are ignored and fall back to `$HOME/.local/share`.
     pub fn default_for_game_dir(game_dir: &Path) -> PathBuf {
+        let xdg = std::env::var_os("XDG_DATA_HOME");
+        let home = std::env::var_os("HOME");
+        Self::default_for_game_dir_with(game_dir, xdg.as_deref(), home.as_deref())
+    }
+
+    fn default_for_game_dir_with(
+        game_dir: &Path,
+        xdg_data_home: Option<&std::ffi::OsStr>,
+        home: Option<&std::ffi::OsStr>,
+    ) -> PathBuf {
         let canonical = fs::canonicalize(game_dir).unwrap_or_else(|_| game_dir.to_path_buf());
         let hash = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
-        let base = std::env::var_os("XDG_DATA_HOME")
+        let base = xdg_data_home
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+                home.filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|home| home.join(".local").join("share"))
             })
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("nss_emulator").join(&hash[..16]).join("saves")
@@ -831,6 +845,49 @@ mod tests {
             store.read_user_file(b"save/\x83\x5c\x95\x5c/thum.npf", b"save")?,
             Some(b"CP932_OK".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_save_store_default_dir_follows_xdg_spec() -> Result<()> {
+        use std::ffi::OsStr;
+
+        let dir = tempfile::tempdir()?;
+        let game = dir.path().join("ChäoS; HEAd");
+        fs::create_dir_all(&game)?;
+
+        let abs_xdg = PathBuf::from("/tmp/日本語 データ/xdg");
+        let abs_home = PathBuf::from("/home/tester");
+
+        // Absolute XDG_DATA_HOME is used directly.
+        let p_xdg = DiskSaveStore::default_for_game_dir_with(
+            &game,
+            Some(abs_xdg.as_os_str()),
+            Some(abs_home.as_os_str()),
+        );
+        assert!(p_xdg.starts_with(abs_xdg.join("nss_emulator")));
+        assert_eq!(p_xdg.file_name(), Some(OsStr::new("saves")));
+
+        // Empty XDG_DATA_HOME falls back to $HOME/.local/share.
+        let p_empty = DiskSaveStore::default_for_game_dir_with(
+            &game,
+            Some(OsStr::new("")),
+            Some(abs_home.as_os_str()),
+        );
+        assert!(p_empty.starts_with(abs_home.join(".local/share/nss_emulator")));
+
+        // Relative XDG_DATA_HOME is invalid per XDG Base Dir Spec and falls back to $HOME/.local/share.
+        let p_rel = DiskSaveStore::default_for_game_dir_with(
+            &game,
+            Some(OsStr::new("relative/xdg")),
+            Some(abs_home.as_os_str()),
+        );
+        assert_eq!(p_rel, p_empty);
+
+        // Relative HOME and unset XDG fall back to ".".
+        let p_dot =
+            DiskSaveStore::default_for_game_dir_with(&game, None, Some(OsStr::new("relhome")));
+        assert!(p_dot.starts_with(Path::new(".").join("nss_emulator")));
         Ok(())
     }
 }

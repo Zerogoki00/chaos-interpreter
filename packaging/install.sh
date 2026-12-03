@@ -31,6 +31,7 @@ Environment:
   PREFIX             Default installation prefix if --prefix is not passed
   DESTDIR            Staging root prepended to PREFIX during install/uninstall
   CARGO_TARGET_DIR   Optional Cargo target directory containing release/nss-emulator
+  CARGO_BUILD_TARGET Optional Cargo target triple (uses <target-dir>/<triple>/release/)
 EOF
 }
 
@@ -123,6 +124,32 @@ else
   STAGE_PREFIX="${DESTDIR}${PREFIX}"
 fi
 
+TMP_DESKTOP_DIR=""
+cleanup() {
+  if [[ -n "${TMP_DESKTOP_DIR}" ]]; then
+    rm -rf -- "${TMP_DESKTOP_DIR}"
+  fi
+}
+trap cleanup EXIT
+
+detect_c_compiler() {
+  local cc_bin
+  if [[ -n "${CC:-}" ]]; then
+    if command -v "${CC}" >/dev/null 2>&1; then
+      printf '%s\n' "${CC}"
+      return 0
+    fi
+    return 1
+  fi
+  for cc_bin in cc gcc clang; do
+    if command -v "${cc_bin}" >/dev/null 2>&1; then
+      printf '%s\n' "${cc_bin}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 is_libclang_c_so() {
   local base="${1##*/}"
   [[ "${base}" == libclang.so* || "${base}" == libclang-[0-9]*.so* ]]
@@ -141,6 +168,8 @@ detect_libclang() {
         return 0
       fi
     done
+    # clang-sys treats an explicit LIBCLANG_PATH as authoritative; do not mask an invalid override.
+    return 1
   fi
   if command -v llvm-config >/dev/null 2>&1; then
     local libdir
@@ -196,6 +225,17 @@ check_prerequisites() {
     missing+=("cargo")
   fi
 
+  local cc_found=""
+  if cc_found="$(detect_c_compiler)"; then
+    printf '  [ok] C compiler: %s\n' "${cc_found}"
+  elif [[ -n "${CC:-}" ]]; then
+    printf '  [missing] C compiler CC=%s not found in PATH\n' "${CC}" >&2
+    missing+=("cc")
+  else
+    printf '  [missing] C compiler (cc, gcc, or clang)\n' >&2
+    missing+=("cc")
+  fi
+
   local have_pkg_config=0
   if command -v pkg-config >/dev/null 2>&1; then
     have_pkg_config=1
@@ -208,6 +248,9 @@ check_prerequisites() {
   local libclang_found=""
   if libclang_found="$(detect_libclang)"; then
     printf '  [ok] libclang: %s\n' "${libclang_found}"
+  elif [[ -n "${LIBCLANG_PATH:-}" ]]; then
+    printf '  [missing] libclang in LIBCLANG_PATH=%s (expected C libclang.so*, not libclang-cpp.so)\n' "${LIBCLANG_PATH}" >&2
+    missing+=("libclang")
   else
     printf '  [missing] libclang (required by bindgen/ffmpeg-sys-next)\n' >&2
     missing+=("libclang")
@@ -248,9 +291,9 @@ Missing build prerequisites: ${missing[*]}
 
 Install hints:
   Arch Linux:    sudo pacman -S rust clang pkgconf sdl3 ffmpeg libjpeg-turbo freetype2 vulkan-icd-loader
-  Debian/Ubuntu: sudo apt install cargo pkg-config libclang-dev libsdl3-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libturbojpeg0-dev libfreetype-dev libvulkan1
-  Fedora:        sudo dnf install cargo pkgconf-pkg-config clang-libs SDL3-devel ffmpeg-free-devel turbojpeg-devel freetype-devel vulkan-loader
-  openSUSE:      sudo zypper install cargo pkg-config libclang-devel SDL3-devel ffmpeg-devel libturbojpeg-devel freetype2-devel libvulkan1
+  Debian/Ubuntu: sudo apt install cargo gcc pkg-config libclang-dev libsdl3-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libturbojpeg0-dev libfreetype-dev libvulkan1
+  Fedora:        sudo dnf install cargo gcc pkgconf-pkg-config clang-libs SDL3-devel ffmpeg-free-devel turbojpeg-devel freetype-devel vulkan-loader
+  openSUSE:      sudo zypper install cargo gcc pkg-config libclang-devel SDL3-devel ffmpeg-devel libturbojpeg-devel freetype2-devel libvulkan1
 EOF
     exit 1
   fi
@@ -258,7 +301,14 @@ EOF
 
 desktop_escape_string() {
   local s="$1"
+  # Freedesktop Desktop Entry Spec 1.5 string escape sequences: \\, \n, \t, \r, leading \s.
   s="${s//\\/\\\\}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  if [[ "${s}" == " "* ]]; then
+    s="\\s${s# }"
+  fi
   printf '%s' "${s}"
 }
 
@@ -266,7 +316,7 @@ desktop_escape_exec_arg() {
   local s="$1"
   # Escape desktop-entry field code markers first.
   s="${s//%/%%}"
-  # Quote if the argument contains spaces or Desktop Entry Spec reserved characters.
+  # Quote if the argument contains whitespace or Desktop Entry Spec reserved characters.
   if [[ "${s}" =~ [[:space:]\"\'\\\>\<\~\|\&\;\$\*\?\#\(\)\`] ]]; then
     s="${s//\\/\\\\}"
     s="${s//\"/\\\"}"
@@ -274,24 +324,23 @@ desktop_escape_exec_arg() {
     s="${s//\$/\\\$}"
     s="\"${s}\""
   fi
-  # Apply desktop-entry string-level backslash escaping.
-  s="${s//\\/\\\\}"
-  printf '%s' "${s}"
+  # Apply desktop-entry string-level escaping.
+  desktop_escape_string "${s}"
 }
 
-install_desktop_file() {
+DESKTOP_SRC_TO_INSTALL=""
+prepare_desktop_file() {
   local src="${SCRIPT_DIR}/nss-emulator.desktop"
-  local dst="${STAGE_PREFIX%/}/share/applications/nss-emulator.desktop"
 
   if [[ "${PREFIX}" == "/usr" || "${PREFIX}" == "/usr/local" ]]; then
-    install -Dm644 "${src}" "${dst}"
+    DESKTOP_SRC_TO_INSTALL="${src}"
   else
     local bin_path="${PREFIX%/}/bin/nss-emulator"
-    local try_exec exec_arg tmp_desktop
+    local try_exec exec_arg
     try_exec="$(desktop_escape_string "${bin_path}")"
     exec_arg="$(desktop_escape_exec_arg "${bin_path}")"
-    tmp_desktop="$(mktemp "${TMPDIR:-/tmp}/nss-emulator.desktop.XXXXXX")"
-    trap 'rm -f "${tmp_desktop}"' RETURN
+    TMP_DESKTOP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nss-emulator.XXXXXX")"
+    local tmp_desktop="${TMP_DESKTOP_DIR}/nss-emulator.desktop"
     while IFS= read -r line || [[ -n "${line}" ]]; do
       case "${line}" in
         TryExec=*)
@@ -305,13 +354,11 @@ install_desktop_file() {
           ;;
       esac
     done < "${src}" > "${tmp_desktop}"
-    install -Dm644 "${tmp_desktop}" "${dst}"
-    rm -f "${tmp_desktop}"
-    trap - RETURN
+    DESKTOP_SRC_TO_INSTALL="${tmp_desktop}"
   fi
 
   if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "${dst}"
+    desktop-file-validate "${DESKTOP_SRC_TO_INSTALL}"
   fi
 }
 
@@ -342,7 +389,11 @@ if [[ "${CHECK_DEPS_ONLY}" -eq 1 ]]; then
 fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
-BIN_PATH="${TARGET_DIR}/release/nss-emulator"
+if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+  BIN_PATH="${TARGET_DIR%/}/${CARGO_BUILD_TARGET}/release/nss-emulator"
+else
+  BIN_PATH="${TARGET_DIR%/}/release/nss-emulator"
+fi
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   check_prerequisites
@@ -359,9 +410,12 @@ if [[ "${BUILD_ONLY}" -eq 1 ]]; then
   exit 0
 fi
 
+# Render and validate the desktop entry before modifying STAGE_PREFIX.
+prepare_desktop_file
+
 printf 'Installing nss-emulator to %s...\n' "${STAGE_PREFIX}"
 install -Dm755 "${BIN_PATH}" "${STAGE_PREFIX%/}/bin/nss-emulator"
-install_desktop_file
+install -Dm644 "${DESKTOP_SRC_TO_INSTALL}" "${STAGE_PREFIX%/}/share/applications/nss-emulator.desktop"
 install -Dm644 "${REPO_ROOT}/README.md" "${STAGE_PREFIX%/}/share/doc/nss-emulator/README.md"
 install -Dm644 "${REPO_ROOT}/SCRIPT_COMMANDS.md" "${STAGE_PREFIX%/}/share/doc/nss-emulator/SCRIPT_COMMANDS.md"
 

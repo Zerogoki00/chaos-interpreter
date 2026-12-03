@@ -197,11 +197,59 @@ fn validate_explicit_game_dir(path: &Path, source: GameDirSource) -> Result<()> 
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_save_dir(path: &Path) -> Result<()> {
+    ensure!(!path.as_os_str().is_empty(), "--save-dir must not be empty");
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(path) {
+            Ok(target) if target.is_dir() => Ok(()),
+            Ok(_) => bail!(
+                "--save-dir '{}' is a symlink to a non-directory\n\
+                 Hint: pass a writable directory path for --save-dir.",
+                path.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+                "--save-dir '{}' is a broken symlink\n\
+                 Hint: pass a writable directory path for --save-dir.",
+                path.display()
+            ),
+            Err(err) => {
+                Err(err).with_context(|| format!("accessing --save-dir '{}'", path.display()))
+            }
+        },
+        Ok(_) => bail!(
+            "--save-dir '{}' is not a directory\n\
+             Hint: pass a writable directory path (not an existing file) for --save-dir.",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("accessing --save-dir '{}'", path.display())),
+    }
+}
+
+fn invoked_exe_dir(argv0: Option<&OsStr>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let parent = Path::new(argv0?)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())?;
+    if parent.is_absolute() {
+        Some(parent.to_path_buf())
+    } else if parent == Path::new(".") {
+        cwd.map(Path::to_path_buf)
+    } else {
+        Some(match cwd {
+            Some(c) => c.join(parent),
+            None => parent.to_path_buf(),
+        })
+    }
+}
+
 fn resolve_game_dir_with(
     explicit_flag: Option<&Path>,
     explicit_arg: Option<&Path>,
     env_game_dir: Option<&OsStr>,
     cwd: Option<&Path>,
+    invoked_exe_dir: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Result<ResolvedGameDir> {
     ensure!(
@@ -236,7 +284,19 @@ fn resolve_game_dir_with(
             source: GameDirSource::CurrentDir,
         });
     }
-    if let Some(dir) = exe_dir.filter(|d| looks_like_game_dir(d)) {
+    if let Some(dir) = invoked_exe_dir
+        .filter(|d| Some(*d) != cwd)
+        .filter(|d| looks_like_game_dir(d))
+    {
+        return Ok(ResolvedGameDir {
+            path: dir.to_path_buf(),
+            source: GameDirSource::ExecutableDir,
+        });
+    }
+    if let Some(dir) = exe_dir
+        .filter(|d| Some(*d) != cwd && Some(*d) != invoked_exe_dir)
+        .filter(|d| looks_like_game_dir(d))
+    {
         return Ok(ResolvedGameDir {
             path: dir.to_path_buf(),
             source: GameDirSource::ExecutableDir,
@@ -247,7 +307,13 @@ fn resolve_game_dir_with(
     if let Some(dir) = cwd {
         checked.push_str(&format!("\n  checked current directory: {}", dir.display()));
     }
-    if let Some(dir) = exe_dir.filter(|d| Some(*d) != cwd) {
+    if let Some(dir) = invoked_exe_dir.filter(|d| Some(*d) != cwd) {
+        checked.push_str(&format!(
+            "\n  checked executable directory: {}",
+            dir.display()
+        ));
+    }
+    if let Some(dir) = exe_dir.filter(|d| Some(*d) != cwd && Some(*d) != invoked_exe_dir) {
         checked.push_str(&format!(
             "\n  checked executable directory: {}",
             dir.display()
@@ -265,6 +331,8 @@ fn resolve_game_dir(
 ) -> Result<ResolvedGameDir> {
     let env_game_dir = std::env::var_os("NSS_GAME_DIR");
     let cwd = std::env::current_dir().ok();
+    let argv0 = std::env::args_os().next();
+    let invoked_dir = invoked_exe_dir(argv0.as_deref(), cwd.as_deref());
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -273,6 +341,7 @@ fn resolve_game_dir(
         explicit_arg,
         env_game_dir.as_deref(),
         cwd.as_deref(),
+        invoked_dir.as_deref(),
         exe_dir.as_deref(),
     )
 }
@@ -331,7 +400,7 @@ fn main() -> Result<()> {
             dir,
         } => {
             if let Some(path) = save_dir.as_deref() {
-                ensure!(!path.as_os_str().is_empty(), "--save-dir must not be empty");
+                validate_save_dir(path)?;
             }
             let game_dir = resolve_game_dir(cli.game_dir.as_deref(), dir.as_deref())?;
             let (vfs, context) = mount_and_boot(&game_dir)?;
@@ -544,9 +613,15 @@ mod tests {
             let Command::Play { dir, .. } = parsed.command.expect("play subcommand") else {
                 unreachable!();
             };
-            let conflict =
-                resolve_game_dir_with(parsed.game_dir.as_deref(), dir.as_deref(), None, None, None)
-                    .unwrap_err();
+            let conflict = resolve_game_dir_with(
+                parsed.game_dir.as_deref(),
+                dir.as_deref(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
             assert!(format!("{conflict:#}").contains("cannot specify both --game-dir"));
 
             // No subcommand defaults to interactive play on Linux.
@@ -568,14 +643,16 @@ mod tests {
         let arg_dir = tmp.path().join("arg_dir");
         let env_dir = tmp.path().join("env_dir");
         let cwd_dir = tmp.path().join("cwd_dir");
+        let invoked_dir = tmp.path().join("invoked_dir");
         let exe_dir = tmp.path().join("exe_dir");
         let empty_dir = tmp.path().join("empty_dir");
 
         for dir in [&cli_dir, &arg_dir, &env_dir, &empty_dir] {
             fs::create_dir_all(dir)?;
         }
-        // Case-insensitive loose system/system.ini in cwd_dir and exe_dir.
+        // Case-insensitive loose system/system.ini in cwd_dir, invoked_dir, and exe_dir.
         create_minimal_game_dir(&cwd_dir, "SYSTEM", "System.INI")?;
+        create_minimal_game_dir(&invoked_dir, "system", "system.ini")?;
         create_minimal_game_dir(&exe_dir, "system", "system.ini")?;
 
         // 1. Explicit --game-dir beats env, cwd, exe.
@@ -585,6 +662,7 @@ mod tests {
             None,
             Some(env_os),
             Some(&cwd_dir),
+            Some(&invoked_dir),
             Some(&exe_dir),
         )?;
         assert_eq!(resolved.path, cli_dir);
@@ -596,14 +674,21 @@ mod tests {
             Some(&arg_dir),
             Some(env_os),
             Some(&cwd_dir),
+            Some(&invoked_dir),
             Some(&exe_dir),
         )?;
         assert_eq!(resolved.path, arg_dir);
         assert_eq!(resolved.source, GameDirSource::CliArg);
 
         // 3. NSS_GAME_DIR beats cwd and exe.
-        let resolved =
-            resolve_game_dir_with(None, None, Some(env_os), Some(&cwd_dir), Some(&exe_dir))?;
+        let resolved = resolve_game_dir_with(
+            None,
+            None,
+            Some(env_os),
+            Some(&cwd_dir),
+            Some(&invoked_dir),
+            Some(&exe_dir),
+        )?;
         assert_eq!(resolved.path, env_dir);
         assert_eq!(resolved.source, GameDirSource::EnvVar);
 
@@ -614,15 +699,54 @@ mod tests {
             None,
             Some(empty_env.as_os_str()),
             Some(&cwd_dir),
+            Some(&invoked_dir),
             Some(&exe_dir),
         )?;
         assert_eq!(resolved.path, cwd_dir);
         assert_eq!(resolved.source, GameDirSource::CurrentDir);
 
-        // 5. Non-game cwd falls through to exe_dir containing system/system.ini.
-        let resolved = resolve_game_dir_with(None, None, None, Some(&empty_dir), Some(&exe_dir))?;
+        // 5. Non-game cwd falls through to invoked executable dir (e.g. symlink inside game dir).
+        let resolved = resolve_game_dir_with(
+            None,
+            None,
+            None,
+            Some(&empty_dir),
+            Some(&invoked_dir),
+            Some(&exe_dir),
+        )?;
+        assert_eq!(resolved.path, invoked_dir);
+        assert_eq!(resolved.source, GameDirSource::ExecutableDir);
+
+        // 6. Non-game cwd + non-game invoked dir falls through to resolved current_exe dir.
+        let resolved = resolve_game_dir_with(
+            None,
+            None,
+            None,
+            Some(&empty_dir),
+            Some(&empty_dir),
+            Some(&exe_dir),
+        )?;
         assert_eq!(resolved.path, exe_dir);
         assert_eq!(resolved.source, GameDirSource::ExecutableDir);
+
+        // 7. invoked_exe_dir parses path-bearing argv[0] and ignores bare PATH command names.
+        assert_eq!(
+            invoked_exe_dir(Some(OsStr::new("nss-emulator")), Some(&empty_dir)),
+            None
+        );
+        assert_eq!(
+            invoked_exe_dir(Some(OsStr::new("./nss-emulator")), Some(&empty_dir)),
+            Some(empty_dir.clone())
+        );
+        assert_eq!(
+            invoked_exe_dir(Some(OsStr::new("sub/nss-emulator")), Some(&empty_dir)),
+            Some(empty_dir.join("sub"))
+        );
+        let abs_link = invoked_dir.join("nss-emulator");
+        assert_eq!(
+            invoked_exe_dir(Some(abs_link.as_os_str()), Some(&empty_dir)),
+            Some(invoked_dir.clone())
+        );
 
         Ok(())
     }
@@ -642,7 +766,7 @@ mod tests {
         )?;
 
         assert!(looks_like_game_dir(&unicode_dir));
-        let resolved = resolve_game_dir_with(None, None, None, Some(&unicode_dir), None)?;
+        let resolved = resolve_game_dir_with(None, None, None, Some(&unicode_dir), None, None)?;
         assert_eq!(resolved.path, unicode_dir);
         assert_eq!(resolved.source, GameDirSource::CurrentDir);
 
@@ -669,6 +793,7 @@ mod tests {
             None,
             Some(&valid_dir),
             Some(&valid_dir),
+            Some(&valid_dir),
         )
         .unwrap_err();
         let msg = format!("{err:#}");
@@ -682,6 +807,7 @@ mod tests {
             Some(missing_dir.as_os_str()),
             Some(&valid_dir),
             Some(&valid_dir),
+            Some(&valid_dir),
         )
         .unwrap_err();
         let msg = format!("{err:#}");
@@ -689,22 +815,31 @@ mod tests {
         assert!(msg.contains("does not exist"), "{msg}");
 
         // Pointing --game-dir at a regular file fails clearly.
-        let err = resolve_game_dir_with(Some(&regular_file), None, None, None, None).unwrap_err();
+        let err =
+            resolve_game_dir_with(Some(&regular_file), None, None, None, None, None).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("not a directory"), "{msg}");
         assert!(msg.contains("system/system.ini"), "{msg}");
 
         // Empty --game-dir "" fails clearly.
-        let err = resolve_game_dir_with(Some(Path::new("")), None, None, Some(&valid_dir), None)
-            .unwrap_err();
+        let err = resolve_game_dir_with(
+            Some(Path::new("")),
+            None,
+            None,
+            Some(&valid_dir),
+            None,
+            None,
+        )
+        .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("empty game directory"), "{msg}");
 
         // Neither cwd nor exe_dir has system/system.ini -> clear actionable error.
         let other_empty = tmp.path().join("other_empty");
         fs::create_dir_all(&other_empty)?;
-        let err = resolve_game_dir_with(None, None, None, Some(&empty_dir), Some(&other_empty))
-            .unwrap_err();
+        let err =
+            resolve_game_dir_with(None, None, None, Some(&empty_dir), None, Some(&other_empty))
+                .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("system/system.ini"), "{msg}");
         assert!(msg.contains("--game-dir"), "{msg}");
@@ -713,7 +848,7 @@ mod tests {
         assert!(msg.contains(&other_empty.display().to_string()), "{msg}");
 
         // Mounting an existing directory that lacks system/system.ini fails with actionable hint.
-        let resolved = resolve_game_dir_with(Some(&empty_dir), None, None, None, None)?;
+        let resolved = resolve_game_dir_with(Some(&empty_dir), None, None, None, None, None)?;
         let err = mount_and_boot(&resolved).err().expect("missing system.ini");
         let msg = format!("{err:#}");
         assert!(msg.contains("missing system/system.ini"), "{msg}");
@@ -721,9 +856,51 @@ mod tests {
         assert!(msg.contains("NSS_GAME_DIR"), "{msg}");
 
         // Mounting a valid minimal game directory succeeds.
-        let resolved = resolve_game_dir_with(Some(&valid_dir), None, None, None, None)?;
+        let resolved = resolve_game_dir_with(Some(&valid_dir), None, None, None, None, None)?;
         let (_vfs, ctx) = mount_and_boot(&resolved)?;
         assert_eq!(ctx.files.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn save_dir_validation_rejects_empty_files_and_broken_symlinks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let existing_dir = tmp.path().join("saves");
+        fs::create_dir_all(&existing_dir)?;
+        let nonexistent_dir = tmp.path().join("new_saves").join("nested");
+        let regular_file = tmp.path().join("not_a_dir");
+        fs::write(&regular_file, b"x")?;
+
+        validate_save_dir(&existing_dir)?;
+        validate_save_dir(&nonexistent_dir)?;
+
+        let err = validate_save_dir(Path::new("")).unwrap_err();
+        assert!(format!("{err:#}").contains("--save-dir must not be empty"));
+
+        let err = validate_save_dir(&regular_file).unwrap_err();
+        assert!(format!("{err:#}").contains("is not a directory"));
+
+        let err = validate_save_dir(&regular_file.join("child")).unwrap_err();
+        assert!(format!("{err:#}").contains("accessing --save-dir"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dir_link = tmp.path().join("saves_link");
+            symlink(&existing_dir, &dir_link)?;
+            validate_save_dir(&dir_link)?;
+
+            let file_link = tmp.path().join("file_link");
+            symlink(&regular_file, &file_link)?;
+            let err = validate_save_dir(&file_link).unwrap_err();
+            assert!(format!("{err:#}").contains("symlink to a non-directory"));
+
+            let broken_link = tmp.path().join("broken_link");
+            symlink(tmp.path().join("missing_target"), &broken_link)?;
+            let err = validate_save_dir(&broken_link).unwrap_err();
+            assert!(format!("{err:#}").contains("broken symlink"));
+        }
         Ok(())
     }
 
@@ -742,7 +919,7 @@ mod tests {
         let link_dir = link_parent.join("ChäoS; HEAd 起動");
         symlink(&real_dir, &link_dir)?;
 
-        let resolved = resolve_game_dir_with(None, None, None, Some(&link_dir), None)?;
+        let resolved = resolve_game_dir_with(None, None, None, Some(&link_dir), None, None)?;
         assert_eq!(resolved.path, link_dir);
         assert_eq!(resolved.source, GameDirSource::CurrentDir);
         let (_vfs, ctx) = mount_and_boot(&resolved)?;
@@ -766,14 +943,15 @@ mod tests {
         )?;
         symlink(&npa_target, symlink_npa_dir.join("system.npa"))?;
         assert!(looks_like_game_dir(&symlink_npa_dir));
-        let resolved_npa = resolve_game_dir_with(None, None, None, Some(&symlink_npa_dir), None)?;
+        let resolved_npa =
+            resolve_game_dir_with(None, None, None, Some(&symlink_npa_dir), None, None)?;
         let (_vfs, ctx) = mount_and_boot(&resolved_npa)?;
         assert_eq!(ctx.files.len(), 1);
 
         // A broken symlink passed via --game-dir fails with an actionable does-not-exist message.
         let broken = tmp.path().join("broken_link");
         symlink(tmp.path().join("missing_target"), &broken)?;
-        let err = resolve_game_dir_with(Some(&broken), None, None, None, None).unwrap_err();
+        let err = resolve_game_dir_with(Some(&broken), None, None, None, None, None).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("does not exist"), "{msg}");
         Ok(())

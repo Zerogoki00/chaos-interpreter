@@ -129,7 +129,7 @@ If you copy `PKGBUILD` outside the checkout, set `NSS_EMULATOR_SRCDIR=/path/to/n
 
 ### Other Linux distributions (`packaging/install.sh`)
 
-[packaging/install.sh](packaging/install.sh) verifies build prerequisites (`cargo`, `pkg-config`, `libclang`, `sdl3`, `libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libturbojpeg`, `freetype2`), builds with `cargo build --release --locked`, and installs the binary, desktop entry, and docs:
+[packaging/install.sh](packaging/install.sh) verifies build prerequisites (`cargo`, a C compiler, `pkg-config`, `libclang`, `sdl3`, `libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libturbojpeg`, `freetype2`), builds with `cargo build --release --locked`, and installs the binary, desktop entry, and docs:
 
 ~~~sh
 # Check build prerequisites only
@@ -155,7 +155,7 @@ The installed `.desktop` entry launches `nss-emulator play %f` (rewritten to `<p
 
 - Set `NSS_GAME_DIR=/path/to/game` in your session environment (for example `~/.config/environment.d/nss-emulator.conf`), then launch **NSS Emulator** from your application menu or run `nss-emulator`.
 - Pass the directory explicitly from a terminal or custom launcher (`nss-emulator --game-dir "/path/to/ChäoS; HEAd" play` or `nss-emulator play "/path/to/ChäoS; HEAd"`).
-- Run `nss-emulator` directly from inside your game installation directory (or place the binary alongside `system/system.ini`).
+- Run `nss-emulator` directly from inside your game installation directory (or place/symlink the binary alongside `system/system.ini`).
 
 ## Testing
 
