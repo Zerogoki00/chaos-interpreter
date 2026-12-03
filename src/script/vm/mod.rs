@@ -16,10 +16,14 @@ pub use super::expression::{Value, Variables};
 use super::{Frame, FrameId, Kind, ScriptContext, ScriptFile};
 use crate::backlog::Backlog;
 use crate::config::SystemConfig;
+use crate::font::FontCacheStats;
 use crate::host::{HeadlessHost, Host};
 use crate::image::ImageSurface;
 use crate::save::{CommonSnapshot, Snapshot};
-use crate::scene::{ColorArgs, FadeArgs, FontArgs, Scene, SceneScope, Sound, Sounds, TextureArgs};
+use crate::scene::{
+    ColorArgs, FadeArgs, FontArgs, Scene, SceneResourceCounts, SceneScope, Sound, Sounds,
+    TextureArgs,
+};
 use crate::sound::Category;
 use crate::vfs::Vfs;
 use anyhow::{ensure, Context, Result};
@@ -186,6 +190,29 @@ impl EvalContext for VmEvalContext<'_> {
         bytes.truncate(512);
         Ok(bytes)
     }
+}
+
+/// Snapshot of VM cache, script-slot, process, scene, audio, backlog, and read-text occupancy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmMemoryStats {
+    pub script_slots: usize,
+    pub unique_script_files: usize,
+    pub unique_script_bytes: usize,
+    pub cached_roots: usize,
+    pub extra_slot_chapters: usize,
+    pub gameplay_processes: usize,
+    pub active_gameplay_processes: usize,
+    pub gameplay_locals: usize,
+    pub gameplay_scene: SceneResourceCounts,
+    pub overlay_active: bool,
+    pub overlay_scene: SceneResourceCounts,
+    pub audio_tracks: usize,
+    pub read_text_files: usize,
+    pub read_text_bytes: usize,
+    pub backlog_code_units: usize,
+    pub backlog_entries: usize,
+    pub backlog_rows: i32,
+    pub font_cache: FontCacheStats,
 }
 
 pub struct Vm {
@@ -506,6 +533,55 @@ impl Vm {
         &self.file(id).frames[id.frame]
     }
 
+    /// Snapshot current memory, script-slot, scene, audio, backlog, read-text, and font-cache stats.
+    pub fn memory_stats(&self) -> VmMemoryStats {
+        let (unique_script_files, unique_script_bytes) = self.sources.unique_file_stats();
+        let active_gameplay_processes = self
+            .gameplay
+            .processes
+            .iter()
+            .filter(|p| !p.stack.is_empty() || p.object_id.is_some() || p.inline_owner.is_some())
+            .count();
+        let gameplay_scene = self
+            .gameplay
+            .scene
+            .as_ref()
+            .map(Scene::resource_counts)
+            .unwrap_or_default();
+        let overlay_scene = self
+            .overlay
+            .as_ref()
+            .and_then(|ov| ov.scene.as_ref())
+            .map(Scene::resource_counts)
+            .unwrap_or_default();
+        let font_cache = self
+            .gameplay
+            .scene
+            .as_ref()
+            .map(Scene::font_cache_stats)
+            .unwrap_or_default();
+        VmMemoryStats {
+            script_slots: self.sources.files.len(),
+            unique_script_files,
+            unique_script_bytes,
+            cached_roots: self.sources.cached_root_count(),
+            extra_slot_chapters: self.sources.extra_slot_chapter_count(),
+            gameplay_processes: self.gameplay.processes.len(),
+            active_gameplay_processes,
+            gameplay_locals: self.gameplay.locals.len(),
+            gameplay_scene,
+            overlay_active: self.overlay.is_some(),
+            overlay_scene,
+            audio_tracks: self.host.audio().track_count(),
+            read_text_files: self.read_text.file_count(),
+            read_text_bytes: self.read_text.total_bytes(),
+            backlog_code_units: self.backlog.code_units.len(),
+            backlog_entries: self.backlog.entries.len(),
+            backlog_rows: self.backlog.rows(),
+            font_cache,
+        }
+    }
+
     pub fn step(&mut self) -> Result<Option<Step>> {
         self.apply_process_events()?;
         self.wake_ready();
@@ -646,6 +722,64 @@ chapter main {
         let start_pc = vm_exit.position().unwrap().1;
         vm_exit.apply_outcome(CommandOutcome::Exit, start_pc)?;
         assert!(vm_exit.position().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sources_deduplicates_shared_includes_and_preserves_busy_function_dispatch() -> Result<()> {
+        let dir = tempdir()?;
+        let nss = dir.path().join("nss");
+        fs::create_dir_all(&nss)?;
+        // Shared helper with a recursive/busy-guarded function and a second overload of same name.
+        fs::write(
+            nss.join("shared.nss"),
+            b"\nfunction Helper($n) { $hit = $hit + $n; }\n\
+              function Guarded($v) { $first = $v; Guarded($second += 42); }\n",
+        )?;
+        fs::write(
+            nss.join("ch1.nss"),
+            b"#include \"nss/shared.nss\"\n\
+              chapter main { Helper(10); }\n",
+        )?;
+        fs::write(
+            nss.join("ch2.nss"),
+            b"#include \"nss/shared.nss\"\n\
+              chapter main { Helper(5); Guarded(7); }\n",
+        )?;
+        fs::write(
+            nss.join("boot.nss"),
+            b"#include \"nss/shared.nss\"\n\
+              chapter main {\n\
+                Helper(1);\n\
+                call_chapter nss/ch1.nss;\n\
+                call_chapter nss/ch2.nss;\n\
+                call_chapter nss/ch1.nss;\n\
+              }\n",
+        )?;
+
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"nss/boot.nss", b"main")?;
+        let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+        for _ in 0..200 {
+            if vm.step()?.is_none() {
+                break;
+            }
+        }
+        assert_eq!(vm.variables.get(b"$hit"), Some(&Value::Number(26.0)));
+        assert_eq!(vm.variables.get(b"$first"), Some(&Value::Number(7.0)));
+        // When Guarded() recursively calls Guarded($second = 42), busy fallback must advance to `(`
+        // and still evaluate `$second = 42`!
+        assert_eq!(vm.variables.get(b"$second"), Some(&Value::Number(42.0)));
+
+        let mem = vm.memory_stats();
+        // 3 distinct chapter roots (boot, ch1, ch2), each with 2 slots (root + shared.nss) = 6 slots,
+        // while `shared.nss` shares ONE Arc<ScriptFile> across all 3 -> only 4 unique ScriptFiles!
+        assert_eq!(mem.cached_roots, 3);
+        assert_eq!(mem.script_slots, 6);
+        assert_eq!(mem.unique_script_files, 4);
+        assert_eq!(vm.sources.first_slot_by_basename(b"shared.nss"), Some(1));
+        assert_eq!(vm.sources.first_slot_by_basename(b"ch1.nss"), Some(2));
+        assert_eq!(vm.sources.first_slot_by_basename(b"ch2.nss"), Some(4));
         Ok(())
     }
 }

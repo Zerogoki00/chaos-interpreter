@@ -247,6 +247,32 @@ impl Vulkan {
         self.pool.upload_stats()
     }
 
+    /// Current GPU backing capacity of the persistent `SurfacePool` buffer in bytes.
+    pub fn surface_pool_capacity_bytes(&self) -> u64 {
+        self.pool.buffer_size()
+    }
+
+    /// Configured upper bound of the persistent `SurfacePool` buffer in bytes.
+    pub fn surface_pool_max_bytes(&self) -> u64 {
+        self.pool.max_bytes()
+    }
+
+    /// Number of persistent 3D cube face `VkImage`s currently cached in `CubePass`.
+    pub fn cube_cached_faces(&self) -> usize {
+        self.cube_pass
+            .as_ref()
+            .map_or(0, CubePass::cached_face_count)
+    }
+
+    /// Evict cached GPU surfaces, 3D cube faces, and transient upload buffers while keeping
+    /// pipelines and descriptors alive (safe between `compose` calls, e.g. on guest `Reset()`).
+    pub fn clear_caches(&mut self) {
+        self.pool.clear_caches();
+        if let Some(cube_pass) = self.cube_pass.as_mut() {
+            cube_pass.clear_caches();
+        }
+    }
+
     /// Replace each output with the result of its blend. The initial output
     /// words also go through the buffer, so a missing dispatch is observable.
     pub fn blend(&mut self, pixels: &[SpritePixel], output: &mut [u32]) -> Result<()> {

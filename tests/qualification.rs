@@ -1,16 +1,19 @@
 use anyhow::{bail, Context, Result};
+use nss_emulator::backlog::MAX_BACKLOG_CODE_UNITS;
 use nss_emulator::host::HeadlessHost;
 use nss_emulator::movie::{MovieAudioDecoder, MovieDecoder};
 use nss_emulator::render::{compose_cpu, Surface, Vulkan, FRAME_BYTES, FRAME_CLEAR};
 use nss_emulator::save::Snapshot;
-use nss_emulator::scene::ScrollbarStep;
-use nss_emulator::script::vm::{Action, Value, Vm};
+use nss_emulator::scene::{Scene, SceneScope, ScrollbarStep};
+use nss_emulator::script::vm::{Action, Value, Vm, VmMemoryStats};
 use nss_emulator::script::{FrameId, ScriptContext};
+use nss_emulator::sound::{AudioBackend, Category, Playback, SoftwareAudio, SoundId, SoundSource};
 use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 fn game_dir() -> PathBuf {
     std::env::var_os("NSS_GAME_DIR")
@@ -1866,5 +1869,1202 @@ fn installed_trial_demo_scripts() -> Result<()> {
         "Trial demo scripts OK: {}/6 executed cleanly",
         entered.len()
     );
+    Ok(())
+}
+
+/// Read current Linux process Resident Set Size (VmRSS) in KiB from `/proc/self/status`.
+fn current_rss_kib() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct LatencyStats {
+    samples_ns: Vec<u64>,
+}
+
+impl LatencyStats {
+    fn record_ns(&mut self, ns: u64) {
+        self.samples_ns.push(ns);
+    }
+
+    fn summary(&self) -> (usize, f64, f64, f64, f64, f64) {
+        if self.samples_ns.is_empty() {
+            return (0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let mut sorted = self.samples_ns.clone();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let sum: u128 = sorted.iter().map(|&v| u128::from(v)).sum();
+        let mean = (sum as f64) / (n as f64);
+        let pct = |p: f64| -> f64 {
+            let idx = (((n - 1) as f64) * p).round() as usize;
+            sorted[idx.min(n - 1)] as f64
+        };
+        (
+            n,
+            mean,
+            pct(0.50),
+            pct(0.95),
+            pct(0.99),
+            sorted[n - 1] as f64,
+        )
+    }
+
+    fn format_us(&self) -> String {
+        let (n, mean, p50, p95, p99, max) = self.summary();
+        format!(
+            "n={n}, mean={:.1}us, p50={:.1}us, p95={:.1}us, p99={:.1}us, max={:.1}us",
+            mean / 1_000.0,
+            p50 / 1_000.0,
+            p95 / 1_000.0,
+            p99 / 1_000.0,
+            max / 1_000.0
+        )
+    }
+}
+
+#[derive(Default)]
+struct BucketProfile {
+    steps: u64,
+    total_step_ns: u64,
+    pure_vm_steps: u64,
+    pure_vm_ns: u64,
+    host_cmd_steps: u64,
+    host_cmd_ns: u64,
+    frame_step_us: LatencyStats,
+    frame_advance_us: LatencyStats,
+    frame_total_us: LatencyStats,
+}
+
+impl BucketProfile {
+    fn record_step(&mut self, action: &Action, ns: u64) {
+        self.steps += 1;
+        self.total_step_ns += ns;
+        let is_pure = matches!(
+            action,
+            Action::Assign(..)
+                | Action::Branch(_)
+                | Action::Call(_)
+                | Action::CallScene(_)
+                | Action::CallCut(_)
+                | Action::ShiftScene(_)
+                | Action::ShiftCut(_)
+                | Action::Return
+                | Action::Skip
+                | Action::Select
+                | Action::SelectedCase(_)
+        );
+        if is_pure {
+            self.pure_vm_steps += 1;
+            self.pure_vm_ns += ns;
+        } else {
+            self.host_cmd_steps += 1;
+            self.host_cmd_ns += ns;
+        }
+    }
+}
+
+fn classify_bucket(file_path: &str, is_overlay: bool) -> &'static str {
+    if is_overlay {
+        return "overlay";
+    }
+    if file_path.ends_with("function_chat.nss") {
+        "function_chat"
+    } else if file_path.ends_with("function_board.nss") {
+        "function_board"
+    } else if file_path.ends_with("function_select.nss") {
+        "function_select"
+    } else if file_path.ends_with("function_karte.nss") {
+        "function_karte"
+    } else if file_path.ends_with("function_mmo.nss") {
+        "function_mmo"
+    } else if file_path.ends_with("function_stand.nss") {
+        "function_stand"
+    } else {
+        "gameplay"
+    }
+}
+
+fn benchmark_scene_compose(
+    label: &str,
+    vm: &Vm,
+    gpu: &mut Option<Vulkan>,
+    warm_iters: usize,
+) -> Result<()> {
+    let scene = vm.active_scene().context("missing active scene")?;
+    let mut layers_stats = LatencyStats::default();
+    let mut cpu_stats = LatencyStats::default();
+    let mut vk_stats = LatencyStats::default();
+    let mut cpu_buf = vec![0u8; FRAME_BYTES];
+
+    let layers0 = scene.layers();
+    let layer_count = layers0.len();
+    let mut cold_vk_us = 0.0f64;
+    if let Some(g) = gpu.as_mut() {
+        let t0 = Instant::now();
+        let _ = g.compose(FRAME_CLEAR, &layers0)?;
+        cold_vk_us = t0.elapsed().as_nanos() as f64 / 1_000.0;
+    }
+
+    for _ in 0..warm_iters {
+        let tl = Instant::now();
+        let layers = scene.layers();
+        layers_stats.record_ns(tl.elapsed().as_nanos() as u64);
+
+        let tc = Instant::now();
+        compose_cpu(FRAME_CLEAR, &layers, &mut cpu_buf)?;
+        cpu_stats.record_ns(tc.elapsed().as_nanos() as u64);
+
+        if let Some(g) = gpu.as_mut() {
+            let tg = Instant::now();
+            let _ = g.compose(FRAME_CLEAR, &layers)?;
+            vk_stats.record_ns(tg.elapsed().as_nanos() as u64);
+        }
+    }
+
+    let vk_line = if let Some(g) = gpu.as_ref() {
+        let us = g.upload_stats();
+        format!(
+            "vk_cold={cold_vk_us:.1}us | vk_warm({}) | pool={}/{}B (res={}, up={}, ev={}, eph={}) | cube_faces={}",
+            vk_stats.format_us(),
+            us.resident_bytes,
+            g.surface_pool_capacity_bytes(),
+            us.resident_surfaces,
+            us.surface_uploads,
+            us.surface_evictions,
+            us.ephemeral_uploads,
+            g.cube_cached_faces()
+        )
+    } else {
+        "vk=unavailable".to_string()
+    };
+    eprintln!(
+        "[compose:{label}] layers={layer_count} | Scene::layers({}) | cpu({}) | {vk_line}",
+        layers_stats.format_us(),
+        cpu_stats.format_us()
+    );
+    Ok(())
+}
+
+fn log_mem_stats(tag: &str, stats: &VmMemoryStats, gpu: Option<&Vulkan>) {
+    let rss = current_rss_kib().unwrap_or(0);
+    let gpu_info = gpu
+        .map(|g| {
+            let u = g.upload_stats();
+            format!(
+                "vk_pool={:.1}MiB(res={},ev={},cap={:.1}MiB) cube_faces={}",
+                u.resident_bytes as f64 / (1024.0 * 1024.0),
+                u.resident_surfaces,
+                u.surface_evictions,
+                g.surface_pool_capacity_bytes() as f64 / (1024.0 * 1024.0),
+                g.cube_cached_faces()
+            )
+        })
+        .unwrap_or_else(|| "vk=none".to_string());
+    eprintln!(
+        "[mem:{tag}] rss={rss}KiB | slots={} (uniq={}, {:.1}KiB, roots={}, extra={}) | procs={}/{} locals={} | scene(obj={},tex={},mov={},snd={},txt={},mgr={},tr={},lnk={}) | audio_tracks={} | fonts(glyphs={}, {:.1}KiB, h/m={}/{}, ev={}, faces={}/{}) | read_text({} files, {:.1}KiB) | backlog(units={}, entries={}, rows={}) | {gpu_info}",
+        stats.script_slots,
+        stats.unique_script_files,
+        stats.unique_script_bytes as f64 / 1024.0,
+        stats.cached_roots,
+        stats.extra_slot_chapters,
+        stats.active_gameplay_processes,
+        stats.gameplay_processes,
+        stats.gameplay_locals,
+        stats.gameplay_scene.objects,
+        stats.gameplay_scene.textures,
+        stats.gameplay_scene.movies,
+        stats.gameplay_scene.sounds,
+        stats.gameplay_scene.texts,
+        stats.gameplay_scene.managers,
+        stats.gameplay_scene.transitions,
+        stats.gameplay_scene.links,
+        stats.audio_tracks,
+        stats.font_cache.cached_glyphs,
+        stats.font_cache.cached_bytes as f64 / 1024.0,
+        stats.font_cache.hits,
+        stats.font_cache.misses,
+        stats.font_cache.evictions,
+        stats.font_cache.loaded_faces,
+        stats.font_cache.face_aliases,
+        stats.read_text_files,
+        stats.read_text_bytes as f64 / 1024.0,
+        stats.backlog_code_units,
+        stats.backlog_entries,
+        stats.backlog_rows,
+    );
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation (Phase 6B profiling & memory soak)"]
+fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
+    let root = game_dir();
+    let vfs = Vfs::mount(&root)?;
+    let boot_ctx = ScriptContext::boot(&vfs)?;
+    let mut gpu = Vulkan::new().ok();
+    if let Some(g) = gpu.as_ref() {
+        eprintln!(
+            "Phase 6B Profiling GPU: {} (graphics_cube={})",
+            g.device_name(),
+            g.has_graphics_cube_pass()
+        );
+    } else {
+        eprintln!("Phase 6B Profiling GPU: unavailable (CPU-only)");
+    }
+
+    // =========================================================================
+    // PART 1 & 2: VM Per-Frame Step Profiling + CPU/Vulkan Compose Benchmarks
+    // =========================================================================
+    let mut vm = Vm::with_host(
+        &boot_ctx,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    vm.variables
+        .set(b"$SYSTEM_skip_absolute", Value::Number(1.0))?;
+    let mut buckets: BTreeMap<&'static str, BucketProfile> = BTreeMap::new();
+
+    // Advance one 16 ms simulated player frame (budget = 512 steps, matching PlayerSession::step_frame).
+    let step_sim_frame = |vm: &mut Vm,
+                          dt_ms: u64,
+                          buckets: &mut BTreeMap<&'static str, BucketProfile>|
+     -> Result<(usize, &'static str)> {
+        let t_frame = Instant::now();
+        let next_t = vm.guest_time_ms().saturating_add(dt_ms);
+        let t_adv = Instant::now();
+        vm.advance_to(next_t)?;
+        let adv_ns = t_adv.elapsed().as_nanos() as u64;
+
+        let mut frame_steps = 0usize;
+        let mut frame_step_ns = 0u64;
+        let mut dominant_bucket = if vm.is_overlay_active() {
+            "overlay"
+        } else {
+            "gameplay"
+        };
+        for _ in 0..512 {
+            let t_s = Instant::now();
+            let Some(step) = vm.step()? else {
+                break;
+            };
+            let s_ns = t_s.elapsed().as_nanos() as u64;
+            let fpath = display_bytes(&vm.file(step.frame).path);
+            let b = classify_bucket(&fpath, vm.is_overlay_active());
+            if b != "gameplay" {
+                dominant_bucket = b;
+            }
+            buckets
+                .entry(b)
+                .or_default()
+                .record_step(&step.action, s_ns);
+            frame_step_ns += s_ns;
+            frame_steps += 1;
+            if matches!(step.action, Action::Select) {
+                break;
+            }
+        }
+        let total_ns = t_frame.elapsed().as_nanos() as u64;
+        let entry = buckets.entry(dominant_bucket).or_default();
+        entry.frame_advance_us.record_ns(adv_ns);
+        entry.frame_step_us.record_ns(frame_step_ns);
+        entry.frame_total_us.record_ns(total_ns);
+        Ok((frame_steps, dominant_bucket))
+    };
+
+    // 1a. Reach TitleSelect cleanly in 16 ms frames (skipping logo WaitKey with key_pressed).
+    let title_select_frame = encode_cp932("TitleSelect");
+    let mut reached_title = false;
+    for _ in 0..8000 {
+        step_sim_frame(&mut vm, 16, &mut buckets)?;
+        if vm.waiting_for_choice()
+            && vm
+                .position()
+                .is_some_and(|(f, _)| vm.frame(f).name == title_select_frame)
+        {
+            reached_title = true;
+            break;
+        }
+        if vm.next_deadline().is_none() && !vm.waiting_for_choice() {
+            vm.key_pressed();
+        }
+    }
+    assert!(
+        reached_title,
+        "did not reach TitleSelect (at {})",
+        current_position_string(&vm)
+    );
+    benchmark_scene_compose("title", &vm, &mut gpu, 30)?;
+    log_mem_stats("after_boot_title", &vm.memory_stats(), gpu.as_ref());
+
+    // 1b. Click Start and play through Chapter 1 (ch00_001 -> ch01_002 cube -> ch01_003 chat/select
+    //     -> ch01_006 trigger -> ch01_010 mmo) and Chapter 2 (ch02_033 karte -> ch02_039 board),
+    //     capturing compose benchmarks and per-chapter memory snapshots along the way!
+    let start_pt = find_opaque_choice_point(&vm, &encode_cp932("タイトル開始"))
+        .context("missing Start on title")?;
+    vm.click(Some(start_pt));
+
+    let set_karte_frame = encode_cp932("SetKarte");
+    let choice1_key = encode_cp932("選択肢１");
+    let trigger_c1_key = encode_cp932("トリガープロセス１/選択肢１");
+    let trigger_name_key = encode_cp932("$妄想トリガー名");
+    let chapter_name_key = encode_cp932("$ChapterName");
+
+    let mut bench_cube_done = false;
+    let mut bench_dialogue_done = false;
+    let mut bench_karte_done = false;
+    let mut bench_board_done = false;
+    let mut karte_clicks = 0usize;
+    let mut handled_triggers = BTreeSet::<usize>::new();
+    let mut chapters_seen = BTreeSet::<String>::new();
+    let mut ch_transition_stats: Vec<(String, VmMemoryStats)> = Vec::new();
+    let mut reached_ch02_039 = false;
+
+    for iter in 0..300_000usize {
+        let fg_name = vm
+            .position()
+            .map(|(f, _)| display_bytes(&vm.frame(f).name).into_owned())
+            .unwrap_or_default();
+        let ch_name = vm
+            .variables
+            .get(&chapter_name_key)
+            .and_then(|v| match v {
+                Value::Text(t) => Some(display_bytes(t).into_owned()),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        if !ch_name.is_empty() && chapters_seen.insert(ch_name.clone()) {
+            let st = vm.memory_stats();
+            if chapters_seen.len() <= 8
+                || ch_name.starts_with("ch02_")
+                || ch_name.starts_with("ch03_")
+            {
+                log_mem_stats(&format!("ch:{ch_name}"), &st, gpu.as_ref());
+            }
+            ch_transition_stats.push((ch_name.clone(), st));
+            if ch_name == "ch02_040_妄想トリガー８■" || ch_name.starts_with("ch03_") {
+                reached_ch02_039 = true;
+                break;
+            }
+        }
+
+        // Capture live compose benchmarks on iconic scenes:
+        if !bench_dialogue_done
+            && ch_name == "ch01_005_登校"
+            && vm
+                .active_scene()
+                .is_some_and(|s| s.textures().len() >= 3 && !s.texts().is_empty())
+        {
+            bench_dialogue_done = true;
+            benchmark_scene_compose("dialogue_stand", &vm, &mut gpu, 30)?;
+        }
+        if !bench_cube_done
+            && ch_name == "ch01_002_西條拓巳"
+            && vm
+                .active_scene()
+                .is_some_and(|s| s.cubes().iter().any(|c| c.opacity > 0))
+        {
+            bench_cube_done = true;
+            benchmark_scene_compose("cube_room_3d", &vm, &mut gpu, 30)?;
+        }
+        if !bench_board_done
+            && ch_name == "ch02_039_予知能力"
+            && vm
+                .active_scene()
+                .is_some_and(|s| s.textures().len() >= 2 && !s.texts().is_empty())
+        {
+            bench_board_done = true;
+            benchmark_scene_compose("board_bbs", &vm, &mut gpu, 30)?;
+        }
+
+        // Keep skip on outside interactive choices/movies/triggers so we cruise across chapters while
+        // still profiling real 16 ms frames inside helper scripts.
+        let in_helper = vm.position().is_some_and(|(f, _)| {
+            let p = display_bytes(&vm.file(f).path);
+            p.ends_with("function_chat.nss")
+                || p.ends_with("function_board.nss")
+                || p.ends_with("function_karte.nss")
+                || p.ends_with("function_mmo.nss")
+                || p.ends_with("function_select.nss")
+        });
+        let trigger_active = find_opaque_choice_point(&vm, &trigger_c1_key).is_some();
+        if !vm.waiting_for_choice() && !vm.waiting_for_movie() && !trigger_active {
+            vm.set_skip(true);
+        }
+
+        // Use real 16 ms frames inside helpers & first 1500 iters, and deadline-stepping for long dialogue skips.
+        if in_helper || iter < 1500 || fg_name == "SetKarte" {
+            step_sim_frame(&mut vm, 16, &mut buckets)?;
+        } else {
+            let dt = vm
+                .next_deadline()
+                .map(|d| d.saturating_sub(vm.guest_time_ms()).clamp(1, 1000))
+                .unwrap_or(16);
+            step_sim_frame(&mut vm, dt, &mut buckets)?;
+        }
+
+        if vm.waiting_for_movie() {
+            if let Some(d) = vm.next_deadline() {
+                vm.advance_to(d.max(vm.guest_time_ms().saturating_add(1)))?;
+            }
+            vm.confirm();
+            continue;
+        }
+        if trigger_active && vm.waiting_for_choice() {
+            if let Some(tnum) = active_trigger_number_keyed(&vm, &trigger_name_key) {
+                if handled_triggers.insert(tnum) {
+                    if let Some(pt) = find_opaque_choice_point(&vm, &trigger_c1_key) {
+                        vm.click(Some(pt));
+                        continue;
+                    }
+                }
+            }
+        }
+        if vm.waiting_for_choice() && !trigger_active && !vm.waiting_for_text_input() {
+            if vm
+                .position()
+                .is_some_and(|(f, _)| vm.frame(f).name == set_karte_frame)
+            {
+                if !bench_karte_done {
+                    bench_karte_done = true;
+                    benchmark_scene_compose("karte_25checkbox", &vm, &mut gpu, 30)?;
+                }
+                if karte_clicks < 6 {
+                    let idx = (karte_clicks % 5) + 1;
+                    let cb = encode_cp932(&format!(
+                        "カルテベース/カルテウィンドウ/カルテチョイス{idx}"
+                    ));
+                    if let Some(pt) = find_opaque_choice_point(&vm, &cb) {
+                        vm.click(Some(pt));
+                    }
+                    let _ = vm.mouse_wheel(-2);
+                    karte_clicks += 1;
+                } else if let Some(pt) = find_opaque_choice_point(&vm, &encode_cp932("カルテEXIT"))
+                {
+                    vm.click(Some(pt));
+                }
+                continue;
+            }
+            if let Some(pt) = find_opaque_choice_point(&vm, &choice1_key) {
+                vm.click(Some(pt));
+                continue;
+            }
+        }
+        if vm.waiting_for_text_input()
+            || (!vm.waiting_for_choice() && !vm.waiting_for_movie() && vm.next_deadline().is_none())
+        {
+            vm.key_pressed();
+        }
+        if vm.position().is_none() {
+            break;
+        }
+    }
+    assert!(
+        reached_ch02_039,
+        "did not reach end of Chapter 2 profiling span (pos={}, last chapters={:?})",
+        current_position_string(&vm),
+        chapters_seen.iter().rev().take(5).collect::<Vec<_>>()
+    );
+
+    // 1c. Profile overlays (sys_menu, sys_config, sys_backlog) with real populated backlog!
+    vm.set_skip(false);
+    // Open sys_backlog directly via mouse wheel up (or open_overlay).
+    assert!(vm.open_overlay(b"nss/sys_backlog.nss", true)?);
+    for _ in 0..30 {
+        step_sim_frame(&mut vm, 16, &mut buckets)?;
+        if vm.waiting_for_choice() {
+            break;
+        }
+    }
+    benchmark_scene_compose("overlay_backlog", &vm, &mut gpu, 30)?;
+    // Scroll backlog up and down 20 times (3-notch wheel ticks) to measure live backlog re-render + overlay step time!
+    let t_bscroll = Instant::now();
+    for _ in 0..10 {
+        vm.mouse_wheel(3)?;
+        step_sim_frame(&mut vm, 16, &mut buckets)?;
+    }
+    for _ in 0..10 {
+        vm.mouse_wheel(-3)?;
+        step_sim_frame(&mut vm, 16, &mut buckets)?;
+    }
+    let avg_bscroll_ms = t_bscroll.elapsed().as_secs_f64() * 1000.0 / 20.0;
+    eprintln!(
+        "[overlay:backlog_scroll] 20 scroll ticks (backlog_rows={}) took {:.2} ms ({:.2} ms/scroll)",
+        vm.backlog.rows(),
+        t_bscroll.elapsed().as_secs_f64() * 1000.0,
+        avg_bscroll_ms
+    );
+    assert!(
+        avg_bscroll_ms < 2.5,
+        "backlog scroll latency regressed ({avg_bscroll_ms:.2} ms/scroll; expected < 2.5 ms after windowed row slicing)"
+    );
+    vm.right_click()?;
+    for _ in 0..60 {
+        step_sim_frame(&mut vm, 16, &mut buckets)?;
+        if !vm.is_overlay_active() {
+            break;
+        }
+    }
+    assert!(!vm.is_overlay_active(), "sys_backlog overlay did not close");
+
+    // Open sys_config overlay and step tabs/sliders!
+    assert!(vm.open_overlay(b"nss/sys_config.nss", true)?);
+    for _ in 0..60 {
+        step_sim_frame(&mut vm, 16, &mut buckets)?;
+        if vm.waiting_for_choice() {
+            break;
+        }
+    }
+    benchmark_scene_compose("overlay_config", &vm, &mut gpu, 30)?;
+    vm.right_click()?;
+    for _ in 0..60 {
+        step_sim_frame(&mut vm, 16, &mut buckets)?;
+        if !vm.is_overlay_active() {
+            break;
+        }
+    }
+    assert!(!vm.is_overlay_active(), "sys_config overlay did not close");
+
+    eprintln!("=== VM Step & Per-Frame Profile by Bucket ===");
+    for (name, b) in &buckets {
+        let avg_ns = if b.steps > 0 {
+            b.total_step_ns as f64 / b.steps as f64
+        } else {
+            0.0
+        };
+        let pure_ns = if b.pure_vm_steps > 0 {
+            b.pure_vm_ns as f64 / b.pure_vm_steps as f64
+        } else {
+            0.0
+        };
+        let host_ns = if b.host_cmd_steps > 0 {
+            b.host_cmd_ns as f64 / b.host_cmd_steps as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "  [{name:<15}] steps={:<7} avg={:.2}us/step (pure={} @ {:.2}us, host={} @ {:.2}us) | frame_step({}) | frame_adv({}) | frame_total({})",
+            b.steps,
+            avg_ns / 1_000.0,
+            b.pure_vm_steps,
+            pure_ns / 1_000.0,
+            b.host_cmd_steps,
+            host_ns / 1_000.0,
+            b.frame_step_us.format_us(),
+            b.frame_advance_us.format_us(),
+            b.frame_total_us.format_us(),
+        );
+    }
+
+    // =========================================================================
+    // PART 3: SoftwareAudio vs Guest-Clock Drift (Long Scenes, Loops, Movies)
+    // =========================================================================
+    eprintln!("=== SoftwareAudio vs Guest-Clock Drift ===");
+    {
+        // 3a. 10-minute (600,000 ms) 16/17 ms tick simulation on:
+        //     - CH00.ogg (44.1 kHz) with custom SetLoopPoint(10_000, 35_000) -> 24+ loops
+        //     - CH00.ogg with SetFrequency(1137) resampled looping
+        //     - Installed 48 kHz Vorbis asset (discovered dynamically from sound/)
+        let ch00_asset = vfs.resolve(b"sound/bgm/CH00.ogg")?;
+        let mut audio_48k_asset = None;
+        let sound_root = root.join("sound");
+        if sound_root.is_dir() {
+            let mut dirs = vec![sound_root];
+            while let Some(dir) = dirs.pop() {
+                if audio_48k_asset.is_some() {
+                    break;
+                }
+                for ent in fs::read_dir(&dir)?.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        dirs.push(p);
+                    } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg")) {
+                        if let Ok(rel) = p.strip_prefix(&root) {
+                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            if let Ok(asset) = vfs.resolve(rel_str.as_bytes()) {
+                                let mut probe = SoftwareAudio::new();
+                                let sid = SoundId::next();
+                                if probe
+                                    .create(
+                                        sid,
+                                        &SoundSource {
+                                            category: Category::Se,
+                                            asset: Some(asset.clone()),
+                                        },
+                                    )
+                                    .is_ok()
+                                {
+                                    // Probe whether sample rate != 44100 by checking duration/frame behavior or ogg header.
+                                    if let Ok(bytes) = asset.read_all() {
+                                        if bytes.len() >= 44 {
+                                            // Vorbis identification header has sample rate at offset +12 after `\x01vorbis`.
+                                            if let Some(idx) =
+                                                bytes.windows(7).position(|w| w == b"\x01vorbis")
+                                            {
+                                                if idx + 16 <= bytes.len() {
+                                                    let sr = u32::from_le_bytes(
+                                                        bytes[idx + 12..idx + 16]
+                                                            .try_into()
+                                                            .unwrap(),
+                                                    );
+                                                    if sr == 48_000 {
+                                                        audio_48k_asset = Some((rel_str, asset));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut headless_mixer = SoftwareAudio::new();
+        let mut live_mixer = SoftwareAudio::new();
+        let id_loop = SoundId::next();
+        let id_freq = SoundId::next();
+        let id_48k = SoundId::next();
+        let ch00_src = SoundSource {
+            category: Category::Bgm,
+            asset: Some(ch00_asset),
+        };
+        for m in [&mut headless_mixer, &mut live_mixer] {
+            m.create(id_loop, &ch00_src)?;
+            m.set_loop(id_loop, true);
+            m.set_loop_point(id_loop, 10_000, 35_000);
+            m.set_playback(id_loop, Playback::Playing);
+
+            m.create(id_freq, &ch00_src)?;
+            m.set_loop(id_freq, true);
+            m.set_loop_point(id_freq, 5_000, 25_000);
+            m.set_frequency(id_freq, 1137);
+            m.set_playback(id_freq, Playback::Playing);
+        }
+        let mut dur_48k_ms = 0u64;
+        if let Some((ref name, ref asset_48k)) = audio_48k_asset {
+            let src48 = SoundSource {
+                category: Category::Se,
+                asset: Some(asset_48k.clone()),
+            };
+            for m in [&mut headless_mixer, &mut live_mixer] {
+                m.create(id_48k, &src48)?;
+                m.set_loop(id_48k, true);
+                m.set_playback(id_48k, Playback::Playing);
+            }
+            dur_48k_ms = headless_mixer.duration_ms(id_48k);
+            eprintln!("  Found 48 kHz Vorbis asset: {name} (dur={dur_48k_ms} ms)");
+        }
+
+        // Advance 600,000 ms (10 minutes) in alternating 16/17 ms ticks (~36,363 ticks).
+        let total_ms = 600_000u64;
+        let mut t = 0u64;
+        let mut tick = 0u64;
+        let mut max_loop_drift_ms = 0i64;
+        let mut max_freq_drift_ms = 0i64;
+        let mut max_48k_drift_ms = 0i64;
+        let mut live_frames_mixed = 0u64;
+        let mut mix_buf = vec![0.0f32; 2048 * 2];
+
+        while t < total_ms {
+            let dt = if tick.is_multiple_of(3) { 17 } else { 16 };
+            t = (t + dt).min(total_ms);
+            tick += 1;
+            headless_mixer.advance_to(t);
+
+            // Mix exact corresponding output frames on `live_mixer` up to 30,000 ms
+            // (1.323M samples, fast in release) to cross-check `mix_into` vs `advance_to`.
+            let t_live = t.min(30_000);
+            let target_frames = ((u128::from(t_live) * 44_100) / 1000) as u64;
+            while live_frames_mixed < target_frames {
+                let chunk = ((target_frames - live_frames_mixed) as usize).min(2048);
+                live_mixer.mix_into(&mut mix_buf[..chunk * 2]);
+                live_frames_mixed += chunk as u64;
+            }
+
+            if tick.is_multiple_of(300) || t == total_ms {
+                let expected_loop = if t < 35_000 {
+                    t
+                } else {
+                    10_000 + ((t - 35_000) % 25_000)
+                };
+                let got_loop = headless_mixer.position_ms(id_loop);
+                let drift_loop = (got_loop as i64 - expected_loop as i64).abs();
+                max_loop_drift_ms = max_loop_drift_ms.max(drift_loop);
+
+                let scaled_t = ((u128::from(t) * 1137) / 1000) as u64;
+                let expected_freq = if scaled_t < 25_000 {
+                    scaled_t
+                } else {
+                    5_000 + ((scaled_t - 25_000) % 20_000)
+                };
+                let got_freq = headless_mixer.position_ms(id_freq);
+                let drift_freq = (got_freq as i64 - expected_freq as i64).abs();
+                max_freq_drift_ms = max_freq_drift_ms.max(drift_freq);
+
+                if dur_48k_ms > 0 {
+                    let expected_48k = t % dur_48k_ms;
+                    let got_48k = headless_mixer.position_ms(id_48k);
+                    let d = (got_48k as i64 - expected_48k as i64).abs();
+                    let wrap_d = d.min((dur_48k_ms as i64 - d).abs());
+                    max_48k_drift_ms = max_48k_drift_ms.max(wrap_d);
+                }
+            }
+        }
+        let live_vs_headless_loop_ms = (live_mixer.position_ms(id_loop) as i64 - 30_000i64).abs();
+        let live_vs_headless_freq_expected = 5_000 + ((30_000u64 * 1137 / 1000) - 25_000);
+        let live_vs_headless_freq_ms =
+            (live_mixer.position_ms(id_freq) as i64 - live_vs_headless_freq_expected as i64).abs();
+        let live_vs_headless_48k_ms = if dur_48k_ms > 0 {
+            let exp = 30_000 % dur_48k_ms;
+            let got = live_mixer.position_ms(id_48k);
+            let d = (got as i64 - exp as i64).abs();
+            d.min((dur_48k_ms as i64 - d).abs())
+        } else {
+            0
+        };
+        eprintln!(
+            "  [audio:600s_headless] loop_44.1k max_drift={max_loop_drift_ms}ms | freq_1137 max_drift={max_freq_drift_ms}ms | resamp_48k max_drift={max_48k_drift_ms}ms"
+        );
+        eprintln!(
+            "  [audio:30s_mix_into]  loop_44.1k drift={live_vs_headless_loop_ms}ms | freq_1137 drift={live_vs_headless_freq_ms}ms | resamp_48k drift={live_vs_headless_48k_ms}ms"
+        );
+        assert!(
+            max_loop_drift_ms <= 2,
+            "600s loop drift {max_loop_drift_ms}ms"
+        );
+        assert!(
+            max_freq_drift_ms <= 2,
+            "600s freq drift {max_freq_drift_ms}ms"
+        );
+        assert!(max_48k_drift_ms <= 2, "600s 48k drift {max_48k_drift_ms}ms");
+        assert!(live_vs_headless_loop_ms <= 2);
+        assert!(live_vs_headless_freq_ms <= 2);
+        assert!(live_vs_headless_48k_ms <= 2);
+
+        // 3b. Foreground movies (AVI PCM mvINTER01 + MPEG-PS MP2 mvOP): video PTS vs audio pos vs guest clock.
+        for (movie_name, max_sim_ms) in
+            [("dx/mvINTER01.ngs", 30_000u64), ("dx/mvOP.ngs", 30_000u64)]
+        {
+            let path = root.join(movie_name);
+            let mut vdec = MovieDecoder::open(&path, false)?
+                .with_context(|| format!("opening {movie_name}"))?;
+            let mut mixer = SoftwareAudio::new();
+            let sid = SoundId::next();
+            let has_a = mixer.create_movie_audio(sid, &path)?;
+            assert!(has_a, "{movie_name} must have audio");
+            mixer.set_playback(sid, Playback::Playing);
+            let a_dur = mixer.duration_ms(sid);
+            let v_dur = vdec.duration_ms().unwrap_or(0);
+            let mut mt = 0u64;
+            let mut max_a_drift = 0i64;
+            let mut max_v_drift = 0i64;
+            let mut last_sample = 0u64;
+            while mt < max_sim_ms && !vdec.finished() {
+                mt += 16;
+                if mt - last_sample >= 32 {
+                    vdec.sample(mt, false)?;
+                    last_sample = mt;
+                }
+                mixer.advance_to(mt);
+                if !vdec.finished() && mixer.is_playing(sid) {
+                    let apos = mixer.position_ms(sid);
+                    let vpts = vdec.frame_pts_us() / 1000;
+                    max_a_drift = max_a_drift.max((apos as i64 - mt as i64).abs());
+                    // Video updates at 32 ms cadence + frame duration (~33-42 ms).
+                    max_v_drift = max_v_drift.max((vpts as i64 - mt as i64).abs());
+                }
+            }
+            eprintln!(
+                "  [audio:fg_movie:{movie_name}] v_dur={v_dur}ms a_dur={a_dur}ms sim={mt}ms | max_audio_clock_drift={max_a_drift}ms | max_video_pts_lag={max_v_drift}ms"
+            );
+            assert!(
+                max_a_drift <= 2,
+                "{movie_name} audio clock drift {max_a_drift}ms"
+            );
+            assert!(
+                max_v_drift <= 70,
+                "{movie_name} video PTS lag {max_v_drift}ms"
+            );
+        }
+
+        // 3c. Looping scene movies (`dx/mv砂嵐.ngs` & `dx/mv雨01.ngs`) driven through real `Scene`
+        //     across 60 seconds (~12–45 loops) to verify loop-wrap audio re-sync prevents drift.
+        for movie_name in ["dx/mv砂嵐.ngs", "dx/mv雨01.ngs"] {
+            let mut scene = Scene::new(Arc::clone(&vfs));
+            let mut mixer = SoftwareAudio::new();
+            let guest_movie_path = encode_cp932(movie_name);
+            scene.execute_command_in(
+                SceneScope::ROOT,
+                b"CreateMovie",
+                &[
+                    b"loop_mv".to_vec(),
+                    b"100".to_vec(),
+                    b"0".to_vec(),
+                    b"0".to_vec(),
+                    b"true".to_vec(),
+                    b"false".to_vec(),
+                    guest_movie_path,
+                ],
+                &mut mixer,
+            )?;
+            let sid = scene
+                .movie(b"loop_mv")
+                .with_context(|| format!("missing scene movie for {movie_name}"))?
+                .sound_id();
+            let a_dur = mixer.duration_ms(sid);
+            let mut mt = 0u64;
+            let mut max_mid_loop_delta = 0i64;
+            while mt < 60_000 {
+                mt += 16;
+                mixer.advance_to(mt);
+                scene.advance_to_with(mt, &mut mixer)?;
+                let mv = scene.movie(b"loop_mv").unwrap();
+                let v_pts = mv.frame_pts_us() / 1000;
+                let a_pos = mixer.position_ms(sid);
+                // Measure A/V alignment whenever audio is actively playing (outside any <25ms
+                // silent tail between shorter audio EOF and video wrap).
+                if mixer.is_playing(sid) && v_pts >= 64 && a_pos >= 64 {
+                    max_mid_loop_delta =
+                        max_mid_loop_delta.max((a_pos as i64 - v_pts as i64).abs());
+                }
+            }
+            let mv = scene.movie(b"loop_mv").unwrap();
+            let v_dur = mv.duration_ms().unwrap_or(0);
+            let v_pts_ms = mv.frame_pts_us() / 1000;
+            let a_pos_ms = mixer.position_ms(sid);
+            let final_delta = (a_pos_ms as i64 - v_pts_ms as i64).abs();
+            eprintln!(
+                "  [audio:loop_movie:{movie_name}] after 60s: v_dur={v_dur}ms a_dur={a_dur}ms | v_pts={v_pts_ms}ms a_pos={a_pos_ms}ms | final_delta={final_delta}ms | max_mid_loop_delta={max_mid_loop_delta}ms"
+            );
+            assert!(
+                final_delta <= 45 && max_mid_loop_delta <= 65,
+                "looping movie {movie_name} drifted over 60s (final={final_delta}ms, max_mid={max_mid_loop_delta}ms)"
+            );
+        }
+
+        // 3d. Check video_dur vs audio_dur mismatch across ALL 51 dx/ movies!
+        let mut max_va_dur_diff = (String::new(), 0u64, 0u64, 0i64);
+        let mut mismatched_movies = 0usize;
+        for ent in fs::read_dir(root.join("dx"))?.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if let (Ok(Some(vdec)), Ok(Some(adec))) =
+                (MovieDecoder::open(&p, false), MovieAudioDecoder::open(&p))
+            {
+                let v_dur = vdec.duration_ms().unwrap_or(0);
+                let a_dur = ((u128::from(adec.total_frames()) * 1000)
+                    / u128::from(adec.sample_rate())) as u64;
+                let diff = (v_dur as i64 - a_dur as i64).abs();
+                if diff > 100 {
+                    mismatched_movies += 1;
+                }
+                if diff > max_va_dur_diff.3 {
+                    max_va_dur_diff = (name, v_dur, a_dur, diff);
+                }
+            }
+        }
+        eprintln!(
+            "  [audio:51_movies_dur] >100ms v/a diff count={mismatched_movies}, worst={} (v={}ms, a={}ms, diff={}ms)",
+            max_va_dur_diff.0, max_va_dur_diff.1, max_va_dur_diff.2, max_va_dur_diff.3
+        );
+
+        // 3e. Overlay suspend/resume audio clock isolation across 20 open/close cycles:
+        //     BGM keeps tracking total host clock while suspended SE & Movie track gameplay clock.
+        let tmp_ov = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(root.join("dx"), tmp_ov.path().join("dx"))?;
+        std::os::unix::fs::symlink(root.join("sound"), tmp_ov.path().join("sound"))?;
+        let mut main_script = b"\nchapter main {\n\
+                CreateSound(\"bgm\", BGM, \"sound/bgm/CH00\");\n\
+                SetLoop(\"bgm\", true);\n\
+                Request(\"bgm\", Play);\n\
+                CreateSound(\"se\", SE, \"sound/bgm/CH00\");\n\
+                SetLoop(\"se\", true);\n\
+                Request(\"se\", Play);\n\
+                CreateMovie(\"mv\", 10, 0, 0, true, false, \""
+            .to_vec();
+        main_script.extend_from_slice(&encode_cp932("dx/mv雨01.ngs"));
+        main_script.extend_from_slice(b"\");\nWaitKey();\n}\n");
+        fs::write(tmp_ov.path().join("main.nss"), &main_script)?;
+        fs::write(
+            tmp_ov.path().join("ov.nss"),
+            b"\nchapter main {\n\
+                Wait(300);\n\
+            }\n",
+        )?;
+        let ov_vfs = Vfs::mount(tmp_ov.path())?;
+        let ov_ctx = ScriptContext::load(&ov_vfs, b"main.nss", b"main")?;
+        let mut ov_vm = Vm::with_host(
+            &ov_ctx,
+            Arc::clone(&ov_vfs),
+            Box::new(HeadlessHost::with_software_audio()),
+        );
+        while ov_vm.step()?.is_some() {}
+        let mut host_ms = 0u64;
+        let mut gameplay_ms = 0u64;
+        for _ in 0..20 {
+            for _ in 0..25 {
+                let next = ov_vm.guest_time_ms().saturating_add(20);
+                ov_vm.advance_to(next)?;
+                host_ms += 20;
+                gameplay_ms += 20;
+                while ov_vm.step()?.is_some() {}
+            }
+            assert!(ov_vm.open_overlay(b"ov.nss", true)?);
+            while ov_vm.step()?.is_some() {}
+            for _ in 0..20 {
+                if !ov_vm.is_overlay_active() {
+                    break;
+                }
+                let next = ov_vm.guest_time_ms().saturating_add(20);
+                ov_vm.advance_to(next)?;
+                host_ms += 20;
+                while ov_vm.step()?.is_some() {}
+            }
+            assert!(!ov_vm.is_overlay_active());
+        }
+        assert_eq!(gameplay_ms, 10_000);
+        assert_eq!(ov_vm.guest_time_ms(), host_ms);
+        assert!(
+            host_ms > gameplay_ms,
+            "overlay time must advance host clock while freezing gameplay"
+        );
+        let bgm_id = ov_vm
+            .active_scene()
+            .unwrap()
+            .sound_id(SceneScope::ROOT, b"bgm")
+            .unwrap();
+        let se_id = ov_vm
+            .active_scene()
+            .unwrap()
+            .sound_id(SceneScope::ROOT, b"se")
+            .unwrap();
+        let mv = ov_vm.active_scene().unwrap().movie(b"mv").unwrap();
+        let mv_sid = mv.sound_id();
+        let mv_pos = mv.position_ms(gameplay_ms);
+        let bgm_pos = ov_vm.host().audio().position_ms(bgm_id);
+        let se_pos = ov_vm.host().audio().position_ms(se_id);
+        let mv_aud_pos = ov_vm.host().audio().position_ms(mv_sid);
+        let bgm_drift = (bgm_pos as i64 - host_ms as i64).abs();
+        let se_drift = (se_pos as i64 - gameplay_ms as i64).abs();
+        let mv_drift = (mv_aud_pos as i64 - mv_pos as i64).abs();
+        eprintln!(
+            "  [audio:overlay_20_cycles] host={host_ms}ms gameplay={gameplay_ms}ms | bgm_drift={bgm_drift}ms se_drift={se_drift}ms mv_drift={mv_drift}ms"
+        );
+        assert!(
+            bgm_drift <= 2,
+            "BGM drifted across 20 overlays: {bgm_drift}ms"
+        );
+        assert!(
+            se_drift <= 2,
+            "suspended SE drifted across 20 overlays: {se_drift}ms"
+        );
+        assert!(
+            mv_drift <= 45,
+            "suspended looping Movie drifted across 20 overlays: {mv_drift}ms"
+        );
+    }
+
+    // =========================================================================
+    // PART 4: Memory & Cache Soak Across Save/Load, Overlays, and Reset() Cycles
+    // =========================================================================
+    eprintln!("=== Memory & Cache Soak: Save/Load + Overlay Cycles ===");
+    let base_snap = vm.save_snapshot()?;
+    let base_snap_json = base_snap.to_json_bytes()?;
+    let before_sl = vm.memory_stats();
+    log_mem_stats("save_load_before", &before_sl, gpu.as_ref());
+    // Verify ScriptFile Arc deduplication across loaded chapters/overlays.
+    assert!(
+        before_sl.unique_script_files < before_sl.script_slots,
+        "expected Arc<ScriptFile> deduplication across chapters (uniq={} slots={})",
+        before_sl.unique_script_files,
+        before_sl.script_slots
+    );
+
+    let mut sl_cycle_5: Option<(VmMemoryStats, u64)> = None;
+    for cycle in 1..=25 {
+        let parsed = Snapshot::from_json_bytes(&base_snap_json)?;
+        vm.restore_snapshot(&parsed)?;
+        let target_t = vm.guest_time_ms().saturating_add(200);
+        vm.advance_to(target_t)?;
+        for _ in 0..64 {
+            if vm.step()?.is_none() {
+                break;
+            }
+        }
+        if let Some(g) = gpu.as_mut() {
+            if let Some(scene) = vm.active_scene() {
+                let layers = scene.layers();
+                let _ = g.compose(FRAME_CLEAR, &layers)?;
+            }
+        }
+        // Every 5th cycle, also open & close sys_menu overlay!
+        if cycle % 5 == 0 {
+            if vm.open_overlay(b"nss/sys_menu.nss", true)? {
+                for _ in 0..30 {
+                    let t = vm.guest_time_ms().saturating_add(16);
+                    vm.advance_to(t)?;
+                    while vm.step()?.is_some() {}
+                    if vm.waiting_for_choice() {
+                        break;
+                    }
+                }
+                if let Some(g) = gpu.as_mut() {
+                    if let Some(scene) = vm.active_scene() {
+                        let layers = scene.layers();
+                        let _ = g.compose(FRAME_CLEAR, &layers)?;
+                    }
+                }
+                vm.right_click()?;
+                for _ in 0..60 {
+                    let t = vm.guest_time_ms().saturating_add(16);
+                    vm.advance_to(t)?;
+                    while vm.step()?.is_some() {}
+                    if !vm.is_overlay_active() {
+                        break;
+                    }
+                }
+            }
+            let st = vm.memory_stats();
+            let vk_cap = gpu.as_ref().map_or(0, Vulkan::surface_pool_capacity_bytes);
+            log_mem_stats(&format!("save_load_cycle_{cycle}"), &st, gpu.as_ref());
+            if cycle == 5 {
+                sl_cycle_5 = Some((st, vk_cap));
+            }
+        }
+    }
+    let after_sl = vm.memory_stats();
+    let (sl5, _) = sl_cycle_5.expect("cycle 5 stats captured");
+    assert_eq!(after_sl.script_slots, sl5.script_slots);
+    assert_eq!(after_sl.unique_script_files, sl5.unique_script_files);
+    assert_eq!(after_sl.extra_slot_chapters, sl5.extra_slot_chapters);
+    assert_eq!(after_sl.audio_tracks, sl5.audio_tracks);
+    assert_eq!(after_sl.gameplay_processes, sl5.gameplay_processes);
+    assert_eq!(after_sl.gameplay_locals, sl5.gameplay_locals);
+    assert_eq!(after_sl.gameplay_scene, sl5.gameplay_scene);
+    assert_eq!(after_sl.backlog_code_units, sl5.backlog_code_units);
+    assert!(after_sl.backlog_code_units <= MAX_BACKLOG_CODE_UNITS);
+    assert!(after_sl.font_cache.cached_glyphs <= after_sl.font_cache.max_glyphs);
+    assert!(after_sl.font_cache.cached_bytes <= after_sl.font_cache.max_bytes);
+    assert!(after_sl.font_cache.loaded_faces <= 4);
+    if let Some(g) = gpu.as_ref() {
+        assert!(g.surface_pool_capacity_bytes() <= g.surface_pool_max_bytes());
+        assert!(g.cube_cached_faces() <= 18);
+    }
+
+    eprintln!("=== Memory & Cache Soak: Reset() Cycles ===");
+    let mut reset_1: Option<(VmMemoryStats, u64)> = None;
+    let mut reset_2_rss = 0u64;
+    let mut reset_last_rss = 0u64;
+    let mut reset_last: Option<(VmMemoryStats, u64)> = None;
+    for reset_cycle in 1..=8 {
+        vm.restart_entry(&boot_ctx)?;
+        if let Some(g) = gpu.as_mut() {
+            // Mirrors `play()` clearing stale GPU surface/cube caches on `FrameStatus::Reset`.
+            g.clear_caches();
+            assert_eq!(g.upload_stats().resident_surfaces, 0);
+            assert_eq!(g.cube_cached_faces(), 0);
+        }
+        vm.variables
+            .set(b"$SYSTEM_skip_absolute", Value::Number(1.0))?;
+        run_until_title_select(&mut vm)?;
+        let start_pt = find_opaque_choice_point(&vm, &encode_cp932("タイトル開始"))
+            .context("missing Start after Reset")?;
+        vm.click(Some(start_pt));
+        // Advance into ch01_002 (cube + 18 Russian texts) and render a frame with Vulkan!
+        let ch01_002 = encode_cp932("ch01_002_西條拓巳");
+        for _ in 0..80_000 {
+            if !vm.waiting_for_choice() && !vm.waiting_for_movie() {
+                vm.set_skip(true);
+            }
+            while vm.step()?.is_some() {}
+            if vm.waiting_for_movie() {
+                if let Some(d) = vm.next_deadline() {
+                    vm.advance_to(d.max(vm.guest_time_ms().saturating_add(1)))?;
+                }
+                vm.confirm();
+                continue;
+            }
+            if vm
+                .position()
+                .is_some_and(|(f, _)| vm.frame(f).name == ch01_002)
+                && vm
+                    .active_scene()
+                    .is_some_and(|s| s.cubes().iter().any(|c| c.opacity > 0))
+            {
+                if let Some(g) = gpu.as_mut() {
+                    let layers = vm.active_scene().unwrap().layers();
+                    assert!(
+                        !layers.is_empty(),
+                        "ch01_002 cube frame must have visible layers"
+                    );
+                    let _ = g.compose(FRAME_CLEAR, &layers)?;
+                    if g.has_graphics_cube_pass() {
+                        assert_eq!(g.cube_cached_faces(), 6);
+                    }
+                }
+                break;
+            }
+            if vm.waiting_for_text_input() {
+                vm.key_pressed();
+                continue;
+            }
+            if let Some(d) = vm.next_deadline() {
+                vm.advance_to(d.max(vm.guest_time_ms().saturating_add(1)))?;
+            } else {
+                vm.key_pressed();
+                vm.advance_to(vm.guest_time_ms().saturating_add(16))?;
+            }
+        }
+        let st = vm.memory_stats();
+        let vk_cap = gpu.as_ref().map_or(0, Vulkan::surface_pool_capacity_bytes);
+        let rss = current_rss_kib().unwrap_or(0);
+        log_mem_stats(&format!("reset_cycle_{reset_cycle}"), &st, gpu.as_ref());
+        if reset_cycle == 1 {
+            reset_1 = Some((st, vk_cap));
+        } else if reset_cycle == 2 {
+            reset_2_rss = rss;
+        }
+        if reset_cycle == 8 {
+            reset_last = Some((st, vk_cap));
+            reset_last_rss = rss;
+        }
+    }
+
+    let (r1, r1_vk_cap) = reset_1.expect("reset cycle 1 captured");
+    let (r8, r8_vk_cap) = reset_last.expect("reset cycle 8 captured");
+    assert_eq!(r8.script_slots, r1.script_slots);
+    assert_eq!(r8.unique_script_files, r1.unique_script_files);
+    assert_eq!(r8.audio_tracks, r1.audio_tracks);
+    assert_eq!(r8.gameplay_processes, r1.gameplay_processes);
+    assert_eq!(r8.gameplay_locals, r1.gameplay_locals);
+    assert_eq!(r8.gameplay_scene, r1.gameplay_scene);
+    assert_eq!(r8.font_cache.loaded_faces, r1.font_cache.loaded_faces);
+    assert!(r8.font_cache.cached_glyphs <= r8.font_cache.max_glyphs);
+    assert!(r8.font_cache.cached_bytes <= r8.font_cache.max_bytes);
+    assert_eq!(
+        r8_vk_cap, r1_vk_cap,
+        "Vulkan SurfacePool capacity must stay flat across Reset() cycles"
+    );
+    if reset_2_rss > 0 && reset_last_rss > 0 {
+        let rss_growth_kib = reset_last_rss.saturating_sub(reset_2_rss);
+        assert!(
+            rss_growth_kib <= 8 * 1024,
+            "RSS grew by {rss_growth_kib} KiB across Reset() cycles 2..8"
+        );
+    }
     Ok(())
 }

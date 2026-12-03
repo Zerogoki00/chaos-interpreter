@@ -210,6 +210,7 @@ pub struct Movie {
     pub(crate) clock: MovieClock,
     pub(crate) last_copy: u64,
     pub(crate) seek_offset_ms: u64,
+    pub(crate) last_audio_loop: u64,
     pub(crate) has_audio: bool,
     pub(crate) menu_suspended: bool,
     pub(crate) filtered_surface: Option<Rc<ImageSurface>>,
@@ -332,6 +333,24 @@ impl Movie {
         }
     }
 
+    pub(crate) fn sync_audio_loop_cursor(&mut self, now: u64) {
+        if !self.looping {
+            self.last_audio_loop = 0;
+            return;
+        }
+        let elapsed = match self.clock {
+            MovieClock::Playing { started_at } => now
+                .saturating_sub(started_at)
+                .saturating_add(self.seek_offset_ms),
+            MovieClock::Paused { elapsed } => elapsed,
+            MovieClock::Stopped => self.seek_offset_ms,
+        };
+        self.last_audio_loop = self
+            .decoder
+            .loop_position(elapsed)
+            .map_or(0, |(idx, _)| idx);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_restored(
         node: Node,
@@ -345,6 +364,7 @@ impl Movie {
         finished: bool,
         now: u64,
     ) -> Result<Self> {
+        let mut last_audio_loop = 0u64;
         if finished && !looping && matches!(clock, MovieClock::Stopped) {
             decoder.sample(u64::MAX, false)?;
             seek_offset_ms = 0;
@@ -362,6 +382,9 @@ impl Movie {
                 MovieClock::Stopped => seek_offset_ms,
             };
             decoder.sample(elapsed, looping)?;
+            if looping {
+                last_audio_loop = decoder.loop_position(elapsed).map_or(0, |(idx, _)| idx);
+            }
             if matches!(clock, MovieClock::Playing { .. }) && decoder.finished() {
                 clock = MovieClock::Stopped;
                 seek_offset_ms = 0;
@@ -377,6 +400,7 @@ impl Movie {
             clock,
             last_copy,
             seek_offset_ms,
+            last_audio_loop,
             has_audio: false,
             menu_suspended: false,
             filtered_surface: None,
@@ -426,8 +450,20 @@ impl Movie {
             if self.decoder.finished() {
                 self.clock = MovieClock::Stopped;
                 self.seek_offset_ms = 0;
+                self.last_audio_loop = 0;
                 if self.has_audio {
                     audio.set_playback(self.sound_id(), Playback::Stopped);
+                }
+            } else if self.looping && self.has_audio {
+                // Re-sync movie audio on every video loop wrap (mirroring DirectShow's single-graph
+                // `EC_COMPLETE` rewind) so slight video/audio container duration differences
+                // (e.g. `mv雨01.ngs` 5038 ms video vs 5015 ms audio) never accumulate drift.
+                if let Some((loop_idx, sync_ms)) = self.decoder.loop_position(elapsed) {
+                    if loop_idx != self.last_audio_loop {
+                        self.last_audio_loop = loop_idx;
+                        audio.seek_ms(self.sound_id(), sync_ms);
+                        audio.set_playback(self.sound_id(), Playback::Playing);
+                    }
                 }
             }
         }
@@ -451,6 +487,11 @@ impl Movie {
         self.filtered_surface = None;
         self.filter.reset();
         self.last_copy = now;
+        self.last_audio_loop = if self.looping {
+            self.decoder.loop_position(ms).map_or(0, |(idx, _)| idx)
+        } else {
+            0
+        };
         if self.has_audio {
             audio.seek_ms(self.sound_id(), ms);
         }
@@ -459,6 +500,7 @@ impl Movie {
                 if self.decoder.finished() {
                     self.clock = MovieClock::Stopped;
                     self.seek_offset_ms = 0;
+                    self.last_audio_loop = 0;
                     if self.has_audio {
                         audio.set_playback(self.sound_id(), Playback::Stopped);
                     }
@@ -493,6 +535,7 @@ impl Movie {
                 self.filter.reset();
                 self.last_copy = now;
                 self.seek_offset_ms = 0;
+                self.last_audio_loop = 0;
                 self.clock = if word == b"Play" && !self.decoder.finished() {
                     if self.has_audio {
                         audio.seek_ms(self.sound_id(), 0);
@@ -519,6 +562,13 @@ impl Movie {
             }
             (b"Resume", MovieClock::Paused { elapsed }) => {
                 self.seek_offset_ms = *elapsed;
+                self.last_audio_loop = if self.looping {
+                    self.decoder
+                        .loop_position(*elapsed)
+                        .map_or(0, |(idx, _)| idx)
+                } else {
+                    0
+                };
                 self.clock = MovieClock::Playing { started_at: now };
                 if self.has_audio {
                     audio.set_playback(self.sound_id(), Playback::Playing);
@@ -581,7 +631,9 @@ impl Scene {
             let sound_id = SoundId::next();
             let has_audio = audio.create_movie_audio(sound_id, &file)?;
             if has_audio {
-                audio.set_loop(sound_id, looping);
+                // Looping movie audio is re-synced by `Movie::advance_to` on every video wrap
+                // rather than looping independently at the audio stream's own length.
+                audio.set_loop(sound_id, false);
                 if matches!(clock, MovieClock::Playing { .. }) {
                     audio.set_playback(sound_id, Playback::Playing);
                 }
@@ -605,6 +657,7 @@ impl Scene {
                         clock,
                         last_copy: now,
                         seek_offset_ms: 0,
+                        last_audio_loop: 0,
                         has_audio,
                         menu_suspended: false,
                         filtered_surface: None,

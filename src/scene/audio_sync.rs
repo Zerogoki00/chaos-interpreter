@@ -293,6 +293,7 @@ impl Scene {
                             audio.set_playback(id, Playback::Playing);
                             text.voice_audio_active = true;
                         } else {
+                            audio.remove(id);
                             text.voice_audio_active = false;
                         }
                     } else {
@@ -305,8 +306,9 @@ impl Scene {
                     let id = movie.sound_id();
                     movie.menu_suspended = false;
                     movie.has_audio = created.contains(&id);
+                    movie.sync_audio_loop_cursor(now);
                     if movie.has_audio {
-                        audio.set_loop(id, movie.looping);
+                        audio.set_loop(id, false);
                         let pos = movie.position_ms(now);
                         if pos > 0 {
                             audio.seek_ms(id, pos);

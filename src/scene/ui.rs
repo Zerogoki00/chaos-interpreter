@@ -246,30 +246,41 @@ pub(crate) fn bresenham_points(x1: i32, y1: i32, x2: i32, y2: i32) -> Vec<(i32, 
     out
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ParsedBacklogRow {
     voice_path: Option<Vec<u8>>,
     chars: Vec<u16>,
 }
 
-/// Split native `Backlog::code_units` (`0x0010`..`0x0010` voice header, `0x000A`/`0x000D`/`0x0009`
-/// line breaks) into renderable logical rows (`0x403890`).
-fn parse_backlog_rows(code_units: &[u16]) -> Vec<ParsedBacklogRow> {
+const BACKLOG_CHECKPOINT_STRIDE: usize = 256;
+
+/// Lightweight checkpointed row index over `Backlog::code_units` (`0x403890`) avoiding
+/// full-buffer per-row heap allocations when only the visible window (`<= row_max` rows) is drawn.
+struct BacklogRowIndex {
+    total_rows: usize,
+    /// `checkpoints[k]` is the index in `code_units` where logical row
+    /// `k * BACKLOG_CHECKPOINT_STRIDE` starts.
+    checkpoints: Vec<usize>,
+}
+
+fn index_backlog_rows(code_units: &[u16]) -> BacklogRowIndex {
     if code_units.is_empty() {
-        return Vec::new();
+        return BacklogRowIndex {
+            total_rows: 0,
+            checkpoints: Vec::new(),
+        };
     }
-    let mut rows = Vec::new();
-    let mut cur = ParsedBacklogRow {
-        voice_path: None,
-        chars: Vec::new(),
-    };
-    let mut i = 0;
+    let mut checkpoints = Vec::with_capacity(code_units.len() / 4096 + 1);
+    checkpoints.push(0);
+    let mut rows = 0usize;
+    let mut cur_has_content = false;
+    let mut i = 0usize;
     while i < code_units.len() {
         let unit = code_units[i];
         if unit == 0x0010 {
             // Voice frame: `0x0010, [0x0011, class..., 0x0011], path..., 0x0010` (`0x403ad8`).
             i += 1;
-            let mut path = Vec::new();
+            let mut has_path = false;
             while i < code_units.len() && code_units[i] != 0x0010 {
                 if code_units[i] == 0x0011 {
                     i += 1;
@@ -281,29 +292,115 @@ fn parse_backlog_rows(code_units: &[u16]) -> Vec<ParsedBacklogRow> {
                         i += 1;
                     }
                 } else {
-                    path.push((code_units[i] & 0xFF) as u8);
+                    has_path = true;
                     i += 1;
                 }
             }
             if i < code_units.len() && code_units[i] == 0x0010 {
                 i += 1;
             }
-            if !path.is_empty() {
-                cur.voice_path = Some(path);
+            if has_path {
+                cur_has_content = true;
             }
         } else if matches!(unit, 0x000A | 0x000D | 0x0009) {
-            rows.push(cur);
-            cur = ParsedBacklogRow {
-                voice_path: None,
-                chars: Vec::new(),
-            };
+            rows += 1;
+            cur_has_content = false;
             i += 1;
+            if rows.is_multiple_of(BACKLOG_CHECKPOINT_STRIDE) {
+                checkpoints.push(i);
+            }
         } else {
-            cur.chars.push(unit);
+            cur_has_content = true;
             i += 1;
         }
     }
-    if cur.voice_path.is_some() || !cur.chars.is_empty() {
+    if cur_has_content {
+        rows += 1;
+    }
+    BacklogRowIndex {
+        total_rows: rows,
+        checkpoints,
+    }
+}
+
+/// Extract only logical rows `[start..end)` from `code_units` using `index`'s checkpoints.
+fn parse_backlog_row_range(
+    code_units: &[u16],
+    index: &BacklogRowIndex,
+    start: usize,
+    end: usize,
+) -> Vec<ParsedBacklogRow> {
+    let end = end.min(index.total_rows);
+    if code_units.is_empty() || start >= end {
+        return Vec::new();
+    }
+    let cp = start / BACKLOG_CHECKPOINT_STRIDE;
+    let mut row_idx = cp * BACKLOG_CHECKPOINT_STRIDE;
+    let mut i = index
+        .checkpoints
+        .get(cp)
+        .copied()
+        .unwrap_or(code_units.len());
+    let mut rows = Vec::with_capacity(end - start);
+    let mut cur = ParsedBacklogRow {
+        voice_path: None,
+        chars: Vec::new(),
+    };
+    let mut cur_has_content = false;
+    while i < code_units.len() && row_idx < end {
+        let in_window = row_idx >= start;
+        let unit = code_units[i];
+        if unit == 0x0010 {
+            i += 1;
+            let mut path = Vec::new();
+            let mut has_path = false;
+            while i < code_units.len() && code_units[i] != 0x0010 {
+                if code_units[i] == 0x0011 {
+                    i += 1;
+                    while i < code_units.len() && code_units[i] != 0x0011 && code_units[i] != 0x0010
+                    {
+                        i += 1;
+                    }
+                    if i < code_units.len() && code_units[i] == 0x0011 {
+                        i += 1;
+                    }
+                } else {
+                    if in_window {
+                        path.push((code_units[i] & 0xFF) as u8);
+                    }
+                    has_path = true;
+                    i += 1;
+                }
+            }
+            if i < code_units.len() && code_units[i] == 0x0010 {
+                i += 1;
+            }
+            if has_path {
+                cur_has_content = true;
+                if in_window && !path.is_empty() {
+                    cur.voice_path = Some(path);
+                }
+            }
+        } else if matches!(unit, 0x000A | 0x000D | 0x0009) {
+            if in_window {
+                rows.push(cur);
+                cur = ParsedBacklogRow {
+                    voice_path: None,
+                    chars: Vec::new(),
+                };
+            }
+            cur_has_content = false;
+            row_idx += 1;
+            i += 1;
+        } else {
+            if in_window {
+                cur.chars.push(unit);
+            }
+            cur_has_content = true;
+            i += 1;
+        }
+    }
+    if row_idx >= start && row_idx < end && cur_has_content {
         rows.push(cur);
     }
     rows
@@ -613,11 +710,21 @@ impl Scene {
     }
 
     fn sync_backlog_thumb(&mut self, bar_id: ObjectId, bv_id: ObjectId, backlog: &Backlog) {
+        let total_rows = index_backlog_rows(&backlog.code_units).total_rows as i32;
+        self.sync_backlog_thumb_with_total(bar_id, bv_id, backlog, total_rows);
+    }
+
+    fn sync_backlog_thumb_with_total(
+        &mut self,
+        bar_id: ObjectId,
+        bv_id: ObjectId,
+        backlog: &Backlog,
+        total_rows: i32,
+    ) {
         let Some(Object::Backlog(bv)) = self.objects.get(&bv_id) else {
             return;
         };
         let row_max = bv.layout.row_max.max(1);
-        let total_rows = parse_backlog_rows(&backlog.code_units).len() as i32;
         let span = (total_rows - row_max).max(0);
         if let Some(Object::Scrollbar(bar)) = self.objects.get_mut(&bar_id) {
             let extent = bar.extent();
@@ -634,6 +741,18 @@ impl Scene {
     /// Re-render all active `BacklogView` surfaces from `backlog` (`0x403890`) and sync any
     /// backlog-bound scrollbar thumbs.
     pub(crate) fn sync_backlog_views(&mut self, backlog: &mut Backlog) {
+        let has_views = self
+            .objects
+            .values()
+            .any(|obj| matches!(obj, Object::Backlog(_)));
+        if !has_views {
+            return;
+        }
+        let index = index_backlog_rows(&backlog.code_units);
+        self.sync_backlog_views_with_index(backlog, &index);
+    }
+
+    fn sync_backlog_views_with_index(&mut self, backlog: &mut Backlog, index: &BacklogRowIndex) {
         let ids: Vec<ObjectId> = self
             .objects
             .iter()
@@ -642,10 +761,9 @@ impl Scene {
         if ids.is_empty() {
             return;
         }
-        let rows = parse_backlog_rows(&backlog.code_units);
-        let total = rows.len() as i32;
+        let total = index.total_rows as i32;
         for id in ids {
-            self.render_backlog_view(id, &rows, total, backlog.lines());
+            self.render_backlog_view(id, &backlog.code_units, index, total, backlog.lines());
         }
         let bound: Vec<(ObjectId, ObjectId)> = self
             .objects
@@ -656,7 +774,7 @@ impl Scene {
             })
             .collect();
         for (bar_id, bv_id) in bound {
-            self.sync_backlog_thumb(bar_id, bv_id, backlog);
+            self.sync_backlog_thumb_with_total(bar_id, bv_id, backlog, total);
         }
         backlog.dirty = false;
     }
@@ -664,7 +782,8 @@ impl Scene {
     fn render_backlog_view(
         &mut self,
         id: ObjectId,
-        rows: &[ParsedBacklogRow],
+        code_units: &[u16],
+        index: &BacklogRowIndex,
         total: i32,
         lines: i32,
     ) {
@@ -682,7 +801,7 @@ impl Scene {
         let clamped_lines = lines.clamp(min_lines, 0);
         let end = (total + clamped_lines).clamp(row_max.min(total), total) as usize;
         let start = end.saturating_sub(row_max as usize);
-        let visible = &rows[start..end];
+        let visible = parse_backlog_row_range(code_units, index, start, end);
         bv.visible_row_count = visible.len();
 
         let mut engine = font_engine.borrow_mut();
@@ -751,6 +870,28 @@ impl Scene {
         warp_on_disabled: bool,
         backlog: &mut Backlog,
     ) -> UiInteraction {
+        self.step_scrollbar_repeated(
+            bar_id,
+            step,
+            1,
+            permanent_enable,
+            temp_enable,
+            warp_on_disabled,
+            backlog,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_scrollbar_repeated(
+        &mut self,
+        bar_id: ObjectId,
+        step: ScrollbarStep,
+        repeat: usize,
+        permanent_enable: bool,
+        temp_enable: bool,
+        warp_on_disabled: bool,
+        backlog: &mut Backlog,
+    ) -> UiInteraction {
         let Some((manager, name, was_enabled, bound_backlog, extent, pos)) =
             self.objects.get_mut(&bar_id).and_then(|obj| match obj {
                 Object::Scrollbar(bar) => {
@@ -774,56 +915,61 @@ impl Scene {
         if !was_enabled && !temp_enable {
             return UiInteraction::default();
         }
+        let repeat = repeat.max(1);
 
         if let Some(bv_id) = bound_backlog {
             if let Some(Object::Backlog(bv)) = self.objects.get(&bv_id) {
                 let row_max = bv.layout.row_max.max(1);
-                let total_rows = parse_backlog_rows(&backlog.code_units).len() as i32;
+                let index = index_backlog_rows(&backlog.code_units);
+                let total_rows = index.total_rows as i32;
                 let min_lines = (row_max - total_rows).min(0);
-                let cur = backlog.lines();
+                let start_lines = backlog.lines();
+                let mut cur = start_lines;
                 let mut close_backlog = false;
-                let next = match step {
-                    ScrollbarStep::Increment => {
-                        if cur >= 0 {
-                            close_backlog = true;
-                            cur
-                        } else {
+                for _ in 0..repeat {
+                    let next = match step {
+                        ScrollbarStep::Increment => {
+                            if cur >= 0 {
+                                close_backlog = true;
+                                break;
+                            }
                             (cur + 1).min(0)
                         }
-                    }
-                    ScrollbarStep::Decrement => {
-                        if cur <= min_lines {
-                            cur
-                        } else {
+                        ScrollbarStep::Decrement => {
+                            if cur <= min_lines {
+                                break;
+                            }
                             (cur - 1).max(min_lines)
                         }
-                    }
-                    ScrollbarStep::Next => {
-                        if cur >= 0 {
-                            close_backlog = true;
-                            cur
-                        } else {
+                        ScrollbarStep::Next => {
+                            if cur >= 0 {
+                                close_backlog = true;
+                                break;
+                            }
                             (cur + row_max).min(0)
                         }
-                    }
-                    ScrollbarStep::Prev => {
-                        if cur <= min_lines {
-                            cur
-                        } else {
+                        ScrollbarStep::Prev => {
+                            if cur <= min_lines {
+                                break;
+                            }
                             (cur - row_max).max(min_lines)
                         }
-                    }
-                    ScrollbarStep::Home => min_lines,
-                    ScrollbarStep::End => {
-                        if cur >= 0 {
-                            close_backlog = true;
-                            cur
-                        } else {
+                        ScrollbarStep::Home => min_lines,
+                        ScrollbarStep::End => {
+                            if cur >= 0 {
+                                close_backlog = true;
+                                break;
+                            }
                             0
                         }
+                    };
+                    if next == cur {
+                        break;
                     }
-                };
+                    cur = next;
+                }
                 if close_backlog {
+                    backlog.set_lines(cur);
                     backlog.set_enabled(false);
                     return UiInteraction {
                         woke_scrollbar: None,
@@ -832,8 +978,8 @@ impl Scene {
                         consumed: true,
                     };
                 }
-                if next != cur {
-                    backlog.set_lines(next);
+                if cur != start_lines {
+                    backlog.set_lines(cur);
                     backlog.dirty = true;
                     // Native `0x402760`/`0x4028C0`/`0x402A50`/`0x402C30`/`0x402E20`/`0x402F80`:
                     // clear stale per-row voice icon hover/press states whenever backlog scrolls.
@@ -841,7 +987,7 @@ impl Scene {
                         bv.hovered_row = None;
                         bv.pressed_row = None;
                     }
-                    self.sync_backlog_views(backlog);
+                    self.sync_backlog_views_with_index(backlog, &index);
                     return UiInteraction {
                         woke_scrollbar: Some((manager, name)),
                         close_backlog: false,
@@ -857,21 +1003,28 @@ impl Scene {
         }
 
         let page_delta = (extent as f64) * f64::from(0.05f32);
-        let next_pos = match step {
-            ScrollbarStep::Increment => pos.saturating_add(1).min(extent),
-            ScrollbarStep::Decrement => pos.saturating_sub(1),
-            ScrollbarStep::Next => (((pos as f64) + page_delta) as usize).min(extent),
-            ScrollbarStep::Prev => {
-                let raw = (pos as f64) - page_delta;
-                if raw <= 0.0 {
-                    0
-                } else {
-                    (raw as usize).min(extent)
+        let mut next_pos = pos;
+        for _ in 0..repeat {
+            let candidate = match step {
+                ScrollbarStep::Increment => next_pos.saturating_add(1).min(extent),
+                ScrollbarStep::Decrement => next_pos.saturating_sub(1),
+                ScrollbarStep::Next => (((next_pos as f64) + page_delta) as usize).min(extent),
+                ScrollbarStep::Prev => {
+                    let raw = (next_pos as f64) - page_delta;
+                    if raw <= 0.0 {
+                        0
+                    } else {
+                        (raw as usize).min(extent)
+                    }
                 }
+                ScrollbarStep::Home => 0,
+                ScrollbarStep::End => extent,
+            };
+            if candidate == next_pos {
+                break;
             }
-            ScrollbarStep::Home => 0,
-            ScrollbarStep::End => extent,
-        };
+            next_pos = candidate;
+        }
         let mut warp_cursor = None;
         if next_pos != pos {
             if let Some(Object::Scrollbar(bar)) = self.objects.get_mut(&bar_id) {
@@ -939,7 +1092,8 @@ impl Scene {
                 // Native `0x4030E0`: vertical backlog scrollbar has newest at bottom (`lines=0`)
                 // and oldest at top (`lines=row_max - rows`).
                 let row_max = bv.layout.row_max.max(1);
-                let total_rows = parse_backlog_rows(&backlog.code_units).len() as i32;
+                let index = index_backlog_rows(&backlog.code_units);
+                let total_rows = index.total_rows as i32;
                 let min_lines = (row_max - total_rows).min(0);
                 let new_lines = match orient {
                     ScrollbarOrientation::Horizontal => {
@@ -975,7 +1129,7 @@ impl Scene {
                         bv.pressed_row = None;
                     }
                 }
-                self.sync_backlog_views(backlog);
+                self.sync_backlog_views_with_index(backlog, &index);
                 return UiInteraction {
                     woke_scrollbar: Some((manager, name)),
                     close_backlog: false,
@@ -1304,6 +1458,19 @@ impl Scene {
         vertical_only: bool,
         backlog: &mut Backlog,
     ) -> UiInteraction {
+        self.wheel_or_page_ui_repeated(managers, step, 1, vertical_only, backlog)
+    }
+
+    /// Coalesced multi-tick scrollbar dispatch for mouse wheel events (`delta.unsigned_abs()`),
+    /// preserving step-by-step scroll-past-bottom close semantics while rendering `BacklogView` once.
+    pub(crate) fn wheel_or_page_ui_repeated(
+        &mut self,
+        managers: &[u64],
+        step: ScrollbarStep,
+        repeat: usize,
+        vertical_only: bool,
+        backlog: &mut Backlog,
+    ) -> UiInteraction {
         if managers.is_empty() {
             return UiInteraction::default();
         }
@@ -1327,7 +1494,7 @@ impl Scene {
             .collect();
         let mut merged = UiInteraction::default();
         for id in ids {
-            let res = self.step_scrollbar(id, step, false, false, false, backlog);
+            let res = self.step_scrollbar_repeated(id, step, repeat, false, false, false, backlog);
             if res.close_backlog {
                 merged.close_backlog = true;
             }
@@ -1424,5 +1591,157 @@ impl Scene {
             consumed: warp.is_some(),
             ..UiInteraction::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_parse_backlog_rows(code_units: &[u16]) -> Vec<ParsedBacklogRow> {
+        if code_units.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        let mut cur = ParsedBacklogRow {
+            voice_path: None,
+            chars: Vec::new(),
+        };
+        let mut i = 0;
+        while i < code_units.len() {
+            let unit = code_units[i];
+            if unit == 0x0010 {
+                i += 1;
+                let mut path = Vec::new();
+                while i < code_units.len() && code_units[i] != 0x0010 {
+                    if code_units[i] == 0x0011 {
+                        i += 1;
+                        while i < code_units.len()
+                            && code_units[i] != 0x0011
+                            && code_units[i] != 0x0010
+                        {
+                            i += 1;
+                        }
+                        if i < code_units.len() && code_units[i] == 0x0011 {
+                            i += 1;
+                        }
+                    } else {
+                        path.push((code_units[i] & 0xFF) as u8);
+                        i += 1;
+                    }
+                }
+                if i < code_units.len() && code_units[i] == 0x0010 {
+                    i += 1;
+                }
+                if !path.is_empty() {
+                    cur.voice_path = Some(path);
+                }
+            } else if matches!(unit, 0x000A | 0x000D | 0x0009) {
+                rows.push(cur);
+                cur = ParsedBacklogRow {
+                    voice_path: None,
+                    chars: Vec::new(),
+                };
+                i += 1;
+            } else {
+                cur.chars.push(unit);
+                i += 1;
+            }
+        }
+        if cur.voice_path.is_some() || !cur.chars.is_empty() {
+            rows.push(cur);
+        }
+        rows
+    }
+
+    #[test]
+    fn windowed_backlog_parser_matches_reference_across_checkpoints_and_edge_cases() {
+        // 1. Empty buffer.
+        let empty_idx = index_backlog_rows(&[]);
+        assert_eq!(empty_idx.total_rows, 0);
+        assert!(parse_backlog_row_range(&[], &empty_idx, 0, 17).is_empty());
+
+        // 2. Large buffer spanning multiple 256-row checkpoints, empty rows, voice headers,
+        //    empty voice headers, soft/hard wraps, and an unterminated trailing row.
+        let mut units = Vec::new();
+        for r in 0..600usize {
+            match r % 7 {
+                0 => {
+                    // Voice with class + text + hard break.
+                    units.extend_from_slice(&[0x0010, 0x0011, b't' as u16, b'k' as u16, 0x0011]);
+                    units.extend(format!("v/{r:04}").bytes().map(u16::from));
+                    units.push(0x0010);
+                    units.extend(format!("row-{r}").bytes().map(u16::from));
+                    units.push(0x000A);
+                }
+                1 => {
+                    // Empty line.
+                    units.push(0x000A);
+                }
+                2 => {
+                    // Empty voice header followed by soft wrap 0x000D.
+                    units.extend_from_slice(&[0x0010, 0x0011, b'c' as u16, 0x0011, 0x0010]);
+                    units.extend_from_slice(&[0x82A0, 0x82A2, 0x000D]);
+                }
+                3 => {
+                    // Two voice headers on the same row (second wins), soft wrap 0x0009.
+                    units.extend_from_slice(&[0x0010, b'a' as u16, 0x0010]);
+                    units.extend_from_slice(&[0x0010, b'b' as u16, 0x0010]);
+                    units.push(b'x' as u16);
+                    units.push(0x0009);
+                }
+                _ => {
+                    units.extend(format!("line{r}").bytes().map(u16::from));
+                    units.push(0x000A);
+                }
+            }
+        }
+        // Unterminated trailing row with voice + text.
+        units.extend_from_slice(&[0x0010, b'z' as u16, 0x0010, b'!' as u16]);
+
+        let expected = reference_parse_backlog_rows(&units);
+        let idx = index_backlog_rows(&units);
+        assert_eq!(idx.total_rows, expected.len());
+        assert_eq!(idx.total_rows, 601);
+
+        // Check windows crossing every 256-row checkpoint boundary, start, end, and empty/clamped ranges.
+        for &(start, end) in &[
+            (0, 17),
+            (250, 267),
+            (255, 256),
+            (256, 273),
+            (500, 520),
+            (511, 513),
+            (512, 529),
+            (584, 601),
+            (600, 601),
+            (600, 620),
+            (0, expected.len()),
+        ] {
+            let actual = parse_backlog_row_range(&units, &idx, start, end);
+            let clamped_end = end.min(expected.len());
+            assert_eq!(
+                actual,
+                expected[start..clamped_end],
+                "window {start}..{end}"
+            );
+        }
+        assert!(parse_backlog_row_range(&units, &idx, 10, 10).is_empty());
+        assert!(parse_backlog_row_range(&units, &idx, 700, 720).is_empty());
+
+        // 3. Exact multiple of BACKLOG_CHECKPOINT_STRIDE with trailing empty voice header only.
+        let mut exact_256 = Vec::new();
+        for _ in 0..BACKLOG_CHECKPOINT_STRIDE {
+            exact_256.extend_from_slice(&[b'k' as u16, 0x000A]);
+        }
+        exact_256.extend_from_slice(&[0x0010, 0x0010]);
+        let exp_256 = reference_parse_backlog_rows(&exact_256);
+        let idx_256 = index_backlog_rows(&exact_256);
+        assert_eq!(idx_256.total_rows, BACKLOG_CHECKPOINT_STRIDE);
+        assert_eq!(exp_256.len(), BACKLOG_CHECKPOINT_STRIDE);
+        assert_eq!(
+            parse_backlog_row_range(&exact_256, &idx_256, 240, 256),
+            exp_256[240..256]
+        );
     }
 }

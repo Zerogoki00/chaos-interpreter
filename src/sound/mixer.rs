@@ -1181,4 +1181,8 @@ impl AudioBackend for SoftwareAudio {
     fn tracks_playback(&self) -> bool {
         true
     }
+
+    fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
 }

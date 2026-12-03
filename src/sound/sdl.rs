@@ -252,4 +252,8 @@ impl AudioBackend for SdlAudio {
     fn tracks_playback(&self) -> bool {
         true
     }
+
+    fn track_count(&self) -> usize {
+        self.lock_mixer().track_count()
+    }
 }

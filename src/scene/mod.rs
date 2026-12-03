@@ -20,7 +20,7 @@ mod tree;
 mod ui;
 
 use crate::config::SystemConfig;
-use crate::font::{FontEngine, FontStyle};
+use crate::font::{FontCacheStats, FontEngine, FontStyle};
 use crate::image::ImageSurface;
 use crate::sound::{AudioBackend, NullAudio, SoundId};
 use crate::vfs::{display_bytes, Vfs};
@@ -739,6 +739,51 @@ impl Scene {
         let target = qualify(scope, target);
         self.sound_in(scope.manager, &target).map(Sound::sound_id)
     }
+
+    /// Snapshot current `FontEngine` glyph/face cache occupancy.
+    pub fn font_cache_stats(&self) -> FontCacheStats {
+        self.font_engine.borrow().cache_stats()
+    }
+
+    /// Diagnostic object/resource counts for this scene context.
+    pub fn resource_counts(&self) -> SceneResourceCounts {
+        let mut counts = SceneResourceCounts {
+            objects: self.objects.len(),
+            managers: self.managers.len(),
+            transitions: self.transitions.len(),
+            links: self.links.len(),
+            ..SceneResourceCounts::default()
+        };
+        for obj in self.objects.values() {
+            match obj {
+                Object::Texture(_) => counts.textures += 1,
+                Object::Movie(_) => counts.movies += 1,
+                Object::Sound(_) => counts.sounds += 1,
+                Object::Text(_) => counts.texts += 1,
+                Object::Cube(_) => counts.cubes += 1,
+                Object::Image { .. } => counts.images += 1,
+                Object::Mask { .. } => counts.masks += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+}
+
+/// Diagnostic resource counts for a single [`Scene`] context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneResourceCounts {
+    pub objects: usize,
+    pub textures: usize,
+    pub movies: usize,
+    pub sounds: usize,
+    pub texts: usize,
+    pub cubes: usize,
+    pub images: usize,
+    pub masks: usize,
+    pub managers: usize,
+    pub transitions: usize,
+    pub links: usize,
 }
 
 // Creation takes a literal qualified name. Command selectors are handled separately.

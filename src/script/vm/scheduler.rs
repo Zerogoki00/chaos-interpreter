@@ -381,9 +381,8 @@ impl Vm {
                 let file = source_file
                     .and_then(|wanted| {
                         sources
-                            .files
-                            .iter()
-                            .find(|f| script_basename(&f.path) == wanted)
+                            .first_slot_by_basename(wanted)
+                            .map(|slot| &sources.files[slot])
                     })
                     .or_else(|| active_chapter.map(|(_, slot)| &sources.files[slot]));
                 let Some(file) = file else {
@@ -499,25 +498,18 @@ impl Vm {
             .or_else(|| {
                 let wanted = source_file?;
                 self.sources
-                    .chapter_slots(chapter)
-                    .into_iter()
+                    .iter_chapter_slots(chapter)
                     .find(|&slot| script_basename(&self.sources.files[slot].path) == wanted)
                     .and_then(find_in_slot)
                     .or_else(|| {
                         self.sources
-                            .files
-                            .iter()
-                            .enumerate()
-                            .find_map(|(slot, f)| {
-                                (script_basename(&f.path) == wanted).then_some(slot)
-                            })
+                            .first_slot_by_basename(wanted)
                             .and_then(find_in_slot)
                     })
             })
             .or_else(|| {
                 self.sources
-                    .chapter_slots(chapter)
-                    .into_iter()
+                    .iter_chapter_slots(chapter)
                     .find_map(find_in_slot)
             });
         let Some(entry) = found else {
@@ -987,23 +979,20 @@ impl Vm {
             } else {
                 ScrollbarStep::Increment
             };
-            for _ in 0..delta.unsigned_abs() {
-                let ui = {
-                    let backlog = &mut self.backlog;
-                    let scene = match self.overlay.as_mut() {
-                        Some(ov) => ov.scene.as_mut(),
-                        None => self.gameplay.scene.as_mut(),
-                    };
-                    scene
-                        .map(|scene| scene.wheel_or_page_ui(&managers, step, true, backlog))
-                        .unwrap_or_default()
+            let repeat = delta.unsigned_abs() as usize;
+            let ui = {
+                let backlog = &mut self.backlog;
+                let scene = match self.overlay.as_mut() {
+                    Some(ov) => ov.scene.as_mut(),
+                    None => self.gameplay.scene.as_mut(),
                 };
-                let closed = ui.close_backlog;
-                self.apply_ui_interaction(ui);
-                if closed {
-                    break;
-                }
-            }
+                scene
+                    .map(|scene| {
+                        scene.wheel_or_page_ui_repeated(&managers, step, repeat, true, backlog)
+                    })
+                    .unwrap_or_default()
+            };
+            self.apply_ui_interaction(ui);
             return Ok(());
         }
         if delta < 0 && !self.is_overlay_active() {

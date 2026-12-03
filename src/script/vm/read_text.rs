@@ -26,10 +26,13 @@ impl ReadTextMap {
     /// Ensure an entry exists for `basename` (pre-marking comment bytes as read), mark `offset`
     /// as read, and return whether `offset` had already been marked read beforehand.
     pub fn visit(&mut self, basename: &[u8], file_bytes: &[u8], offset: usize) -> bool {
-        let bitmap = self
-            .files
-            .entry(basename.to_vec())
-            .or_insert_with(|| init_bitmap(file_bytes));
+        let bitmap = if let Some(existing) = self.files.get_mut(basename) {
+            existing
+        } else {
+            self.files
+                .entry(basename.to_vec())
+                .or_insert_with(|| init_bitmap(file_bytes))
+        };
         if bitmap.len() < file_bytes.len() {
             let old_len = bitmap.len();
             bitmap.resize(file_bytes.len(), 0);
@@ -48,6 +51,16 @@ impl ReadTextMap {
             .get(basename)
             .and_then(|b| b.get(offset))
             .is_some_and(|&v| v != 0)
+    }
+
+    /// Number of distinct script files tracked in this read-text map.
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Total allocated bitmap bytes across all tracked script files.
+    pub fn total_bytes(&self) -> usize {
+        self.files.values().map(Vec::len).sum()
     }
 
     /// Compact representation for snapshots: `(basename, file_len, sorted inclusive [start, end] read spans)`.

@@ -2,7 +2,7 @@
 //! outlines (`0x432EE0`, `0x433580`, `0x4336D0`).
 
 use crate::image::ImageSurface;
-use crate::vfs::{display_bytes, Vfs};
+use crate::vfs::{display_bytes, AssetKey, Vfs};
 use anyhow::{Context, Result};
 use freetype::face::{LoadFlag, StyleFlag};
 use freetype::{Face, Library, Matrix, Vector};
@@ -57,10 +57,42 @@ pub struct RasterizedGlyph {
     pub line_height: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GlyphKey {
-    style: FontStyle,
+    face_idx: usize,
+    size: i32,
+    weight: i32,
+    fill_rgb: u32,
+    outline_rgb: u32,
+    direction: u32,
+    flags: u8,
     code: u16,
+}
+
+impl GlyphKey {
+    #[inline]
+    fn new(face_idx: usize, style: &FontStyle, code: u16) -> Self {
+        let flags = u8::from(style.italic)
+            | (u8::from(style.underline) << 1)
+            | (u8::from(style.strikeout) << 2);
+        Self {
+            face_idx,
+            size: style.size,
+            weight: style.weight,
+            fill_rgb: style.fill_rgb,
+            outline_rgb: style.outline_rgb,
+            direction: style.direction,
+            flags,
+            code,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FontIdentity {
+    Loose(PathBuf),
+    Asset(AssetKey),
+    Fallback,
 }
 
 enum LoadedFont {
@@ -69,6 +101,163 @@ enum LoadedFont {
         metrics: Option<VerticalMetrics>,
     },
     Fallback,
+}
+
+/// Default upper bound on cached rasterized glyphs per [`FontEngine`].
+pub const DEFAULT_MAX_CACHED_GLYPHS: usize = 8_192;
+/// Default upper bound on cached rasterized glyph pixel bytes per [`FontEngine`] (16 MiB).
+pub const DEFAULT_MAX_GLYPH_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of face-name aliases cached before refreshing the lookup table.
+const MAX_FACE_ALIASES: usize = 256;
+
+struct GlyphSlot {
+    key: GlyphKey,
+    glyph: Rc<RasterizedGlyph>,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) index-linked LRU cache bounded by both entry count and pixel byte budget.
+struct GlyphLru {
+    index: HashMap<GlyphKey, usize>,
+    slots: Vec<Option<GlyphSlot>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    cached_bytes: usize,
+    max_glyphs: usize,
+    max_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl GlyphLru {
+    fn new(max_glyphs: usize, max_bytes: usize) -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
+            cached_bytes: 0,
+            max_glyphs,
+            max_bytes,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn get(&mut self, key: &GlyphKey) -> Option<Rc<RasterizedGlyph>> {
+        if let Some(&slot_idx) = self.index.get(key) {
+            self.hits += 1;
+            self.move_to_front(slot_idx);
+            Some(Rc::clone(&self.slots[slot_idx].as_ref().unwrap().glyph))
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    fn insert(&mut self, key: GlyphKey, glyph: Rc<RasterizedGlyph>) {
+        let bytes = glyph.pixels.len();
+        if self.max_glyphs == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some(existing) = self.index.remove(&key) {
+            self.unlink(existing);
+            if let Some(old) = self.slots[existing].take() {
+                self.cached_bytes -= old.bytes;
+                self.free_slots.push(existing);
+            }
+        }
+        while self.index.len() >= self.max_glyphs
+            || self.cached_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+        let slot = GlyphSlot {
+            key,
+            glyph,
+            bytes,
+            prev: None,
+            next: self.head,
+        };
+        let slot_idx = if let Some(idx) = self.free_slots.pop() {
+            self.slots[idx] = Some(slot);
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(slot));
+            idx
+        };
+        if let Some(old_head) = self.head {
+            self.slots[old_head].as_mut().unwrap().prev = Some(slot_idx);
+        } else {
+            self.tail = Some(slot_idx);
+        }
+        self.head = Some(slot_idx);
+        self.index.insert(key, slot_idx);
+        self.cached_bytes += bytes;
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let slot = self.slots[idx].as_ref().unwrap();
+            (slot.prev, slot.next)
+        };
+        match prev {
+            Some(p) => self.slots[p].as_mut().unwrap().next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.slots[n].as_mut().unwrap().prev = prev,
+            None => self.tail = prev,
+        }
+        let slot = self.slots[idx].as_mut().unwrap();
+        slot.prev = None;
+        slot.next = None;
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        let old_head = self.head;
+        {
+            let slot = self.slots[idx].as_mut().unwrap();
+            slot.prev = None;
+            slot.next = old_head;
+        }
+        if let Some(h) = old_head {
+            self.slots[h].as_mut().unwrap().prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(idx) = self.tail else {
+            return false;
+        };
+        self.unlink(idx);
+        let victim = self.slots[idx].take().unwrap();
+        self.index.remove(&victim.key);
+        self.cached_bytes -= victim.bytes;
+        self.free_slots.push(idx);
+        self.evictions += 1;
+        true
+    }
 }
 
 /// Unscaled vertical design metrics used for Windows GDI / Wine `LOGFONT.lfHeight` scaling.
@@ -105,26 +294,70 @@ const MAX_PPEM: u32 = u16::MAX as u32;
 /// Upper bound on rasterized glyph `ppem` so adversarial/corrupt font sizes cannot OOM.
 const MAX_RASTER_PPEM: u32 = 1024;
 
-/// Per-scene FreeType font loader and rasterized glyph cache.
+/// Diagnostic counters for [`FontEngine`]'s glyph and face caches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FontCacheStats {
+    pub cached_glyphs: usize,
+    pub cached_bytes: usize,
+    pub max_glyphs: usize,
+    pub max_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub loaded_faces: usize,
+    pub face_aliases: usize,
+}
+
+/// Per-scene FreeType font loader and LRU-bounded rasterized glyph cache.
 pub struct FontEngine {
     library: Option<Library>,
     vfs: std::sync::Arc<Vfs>,
     faces: HashMap<Vec<u8>, usize>,
+    loaded_by_id: HashMap<FontIdentity, usize>,
     loaded: Vec<LoadedFont>,
     fallback_face: Option<usize>,
-    glyphs: HashMap<GlyphKey, Rc<RasterizedGlyph>>,
+    glyphs: GlyphLru,
 }
 
 impl FontEngine {
     pub fn new(vfs: std::sync::Arc<Vfs>) -> Self {
+        Self::with_cache_limits(
+            vfs,
+            DEFAULT_MAX_CACHED_GLYPHS,
+            DEFAULT_MAX_GLYPH_CACHE_BYTES,
+        )
+    }
+
+    /// Construct a [`FontEngine`] with explicit glyph count and pixel byte LRU cache limits.
+    pub fn with_cache_limits(
+        vfs: std::sync::Arc<Vfs>,
+        max_glyphs: usize,
+        max_bytes: usize,
+    ) -> Self {
         let library = Library::init().ok();
         Self {
             library,
             vfs,
             faces: HashMap::new(),
+            loaded_by_id: HashMap::new(),
             loaded: Vec::new(),
             fallback_face: None,
-            glyphs: HashMap::new(),
+            glyphs: GlyphLru::new(max_glyphs, max_bytes),
+        }
+    }
+
+    /// Snapshot current glyph/face cache occupancy and hit/miss counters.
+    pub fn cache_stats(&self) -> FontCacheStats {
+        FontCacheStats {
+            cached_glyphs: self.glyphs.len(),
+            cached_bytes: self.glyphs.cached_bytes,
+            max_glyphs: self.glyphs.max_glyphs,
+            max_bytes: self.glyphs.max_bytes,
+            hits: self.glyphs.hits,
+            misses: self.glyphs.misses,
+            evictions: self.glyphs.evictions,
+            loaded_faces: self.loaded.len(),
+            face_aliases: self.faces.len(),
         }
     }
 
@@ -147,17 +380,14 @@ impl FontEngine {
         decoded.chars().next().unwrap_or('\u{FFFD}')
     }
 
-    /// Measure and rasterize one CP932 glyph, caching by `(FontStyle, code)`.
+    /// Measure and rasterize one CP932 glyph, caching by resolved `(face_idx, style, code)`.
     pub fn rasterize(&mut self, style: &FontStyle, code: u16) -> Rc<RasterizedGlyph> {
-        let key = GlyphKey {
-            style: style.clone(),
-            code,
-        };
+        let face_idx = self.resolve_face_index(&style.face);
+        let key = GlyphKey::new(face_idx, style, code);
         if let Some(cached) = self.glyphs.get(&key) {
-            return Rc::clone(cached);
+            return cached;
         }
 
-        let face_idx = self.resolve_face_index(&style.face);
         let ch = Self::decode_cp932(code);
         let missing_in_primary = !ch.is_whitespace()
             && matches!(
@@ -201,9 +431,10 @@ impl FontEngine {
         if let Some(&idx) = self.faces.get(face_name) {
             return idx;
         }
-        let loaded = self.load_face(face_name);
-        let idx = self.loaded.len();
-        self.loaded.push(loaded);
+        let idx = self.load_or_reuse_face(face_name);
+        if self.faces.len() >= MAX_FACE_ALIASES {
+            self.faces.clear();
+        }
         self.faces.insert(face_name.to_vec(), idx);
         idx
     }
@@ -212,17 +443,25 @@ impl FontEngine {
         if let Some(idx) = self.fallback_face {
             return idx;
         }
-        let loaded = self.load_face(b"");
-        let idx = self.loaded.len();
-        self.loaded.push(loaded);
+        let idx = self.load_or_reuse_face(b"");
         self.fallback_face = Some(idx);
         idx
     }
 
-    fn load_face(&self, face_name: &[u8]) -> LoadedFont {
-        let Some(lib) = &self.library else {
-            return LoadedFont::Fallback;
-        };
+    fn insert_loaded_face(&mut self, id: FontIdentity, loaded: LoadedFont) -> usize {
+        let idx = self.loaded.len();
+        self.loaded.push(loaded);
+        self.loaded_by_id.insert(id, idx);
+        idx
+    }
+
+    fn load_or_reuse_face(&mut self, face_name: &[u8]) -> usize {
+        if self.library.is_none() {
+            if let Some(&idx) = self.loaded_by_id.get(&FontIdentity::Fallback) {
+                return idx;
+            }
+            return self.insert_loaded_face(FontIdentity::Fallback, LoadedFont::Fallback);
+        }
 
         // 1. Try matching a font file inside the mounted VFS `system/` (and root) directory.
         let mut candidates: Vec<Vec<u8>> = Vec::new();
@@ -247,16 +486,29 @@ impl FontEngine {
 
         for candidate in &candidates {
             if let Ok(Some(loose_path)) = self.vfs.find_loose(candidate) {
-                if let Ok(mut face) = lib.new_face(&loose_path, 0) {
-                    let metrics = extract_vertical_metrics(&mut face);
-                    return LoadedFont::FreeType { face, metrics };
+                let id = FontIdentity::Loose(loose_path.clone());
+                if let Some(&idx) = self.loaded_by_id.get(&id) {
+                    return idx;
+                }
+                if let Some(lib) = self.library.as_ref() {
+                    if let Ok(mut face) = lib.new_face(&loose_path, 0) {
+                        let metrics = extract_vertical_metrics(&mut face);
+                        return self.insert_loaded_face(id, LoadedFont::FreeType { face, metrics });
+                    }
                 }
             }
             if let Ok(Some(asset)) = self.vfs.find(candidate) {
+                let id = FontIdentity::Asset(asset.cache_key());
+                if let Some(&idx) = self.loaded_by_id.get(&id) {
+                    return idx;
+                }
                 if let Ok(bytes) = asset.read_all() {
-                    if let Ok(mut face) = lib.new_memory_face(Rc::new(bytes), 0) {
-                        let metrics = extract_vertical_metrics(&mut face);
-                        return LoadedFont::FreeType { face, metrics };
+                    if let Some(lib) = self.library.as_ref() {
+                        if let Ok(mut face) = lib.new_memory_face(Rc::new(bytes), 0) {
+                            let metrics = extract_vertical_metrics(&mut face);
+                            return self
+                                .insert_loaded_face(id, LoadedFont::FreeType { face, metrics });
+                        }
                     }
                 }
             }
@@ -265,14 +517,23 @@ impl FontEngine {
         // 2. Fallback to system TTF/OTF/TTC fonts on Linux (important for synthetic tempdir tests).
         for sys_path in system_font_candidates() {
             if sys_path.exists() {
-                if let Ok(mut face) = lib.new_face(&sys_path, 0) {
-                    let metrics = extract_vertical_metrics(&mut face);
-                    return LoadedFont::FreeType { face, metrics };
+                let id = FontIdentity::Loose(sys_path.clone());
+                if let Some(&idx) = self.loaded_by_id.get(&id) {
+                    return idx;
+                }
+                if let Some(lib) = self.library.as_ref() {
+                    if let Ok(mut face) = lib.new_face(&sys_path, 0) {
+                        let metrics = extract_vertical_metrics(&mut face);
+                        return self.insert_loaded_face(id, LoadedFont::FreeType { face, metrics });
+                    }
                 }
             }
         }
 
-        LoadedFont::Fallback
+        if let Some(&idx) = self.loaded_by_id.get(&FontIdentity::Fallback) {
+            return idx;
+        }
+        self.insert_loaded_face(FontIdentity::Fallback, LoadedFont::Fallback)
     }
 }
 
@@ -1002,6 +1263,7 @@ pub fn allocate_text_surface(width: i32, height: i32) -> Result<ImageSurface> {
 mod tests {
     use super::*;
     use crate::vfs::guest_bytes;
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
@@ -1567,6 +1829,132 @@ mod tests {
         let fb_glyph = engine.rasterize(&nova_24, jp_code);
         assert!(fb_glyph.width > 0 && fb_glyph.height > 0);
         assert!(fb_glyph.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        Ok(())
+    }
+
+    fn test_style(face: &[u8], size: i32) -> FontStyle {
+        FontStyle {
+            face: face.to_vec(),
+            size,
+            weight: 400,
+            fill_rgb: 0x00FF_FFFF,
+            outline_rgb: 0x0000_0000,
+            direction: 0,
+            italic: false,
+            underline: false,
+            strikeout: false,
+        }
+    }
+
+    #[test]
+    fn glyph_lru_evicts_least_recently_used_by_entry_count() -> Result<()> {
+        let dir = tempdir()?;
+        let vfs = Vfs::mount(dir.path())?;
+        let mut engine = FontEngine::with_cache_limits(vfs, 3, 1024 * 1024);
+        let style = test_style(b"default", 20);
+
+        // Fill cache: A (LRU), B, C (MRU).
+        let _ = engine.rasterize(&style, b'A' as u16);
+        let _ = engine.rasterize(&style, b'B' as u16);
+        let _ = engine.rasterize(&style, b'C' as u16);
+        let stats = engine.cache_stats();
+        assert_eq!(stats.cached_glyphs, 3);
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.evictions, 0);
+
+        // Promote A to MRU; now B is LRU.
+        let _ = engine.rasterize(&style, b'A' as u16);
+        assert_eq!(engine.cache_stats().hits, 1);
+
+        // Insert D -> must evict B, keeping A, C, D.
+        let _ = engine.rasterize(&style, b'D' as u16);
+        let stats = engine.cache_stats();
+        assert_eq!(stats.cached_glyphs, 3);
+        assert_eq!(stats.evictions, 1);
+        assert_eq!(stats.misses, 4);
+
+        // A and C must still be cache hits.
+        let _ = engine.rasterize(&style, b'A' as u16);
+        let _ = engine.rasterize(&style, b'C' as u16);
+        assert_eq!(engine.cache_stats().hits, 3);
+        assert_eq!(engine.cache_stats().misses, 4);
+
+        // B was evicted -> must be a miss (evicting D).
+        let _ = engine.rasterize(&style, b'B' as u16);
+        let stats = engine.cache_stats();
+        assert_eq!(stats.misses, 5);
+        assert_eq!(stats.evictions, 2);
+        assert_eq!(stats.cached_glyphs, 3);
+        assert!(engine.glyphs.slots.len() <= 3);
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_lru_enforces_byte_budget_and_skips_oversized_glyphs() -> Result<()> {
+        let dir = tempdir()?;
+        let vfs = Vfs::mount(dir.path())?;
+        let mut probe = FontEngine::new(Arc::clone(&vfs));
+        let small_style = test_style(b"default", 16);
+        let g_a = probe.rasterize(&small_style, b'A' as u16);
+        let g_b = probe.rasterize(&small_style, b'B' as u16);
+        let g_c = probe.rasterize(&small_style, b'C' as u16);
+        let two_budget = g_a.pixels.len() + g_b.pixels.len();
+        assert!(
+            two_budget > 0 && two_budget < g_a.pixels.len() + g_b.pixels.len() + g_c.pixels.len()
+        );
+
+        let mut engine = FontEngine::with_cache_limits(Arc::clone(&vfs), 128, two_budget);
+        let _ = engine.rasterize(&small_style, b'A' as u16);
+        let _ = engine.rasterize(&small_style, b'B' as u16);
+        assert_eq!(engine.cache_stats().cached_glyphs, 2);
+        assert_eq!(engine.cache_stats().cached_bytes, two_budget);
+
+        // Inserting C forces byte-budget eviction of A while keeping cached_bytes <= two_budget.
+        let _ = engine.rasterize(&small_style, b'C' as u16);
+        let stats = engine.cache_stats();
+        assert!(stats.cached_bytes <= two_budget);
+        assert!(stats.evictions >= 1);
+        let cached_before_big = stats.cached_glyphs;
+        let evictions_before_big = stats.evictions;
+
+        // An oversized glyph (> max_bytes) still rasterizes validly without evicting resident glyphs.
+        let huge_style = test_style(b"default", 128);
+        let huge = engine.rasterize(&huge_style, b'M' as u16);
+        assert!(huge.pixels.len() > two_budget);
+        assert_eq!(engine.cache_stats().cached_glyphs, cached_before_big);
+        assert_eq!(engine.cache_stats().evictions, evictions_before_big);
+
+        // Zero-entry limit disables caching cleanly.
+        let mut disabled = FontEngine::with_cache_limits(vfs, 0, 1024);
+        let _ = disabled.rasterize(&small_style, b'A' as u16);
+        let _ = disabled.rasterize(&small_style, b'A' as u16);
+        assert_eq!(disabled.cache_stats().cached_glyphs, 0);
+        assert_eq!(disabled.cache_stats().hits, 0);
+        assert_eq!(disabled.cache_stats().misses, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn face_aliases_deduplicate_loaded_faces_and_stay_bounded() -> Result<()> {
+        let dir = tempdir()?;
+        let vfs = Vfs::mount(dir.path())?;
+        let mut engine = FontEngine::new(vfs);
+
+        // Request > MAX_FACE_ALIASES distinct unknown face names; all fall back to the same
+        // single resolved font, sharing both the single LoadedFont and cached glyphs!
+        for i in 0..(MAX_FACE_ALIASES + 40) {
+            let name = format!("UnknownFaceAlias_{i}");
+            let style = test_style(name.as_bytes(), 20);
+            let _ = engine.rasterize(&style, b'Z' as u16);
+        }
+        let stats = engine.cache_stats();
+        assert_eq!(stats.loaded_faces, 1);
+        assert!(stats.face_aliases <= MAX_FACE_ALIASES);
+        // Only the very first alias should miss; all subsequent aliases share the same face_idx.
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.hits, (MAX_FACE_ALIASES + 39) as u64);
+        assert_eq!(stats.cached_glyphs, 1);
         Ok(())
     }
 }

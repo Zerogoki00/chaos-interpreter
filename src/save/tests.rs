@@ -70,3 +70,29 @@ fn restore_and_restart_reuse_font_engine_cache_and_config() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn restore_rejects_oversized_backlog_without_mutating_vm() -> Result<()> {
+    use crate::backlog::MAX_BACKLOG_CODE_UNITS;
+    use crate::script::{vm::Vm, ScriptContext};
+    use crate::vfs::Vfs;
+    use std::{fs, sync::Arc};
+    use tempfile::tempdir;
+
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("main.nss"),
+        b"\nchapter main { WaitKey(); }\n",
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    while vm.step()?.is_some() {}
+
+    let mut snap = vm.save_snapshot()?;
+    snap.backlog.code_units = vec![b'A' as u16; MAX_BACKLOG_CODE_UNITS + 1];
+    let err = vm.restore_snapshot(&snap).unwrap_err().to_string();
+    assert!(err.contains("code units"), "{err}");
+    assert!(vm.backlog.is_empty());
+    Ok(())
+}

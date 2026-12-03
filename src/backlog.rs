@@ -14,6 +14,10 @@ use crate::vfs::guest_char_width;
 pub const DEFAULT_WORD_IN_ROW: usize = 30;
 /// Maximum row width enforced by the native backlog initializer (`0x4022A3`).
 pub const MAX_WORD_IN_ROW: usize = 32;
+/// Native backlog buffer capacity: `0x800000` bytes = `4_194_304` 16-bit code units (`0x402010`, `0x403680`).
+pub const MAX_BACKLOG_CODE_UNITS: usize = 4 * 1024 * 1024;
+const CLEAR_RETAIN_CODE_UNITS_CAP: usize = 65_536;
+const CLEAR_RETAIN_ENTRIES_CAP: usize = 4_096;
 
 /// Decode a CP932 byte string into 16-bit native code units (matching `0x46D820` / `0x46D850`).
 pub(crate) fn decode_cp932_units(bytes: &[u8]) -> Vec<u16> {
@@ -54,6 +58,7 @@ pub struct Backlog {
     streaming_entry_open: bool,
     bad_start: Vec<u16>,
     bad_end: Vec<u16>,
+    max_code_units: usize,
 }
 
 impl Default for Backlog {
@@ -80,6 +85,7 @@ impl Backlog {
             streaming_entry_open: false,
             bad_start: Vec::new(),
             bad_end: Vec::new(),
+            max_code_units: MAX_BACKLOG_CODE_UNITS,
         }
     }
 
@@ -106,7 +112,9 @@ impl Backlog {
     /// Reset buffer, counters, and active display availability (`ClearBacklog`, native `0x4023C0`).
     pub fn clear(&mut self) {
         self.code_units.clear();
+        self.code_units.shrink_to(CLEAR_RETAIN_CODE_UNITS_CAP);
         self.entries.clear();
+        self.entries.shrink_to(CLEAR_RETAIN_ENTRIES_CAP);
         self.current_col = 0;
         self.rows = 0;
         self.lines = 0;
@@ -115,24 +123,39 @@ impl Backlog {
         self.streaming_entry_open = false;
     }
 
+    fn push_voice_header(&mut self, voice_path: &[u8], voice_class: &[u8]) -> bool {
+        let needed = 4usize
+            .saturating_add(voice_class.len())
+            .saturating_add(voice_path.len());
+        if self.code_units.len().saturating_add(needed) > self.max_code_units {
+            return false;
+        }
+        self.code_units.push(0x0010);
+        self.code_units.push(0x0011);
+        self.code_units
+            .extend(voice_class.iter().map(|&byte| u16::from(byte)));
+        self.code_units.push(0x0011);
+        self.code_units
+            .extend(voice_path.iter().map(|&byte| u16::from(byte)));
+        self.code_units.push(0x0010);
+        self.dirty = true;
+        true
+    }
+
     /// Append one `SetBacklog(text, voicePath, voiceClass)` entry (`0x40EA50` -> `0x403680`).
     pub fn push(&mut self, text: &[u8], voice_path: Option<&[u8]>, voice_class: Option<&[u8]>) {
         self.streaming_entry_open = false;
         let voice = voice_path.filter(|path| !path.is_empty() && !is_null_prefix(path));
+        let mut wrote_any = false;
         if let Some(path) = voice {
             let class = voice_class.unwrap_or_default();
-            self.code_units.push(0x0010);
-            self.code_units.push(0x0011);
-            self.code_units
-                .extend(class.iter().map(|&byte| u16::from(byte)));
-            self.code_units.push(0x0011);
-            self.code_units
-                .extend(path.iter().map(|&byte| u16::from(byte)));
-            self.code_units.push(0x0010);
-            self.dirty = true;
+            if self.push_voice_header(path, class) {
+                wrote_any = true;
+            }
         }
         if !text.is_empty() {
             let mut offset = 0;
+            let mut wrote_text = false;
             while offset < text.len() {
                 let len = guest_char_width(text, offset);
                 let unit = match text[offset..offset + len] {
@@ -140,12 +163,18 @@ impl Backlog {
                     [single] => u16::from(single),
                     _ => unreachable!(),
                 };
-                self.push_code_unit(unit);
+                if !self.push_code_unit(unit) {
+                    break;
+                }
+                wrote_text = true;
                 offset += len;
             }
-            self.push_code_unit(0x000A);
+            if wrote_text {
+                let _ = self.push_code_unit(0x000A);
+                wrote_any = true;
+            }
         }
-        if voice.is_some() || !text.is_empty() {
+        if wrote_any && self.entries.len() < self.max_code_units {
             self.entries.push(BacklogEntry {
                 text: text.to_vec(),
                 voice_path: voice.map(Vec::from),
@@ -159,31 +188,32 @@ impl Backlog {
         if voice_path.is_empty() || is_null_prefix(voice_path) {
             return;
         }
-        self.code_units.push(0x0010);
-        self.code_units.push(0x0011);
-        self.code_units
-            .extend(voice_class.iter().map(|&byte| u16::from(byte)));
-        self.code_units.push(0x0011);
-        self.code_units
-            .extend(voice_path.iter().map(|&byte| u16::from(byte)));
-        self.code_units.push(0x0010);
-        self.dirty = true;
-        self.entries.push(BacklogEntry {
-            text: Vec::new(),
-            voice_path: Some(voice_path.to_vec()),
-            voice_class: Some(voice_class.to_vec()),
-        });
-        self.streaming_entry_open = true;
+        if !self.push_voice_header(voice_path, voice_class) {
+            return;
+        }
+        if self.entries.len() < self.max_code_units {
+            self.entries.push(BacklogEntry {
+                text: Vec::new(),
+                voice_path: Some(voice_path.to_vec()),
+                voice_class: Some(voice_class.to_vec()),
+            });
+            self.streaming_entry_open = true;
+        }
     }
 
     /// Append one revealed CP932 glyph code unit (`0x46F440` -> `0x403680`).
     pub fn push_char(&mut self, unit: u16) {
-        self.push_code_unit(unit);
+        if !self.push_code_unit(unit) {
+            return;
+        }
         if unit == 0 || matches!(unit, 0x000A | 0x000D | 0x0009) {
             self.streaming_entry_open = false;
             return;
         }
         if !self.streaming_entry_open {
+            if self.entries.len() >= self.max_code_units {
+                return;
+            }
             self.entries.push(BacklogEntry {
                 text: Vec::new(),
                 voice_path: None,
@@ -204,7 +234,7 @@ impl Backlog {
 
     /// Append a dialogue line break (`0x000A`) and close the active streaming entry.
     pub fn push_newline(&mut self) {
-        self.push_code_unit(0x000A);
+        let _ = self.push_code_unit(0x000A);
         self.streaming_entry_open = false;
     }
 
@@ -237,14 +267,23 @@ impl Backlog {
             streaming_entry_open,
             bad_start: Vec::new(),
             bad_end: Vec::new(),
+            max_code_units: MAX_BACKLOG_CODE_UNITS,
         }
     }
 
     /// Append one 16-bit code unit following native `0x403680` kinsoku wrapping and newline coalescing.
-    fn push_code_unit(&mut self, unit: u16) {
+    fn push_code_unit(&mut self, unit: u16) -> bool {
         if unit == 0 {
             self.dirty = true;
-            return;
+            return true;
+        }
+        let max_delta = if matches!(unit, 0x000A | 0x000D | 0x0009) {
+            1
+        } else {
+            2
+        };
+        if self.code_units.len().saturating_add(max_delta) > self.max_code_units {
+            return false;
         }
         let mut to_push = unit;
         // Native `0x403736..0x403774`: line-start prohibited char (`bad_start`, `0x46D820`)
@@ -282,6 +321,7 @@ impl Backlog {
             }
         }
         self.dirty = true;
+        true
     }
 
     pub fn enabled(&self) -> bool {
@@ -455,5 +495,41 @@ mod tests {
                 0x000A,
             ]
         );
+    }
+
+    #[test]
+    fn enforces_code_unit_cap_and_shrinks_capacity_on_clear() {
+        let mut log = Backlog::with_word_in_row(30);
+        log.max_code_units = 32;
+
+        // Fill with voice headers + lines well past the 32-code-unit cap.
+        for _ in 0..20 {
+            log.push(b"hello", Some(b"v/01"), Some(b"tk"));
+        }
+        assert!(log.code_units.len() <= 32);
+        assert!(log.entries.len() <= 32);
+        // Voice framing must never leave an unterminated `0x0010` delimiter.
+        assert_eq!(
+            log.code_units.iter().filter(|&&u| u == 0x0010).count() % 2,
+            0
+        );
+
+        // Verify streaming push_voice + push_char also respects the cap.
+        for _ in 0..20 {
+            log.push_voice(b"v/02", b"tk");
+            log.push_char(b'A' as u16);
+        }
+        assert!(log.code_units.len() <= 32);
+        assert!(log.entries.len() <= 32);
+
+        // Verify clear() shrinks oversized buffers back down.
+        let mut big = Backlog::new();
+        big.code_units.reserve(250_000);
+        big.entries.reserve(20_000);
+        assert!(big.code_units.capacity() >= 250_000);
+        assert!(big.entries.capacity() >= 20_000);
+        big.clear();
+        assert!(big.code_units.capacity() <= CLEAR_RETAIN_CODE_UNITS_CAP);
+        assert!(big.entries.capacity() <= CLEAR_RETAIN_ENTRIES_CAP);
     }
 }

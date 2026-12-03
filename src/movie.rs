@@ -147,6 +147,19 @@ impl MovieDecoder {
         self.known_end_ms().or(self.reader.probed_duration_ms)
     }
 
+    /// For a looping stream whose exact EOF `end` has been observed, return `(loop_index, wrapped_ms)`
+    /// computed directly in the video stream's rational `time_base` so audio wrap re-syncs never
+    /// accumulate rounding drift relative to video loops.
+    pub(crate) fn loop_position(&self, elapsed_ms: u64) -> Option<(u64, u64)> {
+        let end = self.end.filter(|&e| e > 0)?;
+        let Rational(num, den) = self.reader.time_base;
+        let elapsed = u128::from(elapsed_ms) * den as u128 / (num as u128 * 1000);
+        let loop_idx = u64::try_from(elapsed / u128::from(end)).unwrap_or(u64::MAX);
+        let target_tb = elapsed % u128::from(end);
+        let wrapped_ms = u64::try_from(target_tb * num as u128 * 1000 / den as u128).unwrap_or(0);
+        Some((loop_idx, wrapped_ms))
+    }
+
     /// Seek to `ms` only when strictly within the stream's duration, returning `Ok(true)` if the
     /// seek took effect or `Ok(false)` if `ms >= duration_ms` (leaving the displayed picture
     /// pixel-identical, even on containers without header duration).

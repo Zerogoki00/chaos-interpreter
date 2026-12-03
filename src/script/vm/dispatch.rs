@@ -498,62 +498,56 @@ impl Vm {
             return Ok(action);
         }
 
-        let (chapter, target) =
-            {
-                let ctx_state = self.active_ctx();
-                let has_scene = ctx_state.scene.is_some();
-                let process = &ctx_state.processes[ctx_state.running];
-                let active = process.stack.last().unwrap();
-                let chapter = active.chapter;
-                let mut matched_busy = false;
-                let found =
-                    self.sources
-                        .chapter_slots(chapter)
-                        .into_iter()
-                        .find_map(|slot| {
-                            self.sources.files[slot].frames.iter().enumerate().find_map(
-                                |(frame, f)| {
-                                    if f.kind != Kind::Function || f.name != name {
-                                        return None;
-                                    }
-                                    let id = FrameId { slot, frame };
-                                    if ctx_state
-                                        .processes
-                                        .iter()
-                                        .any(|p| p.busy(chapter, id, f.end))
-                                    {
-                                        matched_busy = true;
-                                        return None;
-                                    }
-                                    Some(id)
-                                },
-                            )
-                        });
-                match found {
-                    Some(target) => (chapter, target),
-                    None if has_scene => {
-                        // Native `sub_405120` -> `sub_4107B0` + `sub_45C410:0x45C605`:
-                        // - If the function exists but is busy, advance `pc` to `(` so the parenthesized
-                        //   argument expression is evaluated on the next step.
-                        // - If unknown (e.g. `ch10_215_ＡＡルートグッドエンド()` -> suffix
-                        //   `215_ＡＡルートグッドエンド()`, or typos `Wai`/`Wati`/`CraeteBG`),
-                        //   advance `pc` by one character just like `0x45C605`.
-                        let next_pc = if matched_busy {
-                            open
-                        } else {
-                            (pc + width(s, pc).max(1)).min(s.len())
-                        };
-                        let ctx_mut = self.active_ctx_mut();
-                        ctx_mut.processes[ctx_mut.running]
-                            .stack
-                            .last_mut()
-                            .unwrap()
-                            .pc = next_pc;
-                        return Ok(Action::Skip);
+        let (chapter, target) = {
+            let ctx_state = self.active_ctx();
+            let has_scene = ctx_state.scene.is_some();
+            let process = &ctx_state.processes[ctx_state.running];
+            let active = process.stack.last().unwrap();
+            let chapter = active.chapter;
+            let mut matched_busy = false;
+            let found = self.sources.iter_chapter_slots(chapter).find_map(|slot| {
+                let file = &self.sources.files[slot];
+                let indices = file.functions_by_name.get(name)?;
+                for &frame in indices {
+                    let f = &file.frames[frame];
+                    let id = FrameId { slot, frame };
+                    if ctx_state
+                        .processes
+                        .iter()
+                        .any(|p| p.busy(chapter, id, f.end))
+                    {
+                        matched_busy = true;
+                        continue;
                     }
-                    None => bail!("unresolved or busy function {:?}", display_bytes(name)),
+                    return Some(id);
                 }
-            };
+                None
+            });
+            match found {
+                Some(target) => (chapter, target),
+                None if has_scene => {
+                    // Native `sub_405120` -> `sub_4107B0` + `sub_45C410:0x45C605`:
+                    // - If the function exists but is busy, advance `pc` to `(` so the parenthesized
+                    //   argument expression is evaluated on the next step.
+                    // - If unknown (e.g. `ch10_215_ＡＡルートグッドエンド()` -> suffix
+                    //   `215_ＡＡルートグッドエンド()`, or typos `Wai`/`Wati`/`CraeteBG`),
+                    //   advance `pc` by one character just like `0x45C605`.
+                    let next_pc = if matched_busy {
+                        open
+                    } else {
+                        (pc + width(s, pc).max(1)).min(s.len())
+                    };
+                    let ctx_mut = self.active_ctx_mut();
+                    ctx_mut.processes[ctx_mut.running]
+                        .stack
+                        .last_mut()
+                        .unwrap()
+                        .pc = next_pc;
+                    return Ok(Action::Skip);
+                }
+                None => bail!("unresolved or busy function {:?}", display_bytes(name)),
+            }
+        };
 
         let (mut args, end) = arguments(s, open)?;
         let resume = end + usize::from(s.get(end) == Some(&b';'));

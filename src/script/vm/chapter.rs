@@ -1,6 +1,8 @@
+use super::read_text::script_basename;
 use super::{Action, Activation, FrameId, Kind, ScriptContext, ScriptFile, Vm};
 use crate::scene::SceneScope;
 use crate::script::source::{space, spaces, width};
+use crate::script::ScriptFileCache;
 use crate::vfs::{normalize_guest_path, AssetKey, Vfs};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
@@ -25,6 +27,12 @@ impl Chapter {
 pub(crate) struct Sources {
     pub files: Vec<Arc<ScriptFile>>,
     roots: HashMap<AssetKey, Range<usize>>,
+    /// Deduplicated `Arc<ScriptFile>` cache shared across chapters and overlays so repeated
+    /// `#include "nss/function*.nss"` imports share one immutable parsed/indexed allocation.
+    file_cache: ScriptFileCache,
+    /// First loaded slot index per script basename (`ModuleFileName`) for O(1) read-text and
+    /// inline-worker file lookup.
+    by_basename: HashMap<Vec<u8>, usize>,
     /// Additional file slots attached to a chapter instance by file-qualified `call_scene` / `shift_scene`.
     extra_slots: HashMap<u64, Vec<usize>>,
     initial_root_path: Vec<u8>,
@@ -40,10 +48,18 @@ impl Sources {
             first: 0,
             end: slots.end,
         };
+        let mut by_basename = HashMap::with_capacity(root.files.len());
+        for (slot, file) in root.files.iter().enumerate() {
+            by_basename
+                .entry(script_basename(&file.path).to_vec())
+                .or_insert(slot);
+        }
         (
             Self {
                 files: root.files.clone(),
                 roots: HashMap::new(),
+                file_cache: ScriptFileCache::new(),
+                by_basename,
                 extra_slots: HashMap::new(),
                 initial_root_path: normalize_guest_path(&root.files[0].path),
                 initial_slots: slots,
@@ -55,22 +71,55 @@ impl Sources {
 
     pub fn with_vfs(root: &ScriptContext, vfs: &Vfs) -> (Self, Chapter) {
         let (mut sources, chapter) = Self::new(root);
-        if let Ok(Some(asset)) = vfs.find(&root.files[0].path) {
-            sources
-                .roots
-                .insert(asset.cache_key(), sources.initial_slots.clone());
+        for (idx, file) in root.files.iter().enumerate() {
+            if let Ok(Some(asset)) = vfs.find(&file.path) {
+                let key = asset.cache_key();
+                if idx == 0 {
+                    sources
+                        .roots
+                        .insert(key.clone(), sources.initial_slots.clone());
+                }
+                sources
+                    .file_cache
+                    .entry((key, idx == 0))
+                    .or_insert_with(|| Arc::clone(file));
+            }
         }
         (sources, chapter)
+    }
+
+    fn extend_files(&mut self, loaded: Vec<Arc<ScriptFile>>) -> Range<usize> {
+        let start = self.files.len();
+        for (offset, file) in loaded.iter().enumerate() {
+            let base = script_basename(&file.path);
+            if !self.by_basename.contains_key(base) {
+                self.by_basename.insert(base.to_vec(), start + offset);
+            }
+        }
+        self.files.extend(loaded);
+        start..self.files.len()
+    }
+
+    /// O(1) lookup of the first loaded slot whose script basename equals `basename`.
+    pub(crate) fn first_slot_by_basename(&self, basename: &[u8]) -> Option<usize> {
+        self.by_basename.get(basename).copied()
+    }
+
+    /// Allocation-free iterator over all file slots visible within `chapter`, starting with its
+    /// base root/include slots and followed by any extra slots loaded via `call_scene`/`shift_scene`.
+    pub(crate) fn iter_chapter_slots(&self, chapter: Chapter) -> impl Iterator<Item = usize> + '_ {
+        let extra = self
+            .extra_slots
+            .get(&chapter.instance)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        chapter.slots().chain(extra.iter().copied())
     }
 
     /// All file slots visible within `chapter`, starting with its base root/include slots and
     /// followed by any extra slots loaded via file-qualified `call_scene` / `shift_scene`.
     pub(crate) fn chapter_slots(&self, chapter: Chapter) -> Vec<usize> {
-        let mut out: Vec<usize> = chapter.slots().collect();
-        if let Some(extra) = self.extra_slots.get(&chapter.instance) {
-            out.extend_from_slice(extra);
-        }
-        out
+        self.iter_chapter_slots(chapter).collect()
     }
 
     /// Convert an absolute `slot` index into a chapter-relative slot offset (covering base + extra slots).
@@ -126,12 +175,12 @@ impl Sources {
                 };
                 (slots.clone(), entry)
             } else {
-                let files = ScriptContext::read_files(vfs, path, asset)?;
+                let files =
+                    ScriptContext::read_files_cached(vfs, path, asset, &mut self.file_cache)?;
                 let Some(entry) = ScriptContext::entry(&files, name) else {
                     return Ok(None);
                 };
-                let slots = self.files.len()..self.files.len() + files.len();
-                self.files.extend(files);
+                let slots = self.extend_files(files);
                 self.roots.insert(key, slots.clone());
                 (slots, entry)
             }
@@ -186,9 +235,8 @@ impl Sources {
         let range = if let Some(existing) = self.roots.get(&key) {
             existing.clone()
         } else {
-            let files = ScriptContext::read_files(vfs, path, asset)?;
-            let range = self.files.len()..self.files.len() + files.len();
-            self.files.extend(files);
+            let files = ScriptContext::read_files_cached(vfs, path, asset, &mut self.file_cache)?;
+            let range = self.extend_files(files);
             self.roots.insert(key, range.clone());
             range
         };
@@ -219,9 +267,9 @@ impl Sources {
                 if let Some(slots) = self.roots.get(&key) {
                     return Ok(slots.clone());
                 }
-                let files = ScriptContext::read_files(vfs, path, asset)?;
-                let slots = self.files.len()..self.files.len() + files.len();
-                self.files.extend(files);
+                let files =
+                    ScriptContext::read_files_cached(vfs, path, asset, &mut self.file_cache)?;
+                let slots = self.extend_files(files);
                 self.roots.insert(key, slots.clone());
                 return Ok(slots);
             }
@@ -237,8 +285,29 @@ impl Sources {
         }
     }
 
+    pub(crate) fn cached_root_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    pub(crate) fn extra_slot_chapter_count(&self) -> usize {
+        self.extra_slots.len()
+    }
+
+    /// Count unique `Arc<ScriptFile>` allocations and their deduplicated raw byte footprint.
+    pub(crate) fn unique_file_stats(&self) -> (usize, usize) {
+        let mut seen = std::collections::HashSet::with_capacity(self.files.len());
+        let mut total_bytes = 0usize;
+        for f in &self.files {
+            let ptr = Arc::as_ptr(f) as usize;
+            if seen.insert(ptr) {
+                total_bytes += f.bytes.len();
+            }
+        }
+        (seen.len(), total_bytes)
+    }
+
     pub fn process_frame(&self, chapter: Chapter, name: &[u8]) -> Option<FrameId> {
-        self.chapter_slots(chapter).into_iter().find_map(|slot| {
+        self.iter_chapter_slots(chapter).find_map(|slot| {
             let frame = self.files[slot]
                 .frames
                 .iter()
@@ -294,16 +363,13 @@ impl Vm {
         let destination = match keyword {
             b"call_chapter" => {
                 if path.starts_with(b"@") {
-                    self.sources
-                        .chapter_slots(local)
-                        .into_iter()
-                        .find_map(|slot| {
-                            let frame = self.sources.files[slot]
-                                .frames
-                                .iter()
-                                .position(|f| f.kind == Kind::Chapter && f.name == label)?;
-                            Some((FrameId { slot, frame }, local))
-                        })
+                    self.sources.iter_chapter_slots(local).find_map(|slot| {
+                        let frame = self.sources.files[slot]
+                            .frames
+                            .iter()
+                            .position(|f| f.kind == Kind::Chapter && f.name == label)?;
+                        Some((FrameId { slot, frame }, local))
+                    })
                 } else if path.is_empty() {
                     None
                 } else {

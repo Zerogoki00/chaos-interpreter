@@ -4,7 +4,9 @@ use anyhow::{ensure, Result};
 use ash::vk;
 use std::{collections::HashMap, ptr};
 
-pub(super) const DEFAULT_POOL_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Default persistent GPU surface pool budget (64 MiB — >5x the heaviest 86-layer scene and >3x
+/// an active multi-chapter + overlay working set, bounding integrated-GPU RAM across Load cycles).
+pub(super) const DEFAULT_POOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const INITIAL_POOL_BYTES: u64 = 4 * 1024 * 1024;
 const MIN_POOL_WORDS: u32 = 4;
 
@@ -315,6 +317,10 @@ impl SurfacePool {
         self.buffer.size
     }
 
+    pub(super) fn max_bytes(&self) -> u64 {
+        u64::from(self.allocator.max_words) * 4
+    }
+
     pub(super) fn begin_frame(&mut self) -> (u64, bool) {
         self.frame_counter += 1;
         (self.frame_counter, self.allocator.has_resident_entries())
@@ -336,6 +342,12 @@ impl SurfacePool {
 
     pub(super) fn reset_resident_state(&mut self) {
         self.allocator.reset_to_capacity(self.gpu_capacity_words);
+    }
+
+    /// Release all resident surface entries and transient staging memory (e.g. on `Reset()`).
+    pub(super) fn clear_caches(&mut self) {
+        self.reset_resident_state();
+        self.staging = None;
     }
 
     pub(super) fn upload_stats(&self) -> UploadStats {
@@ -554,5 +566,47 @@ mod tests {
             None
         );
         assert_invariants(&alloc);
+    }
+
+    #[test]
+    fn reset_to_capacity_reclaims_dead_surfaces_without_growing_pool() {
+        let mut alloc = SurfaceAllocator::new(16, 64);
+        // Simulate 20 Reset() cycles creating fresh SurfaceIds each session.
+        for cycle in 0u64..20 {
+            let id_a = SurfaceId(cycle * 2 + 1);
+            let id_b = SurfaceId(cycle * 2 + 2);
+            let frame = cycle + 1;
+            assert_eq!(
+                alloc.acquire(
+                    SurfaceKey {
+                        id: id_a,
+                        revision: 1
+                    },
+                    4,
+                    2,
+                    frame
+                ),
+                Some(AcquireResult::Upload { word_offset: 0 })
+            );
+            assert_eq!(
+                alloc.acquire(
+                    SurfaceKey {
+                        id: id_b,
+                        revision: 1
+                    },
+                    4,
+                    2,
+                    frame
+                ),
+                Some(AcquireResult::Upload { word_offset: 8 })
+            );
+            assert_eq!(alloc.capacity_words, 16);
+            assert_invariants(&alloc);
+            alloc.reset_to_capacity(alloc.capacity_words);
+            assert!(!alloc.has_resident_entries());
+            assert_eq!(alloc.resident_words, 0);
+            assert_invariants(&alloc);
+        }
+        assert_eq!(alloc.surface_evictions, 0);
     }
 }

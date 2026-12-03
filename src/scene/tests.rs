@@ -1540,3 +1540,156 @@ fn gallery_progress_flag_handles_backslashes_and_cp932_trail_bytes() {
     expected.extend_from_slice(b"test");
     assert_eq!(gallery_progress_flag(&path), Some(expected));
 }
+
+#[test]
+fn looping_movie_resyncs_audio_on_each_video_wrap() -> Result<()> {
+    #[derive(Default)]
+    struct MovieAudioSpy {
+        loops: Vec<(SoundId, bool)>,
+        seeks: Vec<(SoundId, u64)>,
+        playbacks: Vec<(SoundId, Playback)>,
+        active: std::collections::HashSet<SoundId>,
+    }
+
+    impl AudioBackend for MovieAudioSpy {
+        fn create_movie_audio(&mut self, id: SoundId, _path: &std::path::Path) -> Result<bool> {
+            self.active.insert(id);
+            Ok(true)
+        }
+        fn remove(&mut self, id: SoundId) {
+            self.active.remove(&id);
+        }
+        fn set_loop(&mut self, id: SoundId, looping: bool) {
+            self.loops.push((id, looping));
+        }
+        fn seek_ms(&mut self, id: SoundId, ms: u64) {
+            self.seeks.push((id, ms));
+        }
+        fn set_playback(&mut self, id: SoundId, state: Playback) {
+            self.playbacks.push((id, state));
+        }
+        fn track_count(&self) -> usize {
+            self.active.len()
+        }
+    }
+
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("clip.nut"),
+        include_bytes!("../../fixtures/movie_timestamps.nut"),
+    )?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut audio = MovieAudioSpy::default();
+
+    // Create a looping 200 ms movie.
+    command_in(
+        &mut s,
+        SceneScope::ROOT,
+        b"CreateMovie",
+        &[b"mv", b"1", b"0", b"0", b"true", b"false", b"clip.nut"],
+        &mut audio,
+    )?;
+    let sid = s.movie(b"mv").unwrap().sound_id();
+    assert_eq!(audio.track_count(), 1);
+    // Audio backend loop flag must be false so video loop wraps act as master sync clock.
+    assert_eq!(audio.loops, vec![(sid, false)]);
+    assert_eq!(audio.seeks, Vec::new());
+
+    // Step in 32 ms ticks across 4 full loops (0..=960 ms).
+    for step in 1..=30 {
+        s.advance_to_with(step * 32, &mut audio)?;
+    }
+    // 960 / 200 = 4 wraps (at t=224, 416, 608, 800 ms, quantized to the clip's time_base).
+    assert_eq!(
+        audio.seeks,
+        vec![(sid, 23), (sid, 15), (sid, 7), (sid, 0)],
+        "looping movie must re-sync audio to exact wrapped video position on every loop"
+    );
+    assert_eq!(
+        audio.playbacks.len(),
+        5, // initial Play + 4 loop-wrap Play restarts
+        "each loop wrap must restart playback in case shorter audio reached EOF"
+    );
+
+    // Deleting the movie cleans up its audio track cleanly.
+    s.execute_command_in(SceneScope::ROOT, b"Delete", &[b"mv".to_vec()], &mut audio)?;
+    assert_eq!(audio.track_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn sync_all_audio_removes_eof_restored_text_voice_without_leaking() -> Result<()> {
+    #[derive(Default)]
+    struct VoiceRestoreAudio {
+        tracks: std::collections::HashSet<SoundId>,
+        duration: u64,
+    }
+
+    impl AudioBackend for VoiceRestoreAudio {
+        fn create(&mut self, id: SoundId, _source: &SoundSource) -> Result<()> {
+            self.tracks.insert(id);
+            Ok(())
+        }
+        fn remove(&mut self, id: SoundId) {
+            self.tracks.remove(&id);
+        }
+        fn duration_ms(&self, id: SoundId) -> u64 {
+            if self.tracks.contains(&id) {
+                self.duration
+            } else {
+                0
+            }
+        }
+        fn track_count(&self) -> usize {
+            self.tracks.len()
+        }
+    }
+
+    let dir = tempdir()?;
+    fs::write(dir.path().join("voice.ogg"), b"OggS")?;
+    let mut s = Scene::new(Vfs::mount(dir.path())?);
+    let mut dummy = NullAudio;
+    // Create a Text object with an active voice pointing at `voice.ogg`, then simulate
+    // snapshot restore where saved voice cursor >= audio duration.
+    s.create_text(
+        SceneScope::ROOT,
+        b"tb",
+        b"10",
+        b"0",
+        b"0",
+        b"400",
+        b"100",
+        b"hi",
+        &|_| None,
+        &mut dummy,
+    )?;
+    for obj in s.objects.values_mut() {
+        if let Object::Text(text) = obj {
+            text.active_voice = Some(super::text::TextVoice {
+                name: b"v".to_vec(),
+                class: b"c".to_vec(),
+                src: b"voice".to_vec(),
+                should_play: true,
+            });
+            text.restored_voice_playing = true;
+            text.restored_voice_pos_ms = 5_000;
+        }
+    }
+
+    let mut audio = VoiceRestoreAudio {
+        tracks: std::collections::HashSet::new(),
+        duration: 1_500,
+    };
+    s.sync_all_audio(0, &mut audio)?;
+    assert_eq!(
+        audio.track_count(),
+        0,
+        "at-EOF restored text voice must remove the Phase-1 created track rather than leaking it"
+    );
+    for obj in s.objects.values() {
+        if let Object::Text(text) = obj {
+            assert!(!text.voice_audio_active);
+        }
+    }
+    Ok(())
+}

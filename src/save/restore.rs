@@ -2,7 +2,7 @@ use super::codec::validate_finite_vars;
 use super::scene::restore_scene;
 use super::schema::*;
 use super::SCHEMA_VERSION;
-use crate::backlog::{Backlog, BacklogEntry, MAX_WORD_IN_ROW};
+use crate::backlog::{Backlog, BacklogEntry, MAX_BACKLOG_CODE_UNITS, MAX_WORD_IN_ROW};
 use crate::font::FontEngine;
 use crate::scene::{ActionMask, Object, ObjectId};
 use crate::script::vm::{
@@ -77,6 +77,16 @@ impl Snapshot {
             "invalid snapshot backlog counters (rows={}, lines={})",
             self.backlog.rows,
             self.backlog.lines
+        );
+        ensure!(
+            self.backlog.code_units.len() <= MAX_BACKLOG_CODE_UNITS,
+            "snapshot backlog exceeds {MAX_BACKLOG_CODE_UNITS} code units ({})",
+            self.backlog.code_units.len()
+        );
+        ensure!(
+            self.backlog.entries.len() <= MAX_BACKLOG_CODE_UNITS,
+            "snapshot backlog exceeds {MAX_BACKLOG_CODE_UNITS} entries ({})",
+            self.backlog.entries.len()
         );
         if let Some(saved_scene) = &self.scene {
             ensure!(

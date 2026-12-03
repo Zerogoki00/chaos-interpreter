@@ -136,6 +136,10 @@ pub trait AudioBackend {
     fn tracks_playback(&self) -> bool {
         false
     }
+    /// Number of currently allocated tracks in the backend (0 for stateless backends).
+    fn track_count(&self) -> usize {
+        0
+    }
 }
 
 #[derive(Default)]

@@ -1629,3 +1629,82 @@ fn offscreen_and_clipped_spans_do_not_wrap_or_panic() -> Result<()> {
     assert_eq!(pixel(&frame, 10, 4), 0xff102030);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan 1.1 compute device"]
+fn vulkan_clear_caches_releases_surfaces_and_cube_faces() -> Result<()> {
+    use nss_emulator::render::{CubeFace, CubeSpec};
+    let mut gpu = Vulkan::new()?;
+    let px = vec![0x7fu8; 256 * 256 * 4];
+    let face = |id: SurfaceId| CubeFace {
+        pixels: &px,
+        size: 256,
+        stride: 256 * 4,
+        key: Some(SurfaceKey { id, revision: 1 }),
+    };
+    let s1 = SurfaceId::next();
+    let cube_ids = [
+        SurfaceId::next(),
+        SurfaceId::next(),
+        SurfaceId::next(),
+        SurfaceId::next(),
+        SurfaceId::next(),
+        SurfaceId::next(),
+    ];
+    let layers = [
+        layer(
+            Surface::Bgra {
+                pixels: &px,
+                width: 256,
+                height: 256,
+                stride: 256 * 4,
+                key: Some(SurfaceKey {
+                    id: s1,
+                    revision: 1,
+                }),
+            },
+            rect(0, 0, 256, 256),
+        ),
+        layer(
+            Surface::Cube(CubeSpec {
+                faces: cube_ids.map(face),
+                pos: [0; 3],
+                rot_deg: [5.0, 15.0, 0.0],
+                scale: [1000; 3],
+                fov_deg: 60,
+            }),
+            rect(0, 0, FRAME_WIDTH, FRAME_HEIGHT),
+        ),
+    ];
+    gpu.compose(0xff000000, &layers)?;
+    assert_eq!(gpu.upload_stats().resident_surfaces, 1);
+    if gpu.has_graphics_cube_pass() {
+        assert_eq!(gpu.cube_cached_faces(), 6);
+    }
+
+    let cap_before = gpu.surface_pool_capacity_bytes();
+    gpu.clear_caches();
+    assert_eq!(gpu.upload_stats().resident_surfaces, 0);
+    assert_eq!(gpu.upload_stats().resident_bytes, 0);
+    assert_eq!(gpu.cube_cached_faces(), 0);
+
+    // Next session composes fresh SurfaceIds reusing the existing pool without growing.
+    let s2 = SurfaceId::next();
+    let fresh = [layer(
+        Surface::Bgra {
+            pixels: &px,
+            width: 256,
+            height: 256,
+            stride: 256 * 4,
+            key: Some(SurfaceKey {
+                id: s2,
+                revision: 1,
+            }),
+        },
+        rect(0, 0, 256, 256),
+    )];
+    assert_gpu_matches_cpu(&mut gpu, 0xff000000, &fresh, "post clear_caches")?;
+    assert_eq!(gpu.upload_stats().resident_surfaces, 1);
+    assert_eq!(gpu.surface_pool_capacity_bytes(), cap_before);
+    Ok(())
+}

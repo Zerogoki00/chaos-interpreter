@@ -654,7 +654,10 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bo
                 }
                 return Ok(());
             }
-            FrameStatus::Reset => continue,
+            FrameStatus::Reset => {
+                gpu.clear_caches();
+                continue;
+            }
             FrameStatus::Present => {}
         }
         let layers = session

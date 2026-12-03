@@ -939,7 +939,13 @@ impl CubePass {
         self.cached_faces.clear();
     }
 
-    #[cfg(test)]
+    /// Drop cached cube face images and transient staging/vertex buffers (e.g. on `Reset()`).
+    pub(super) fn clear_caches(&mut self) {
+        self.cached_faces.clear();
+        self.staging = None;
+        self.vertices = None;
+    }
+
     pub(super) fn cached_face_count(&self) -> usize {
         self.cached_faces.len()
     }
