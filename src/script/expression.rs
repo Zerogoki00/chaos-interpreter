@@ -296,16 +296,39 @@ pub(super) fn evaluate_statement(
     vars: &mut Variables,
     ctx: &dyn EvalContext,
 ) -> Result<EvaluatedStatement> {
+    // Native `sub_42D1F0` (`0x42D25B`): expression statements shorter than 3 bytes starting with
+    // `(`, `+`, `-`, `$`, `#` (such as `()` after an unresolved zero-arg call like
+    // `ch02_047_インターミッション０７();`) return immediately without evaluating.
+    if bytes.starts_with(b"(") && bytes.len() < 3 {
+        return Ok((None, Vec::new()));
+    }
     let (name, op) = split_token(bytes);
     let mut parser = Parser::new(bytes, vars, ctx);
     let assigned_target =
         if variable(name) && name.len() > 1 && op.starts_with(b"=") && !op.starts_with(b"==") {
             parser.rest = &op[1..];
-            let value = parser.logical()?;
+            let value = if parser.rest.is_empty() {
+                // Native `sub_42D2B0` (`0x42D4A6` -> `0x42D65E` -> `0x42D491`): an assignment
+                // with empty RHS (e.g., `ch08_156_妄想トリガー３５■.nss:28174` `{#TIPS_ＡＡ =\ntrue;}`
+                // split at `\n` by `sub_45DD40`) evaluates RHS to `0.0` / `""`, keeping string
+                // type only when the target is already a string.
+                match parser.get(name) {
+                    Some(Value::Text(_)) => Value::Text(Vec::new()),
+                    _ => Value::Number(0.0),
+                }
+            } else {
+                parser.logical()?
+            };
             parser.writes.push((name, value));
             Some(name)
         } else {
             parser.logical()?;
+            // Native `sub_42E890` (`0x42E8D2`): when an unresolved multi-arg call like
+            // `CraeteBG(100, 500, ...)` reaches `(...)`, hitting `,` stops evaluating inside
+            // parentheses and leaves the trailing arguments unparsed without error.
+            if bytes.starts_with(b"(") && parser.rest.starts_with(b",") {
+                parser.rest = b"";
+            }
             parser.writes.last().map(|(key, _)| *key)
         };
     let system_writes = parser.finish()?;
@@ -655,6 +678,12 @@ impl<'s, 'v, 'c> Parser<'s, 'v, 'c> {
         }
         if self.eat(b"(") {
             let value = self.logical()?;
+            if self.rest.starts_with(b",") {
+                // Native `0x42E8D2`: encountering `,` inside `(...)` returns early leaving `,`
+                // for the caller instead of failing (e.g., fallback `(100, 500, ...)` after
+                // an unresolved function typo such as `CraeteBG`).
+                return Ok(value);
+            }
             ensure!(self.eat(b")"), "unclosed expression parenthesis");
             return Ok(value);
         }

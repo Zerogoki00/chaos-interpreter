@@ -1560,3 +1560,72 @@ fn vulkan_cube_pass_eviction_stress_and_compute_only_fallback() -> Result<()> {
     )?;
     Ok(())
 }
+
+#[test]
+fn offscreen_and_clipped_spans_do_not_wrap_or_panic() -> Result<()> {
+    use nss_emulator::render::{ScanSpan, SpanSource};
+
+    let bgra = vec![
+        // 4x2 solid opaque red pixels (BGRA: 0, 0, 255, 255 -> 0xffff0000)
+        0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        255, 0, 0, 255, 255, 0, 0, 255, 255,
+    ];
+    let make_span = |x_left: i16, x_right: i16| ScanSpan {
+        x_left,
+        x_right,
+        u0: 0,
+        v0: 0,
+        du_dx: 0,
+        dv_dx: 0,
+    };
+    let spans = vec![
+        // Row 0: completely offscreen-left (previously cast negative x_right to u32 -> OOB panic!)
+        make_span(-20, -5),
+        // Row 1: straddling left screen edge x=0 (must draw x in 0..4)
+        make_span(-6, 4),
+        // Row 2: completely offscreen-right
+        make_span(810, 830),
+        // Row 3: straddling right screen edge x=800 (must draw x in 796..800)
+        make_span(796, 812),
+        // Row 4: positive span completely left of clip rect x=10..20 (sl=10 >= sr=5)
+        make_span(1, 5),
+    ];
+    let mut sp_layer = layer(
+        Surface::Spans {
+            source: SpanSource::Bgra {
+                pixels: &bgra,
+                width: 4,
+                height: 2,
+                stride: 16,
+                key: None,
+            },
+            spans: &spans,
+            min_y: 0,
+        },
+        rect(0, 0, FRAME_WIDTH, 5),
+    );
+    sp_layer.opacity = 255;
+
+    let mut frame = vec![0u8; FRAME_BYTES];
+    compose_cpu(0xff102030, &[sp_layer], &mut frame)?;
+    // Row 0: untouched clear color
+    assert_eq!(pixel(&frame, 0, 0), 0xff102030);
+    // Row 1: clipped to [0, 4) -> red on 0..4, clear on 4
+    assert_eq!(pixel(&frame, 0, 1), 0xffff0000);
+    assert_eq!(pixel(&frame, 3, 1), 0xffff0000);
+    assert_eq!(pixel(&frame, 4, 1), 0xff102030);
+    // Row 2: untouched clear color
+    assert_eq!(pixel(&frame, 799, 2), 0xff102030);
+    // Row 3: clipped to [796, 800) -> clear on 795, red on 796..800
+    assert_eq!(pixel(&frame, 795, 3), 0xff102030);
+    assert_eq!(pixel(&frame, 796, 3), 0xffff0000);
+    assert_eq!(pixel(&frame, 799, 3), 0xffff0000);
+
+    // Also test non-zero clip.left where span.x_right < clip.left (Row 4).
+    let mut clipped = sp_layer;
+    clipped.clip = Some(rect(10, 0, 20, 5));
+    compose_cpu(0xff102030, &[clipped], &mut frame)?;
+    assert_eq!(pixel(&frame, 2, 4), 0xff102030);
+    assert_eq!(pixel(&frame, 10, 4), 0xff102030);
+    Ok(())
+}

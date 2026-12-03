@@ -363,11 +363,14 @@ impl Vm {
                 if has_scene && !token.is_empty() && token.iter().all(u8::is_ascii_digit) {
                     let raw = parse_duration(token);
                     let mult = self.play_speed_multiplier();
-                    let ms = if (mult - 1.0).abs() < f64::EPSILON || raw == 0 {
+                    let mut ms = if (mult - 1.0).abs() < f64::EPSILON || raw == 0 {
                         raw
                     } else {
                         ((raw as f64) / mult).floor() as u64
                     };
+                    if raw > 0 && self.active_ctx().running > 0 {
+                        ms = ms.max(1);
+                    }
                     self.apply_outcome(CommandOutcome::Wait(WaitKind::Time { ms }), resume)?;
                 } else {
                     let ctx_state = self.active_ctx_mut();
@@ -421,7 +424,19 @@ impl Vm {
                 top.pc = close.map_or(end, |c| c + 1);
                 Ok(Action::Branch(false))
             }
-            _ if s.get(next) == Some(&b'(') => self.call(id, frame, name, s, next),
+            _ if s.get(next) == Some(&b'(') => self.call(id, frame, name, pc, s, next),
+            _ if self.active_ctx().scene.is_some() => {
+                // Native `sub_45C410` (`0x45C605`) advances past unrecognized tokens instead of
+                // aborting (e.g., stray `>` in `ch01_006_妄想トリガー１■.nss` at byte 47330).
+                let step = width(s, pc).max(1);
+                let ctx_state = self.active_ctx_mut();
+                ctx_state.processes[ctx_state.running]
+                    .stack
+                    .last_mut()
+                    .unwrap()
+                    .pc = (pc + step).min(s.len());
+                Ok(Action::Skip)
+            }
             _ => bail!("unsupported NSS statement {:?}", display_bytes(name)),
         }
     }
@@ -431,6 +446,7 @@ impl Vm {
         caller: FrameId,
         source: &Frame,
         name: &[u8],
+        pc: usize,
         s: &[u8],
         open: usize,
     ) -> Result<Action> {
@@ -476,31 +492,58 @@ impl Vm {
         let (chapter, target) =
             {
                 let ctx_state = self.active_ctx();
+                let has_scene = ctx_state.scene.is_some();
                 let process = &ctx_state.processes[ctx_state.running];
                 let active = process.stack.last().unwrap();
                 let chapter = active.chapter;
-                let target =
+                let mut matched_busy = false;
+                let found =
                     self.sources
                         .chapter_slots(chapter)
                         .into_iter()
                         .find_map(|slot| {
                             self.sources.files[slot].frames.iter().enumerate().find_map(
                                 |(frame, f)| {
+                                    if f.kind != Kind::Function || f.name != name {
+                                        return None;
+                                    }
                                     let id = FrameId { slot, frame };
-                                    (f.kind == Kind::Function
-                                        && f.name == name
-                                        && !ctx_state
-                                            .processes
-                                            .iter()
-                                            .any(|p| p.busy(chapter, id, f.end)))
-                                    .then_some(id)
+                                    if ctx_state
+                                        .processes
+                                        .iter()
+                                        .any(|p| p.busy(chapter, id, f.end))
+                                    {
+                                        matched_busy = true;
+                                        return None;
+                                    }
+                                    Some(id)
                                 },
                             )
-                        })
-                        .with_context(|| {
-                            format!("unresolved or busy function {:?}", display_bytes(name))
-                        })?;
-                (chapter, target)
+                        });
+                match found {
+                    Some(target) => (chapter, target),
+                    None if has_scene => {
+                        // Native `sub_405120` -> `sub_4107B0` + `sub_45C410:0x45C605`:
+                        // - If the function exists but is busy, advance `pc` to `(` so the parenthesized
+                        //   argument expression is evaluated on the next step.
+                        // - If unknown (e.g. `ch10_215_ＡＡルートグッドエンド()` -> suffix
+                        //   `215_ＡＡルートグッドエンド()`, or typos `Wai`/`Wati`/`CraeteBG`),
+                        //   advance `pc` by one character just like `0x45C605`.
+                        let next_pc = if matched_busy {
+                            open
+                        } else {
+                            (pc + width(s, pc).max(1)).min(s.len())
+                        };
+                        let ctx_mut = self.active_ctx_mut();
+                        ctx_mut.processes[ctx_mut.running]
+                            .stack
+                            .last_mut()
+                            .unwrap()
+                            .pc = next_pc;
+                        return Ok(Action::Skip);
+                    }
+                    None => bail!("unresolved or busy function {:?}", display_bytes(name)),
+                }
             };
 
         let callee_formals = self.sources.files[target.slot].frames[target.frame]
@@ -567,7 +610,10 @@ impl Vm {
 }
 
 pub(super) fn statement(s: &[u8], start: usize) -> (Vec<u8>, usize) {
-    let end = unquoted(s, start, b";{\n");
+    // Stop at unquoted `;`, `{`, `}`, or `\n` so braced single-statement expressions without a
+    // trailing semicolon (such as `boot_第十章.nss:103..120` `{$TrueEndCount+=1}`) terminate
+    // cleanly before `}` without swallowing the block terminator.
+    let end = unquoted(s, start, b";{}\n");
     let mut bytes = Vec::new();
     let mut quoted = false;
     let mut backslash = false;

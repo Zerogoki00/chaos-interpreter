@@ -823,11 +823,13 @@ fn composite_spans_draw(
         if span.is_empty() {
             continue;
         }
-        let span_left = (i32::from(span.x_left)).max(draw.left as i32) as u32;
-        let span_right = (i32::from(span.x_right)).min(draw.right as i32) as u32;
-        if span_left >= span_right {
+        let sl = i32::from(span.x_left).max(draw.left as i32);
+        let sr = i32::from(span.x_right).min(draw.right as i32);
+        if sl >= sr {
             continue;
         }
+        let span_left = sl as u32;
+        let span_right = sr as u32;
         let row_smooth = wants_smooth
             && matches!(source, SpanSource::Bgra { .. })
             && !(span.dv_dx == 0 && span.du_dx == 0x1_0000);

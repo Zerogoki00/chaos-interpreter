@@ -466,24 +466,23 @@ impl Vm {
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetVolume => {
-                let Action::SetVolume {
+                if let Action::SetVolume {
                     target,
                     duration_ms,
                     volume,
                     ease,
                 } = action
-                else {
-                    unreachable!()
-                };
-                let (scene, host) = self.active_scene_and_host_mut();
-                scene.unwrap().set_volume(
-                    scope,
-                    target,
-                    *duration_ms,
-                    *volume,
-                    ease.as_deref(),
-                    host.audio_mut(),
-                );
+                {
+                    let (scene, host) = self.active_scene_and_host_mut();
+                    scene.unwrap().set_volume(
+                        scope,
+                        target,
+                        *duration_ms,
+                        *volume,
+                        ease.as_deref(),
+                        host.audio_mut(),
+                    );
+                }
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetPan => {
@@ -542,22 +541,21 @@ impl Vm {
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetLoopPoint => {
-                let Action::SetLoopPoint {
+                if let Action::SetLoopPoint {
                     target,
                     start_ms,
                     end_ms,
                 } = action
-                else {
-                    unreachable!()
-                };
-                let (scene, host) = self.active_scene_and_host_mut();
-                scene.unwrap().set_loop_point(
-                    scope,
-                    target,
-                    *start_ms,
-                    *end_ms,
-                    host.audio_mut(),
-                )?;
+                {
+                    let (scene, host) = self.active_scene_and_host_mut();
+                    scene.unwrap().set_loop_point(
+                        scope,
+                        target,
+                        *start_ms,
+                        *end_ms,
+                        host.audio_mut(),
+                    )?;
+                }
                 Ok(CommandOutcome::Continue)
             }
             CommandId::ClearScore => {
@@ -635,11 +633,17 @@ impl Vm {
             CommandId::Wait => {
                 let raw = parse_duration(bound.get_or_empty(0));
                 let mult = self.play_speed_multiplier();
-                let ms = if (mult - 1.0).abs() < f64::EPSILON || raw == 0 {
+                let mut ms = if (mult - 1.0).abs() < f64::EPSILON || raw == 0 {
                     raw
                 } else {
                     ((raw as f64) / mult).floor() as u64
                 };
+                // Background workers (`Lip1`, `Eye1`, etc.) run in `while(1)` loops on separate
+                // OS threads in Windows; under cooperative scheduling a positive `Wait` truncated
+                // to `0 ms` (e.g., `Wait(20)` under 32x skip) would busy-spin forever at `now`.
+                if raw > 0 && self.active_ctx().running > 0 {
+                    ms = ms.max(1);
+                }
                 Ok(CommandOutcome::Wait(WaitKind::Time { ms }))
             }
             CommandId::WaitKey => {

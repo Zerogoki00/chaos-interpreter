@@ -5404,3 +5404,193 @@ chapter main {
     assert!(vm.cursor_auto_hide_allowed());
     Ok(())
 }
+
+#[test]
+fn native_script_quirks_missing_include_fallback_empty_rhs_and_braced_assign() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("present.nss"),
+        br#"
+function 215_GoodEnd() {
+    $good_end = 42;
+}
+function ReEntrant($x) {
+    if ($first == 0) {
+        $first = 1;
+        ReEntrant($busy_arg += 7);
+    }
+}
+"#,
+    )?;
+    fs::write(
+        dir.path().join("main.nss"),
+        br#"
+#include "missing_intermission.nss"
+#include "present.nss"
+chapter main {
+    // 1. Stray unrecognized token (`>` in ch01_006:47330)
+    >
+    $after_stray = 1;
+
+    // 2. Suffix function call (`ch10_215_...()` -> `215_...()`), zero-arg missing call,
+    //    typo calls (`Wai(100)`, `CraeteBG(100, 500, "x")`), and busy re-entrant call.
+    ch10_215_GoodEnd();
+    MissingZeroArg();
+    Wai(100);
+    CraeteBG(100, 500, "x");
+    ReEntrant(0);
+
+    // 3. Empty RHS assignment split at newline (`ch08_156:28174` `{#TIPS = \ntrue;}`).
+    #empty_num =
+    true;
+    $empty_str = "keep_type";
+    $empty_str =
+    $after_empty = 9;
+
+    // 4. Semicolon-less braced single statements (boot ch10 lines 103..120).
+    $a = 1;
+    $b = 0;
+    $c = 1;
+    $count = 0;
+    if($a == 1){$count+=1}
+    if($b == 1){$count+=1}
+    if($c == 1){$count+=1}
+}
+"#,
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    for _ in 0..500 {
+        if vm.step()?.is_none() {
+            break;
+        }
+    }
+    assert!(vm.position().is_none(), "VM stalled at {:?}", vm.position());
+    assert_eq!(vm.variables.get(b"$after_stray"), Some(&Value::Number(1.0)));
+    assert_eq!(vm.variables.get(b"$good_end"), Some(&Value::Number(42.0)));
+    assert_eq!(vm.variables.get(b"$busy_arg"), Some(&Value::Number(7.0)));
+    assert_eq!(vm.variables.get(b"#empty_num"), Some(&Value::Number(0.0)));
+    assert_eq!(
+        vm.variables.get(b"$empty_str"),
+        Some(&Value::Text(Vec::new()))
+    );
+    assert_eq!(vm.variables.get(b"$after_empty"), Some(&Value::Number(9.0)));
+    assert_eq!(vm.variables.get(b"$count"), Some(&Value::Number(2.0)));
+
+    // Inspection mode (`Vm::new`, no scene) still reports strict errors on unknown statements/calls.
+    let strict_ctx = context(b"\nchapter main {\n    >\n}\n")?;
+    let mut strict_vm = Vm::new(&strict_ctx);
+    assert!(strict_vm.step().is_err());
+    Ok(())
+}
+
+#[test]
+fn set_volume_and_set_loop_point_skip_non_digit_args_per_0x412060() -> Result<()> {
+    use nss_emulator::host::HeadlessHost;
+
+    let dir = tempdir()?;
+    let frames = vec![[3_000i16, -3_000i16]; 44_100]; // 1000 ms stereo
+    fs::write(dir.path().join("bgm.wav"), synth_wav_16(44_100, 2, &frames))?;
+    fs::write(
+        dir.path().join("main.nss"),
+        br#"
+chapter main {
+    CreateSound("bgm", BGM, "bgm");
+    SetVolume("bgm", 0, 800, null);
+    SetLoopPoint("bgm", 100, 400);
+    // Translation typo arguments (`ch08_166:1011` `200&`, `0&`) must be silently skipped.
+    SetVolume("bgm", 200&, 0&, false);
+    SetLoopPoint("bgm", 10&, 300);
+    SetLoopPoint("bgm", 50, 300&);
+    // Valid arg 2 with atoi-parsed arg 3 still applies (native `0x40ED30`).
+    SetVolume("bgm", 0, 650&, null);
+}
+"#,
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    while vm.step()?.is_some() {}
+    assert!(vm.position().is_none(), "VM stalled at {:?}", vm.position());
+    let bgm = vm.scene().unwrap().sounds().get(b"bgm").unwrap();
+    assert_eq!(bgm.volume, 650);
+    assert_eq!(bgm.loop_points_ms, Some((100, 400)));
+    Ok(())
+}
+
+#[test]
+fn worker_positive_wait_under_skip_yields_without_starving_foreground() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("main.nss"),
+        br#"
+chapter main {
+    $SYSTEM_skip_absolute = true;
+    $SYSTEM_skip = true;
+    CreateProcess("lip", 150, 0, 0, "LipWorker");
+    CreateProcess("lower", 150, 0, 0, "LowerWorker");
+    Request("lip", Start);
+    Request("lower", Start);
+    // Foreground Wait(10) still truncates to 0 ms under 32x skip.
+    $t0 = MilliTime();
+    Wait(10);
+    $t1 = MilliTime();
+    // Foreground Wait(128) advances 4 ms under 32x skip while workers advance cooperatively.
+    Wait(128);
+    $t2 = MilliTime();
+    Delete("lip");
+    Delete("lower");
+}
+function LipWorker() {
+    while (1) {
+        $lip_ticks += 1;
+        Wait(20);
+    }
+}
+function LowerWorker() {
+    while (1) {
+        $lower_ticks += 1;
+        wait 20;
+    }
+}
+"#,
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+    let mut steps = 0usize;
+    while steps < 2_000 {
+        if vm.step()?.is_some() {
+            steps += 1;
+            continue;
+        }
+        let Some(d) = vm.next_deadline() else { break };
+        vm.advance_to(d)?;
+    }
+    assert!(vm.position().is_none(), "VM stalled at {:?}", vm.position());
+    assert!(
+        steps < 500,
+        "workers must not busy-loop under skip (steps={steps})"
+    );
+    assert_eq!(vm.variables.get(b"$t0"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$t1"), Some(&Value::Number(0.0)));
+    assert_eq!(vm.variables.get(b"$t2"), Some(&Value::Number(4.0)));
+    let lip = match vm.variables.get(b"$lip_ticks") {
+        Some(Value::Number(n)) => *n as i32,
+        other => panic!("expected numeric $lip_ticks, got {other:?}"),
+    };
+    let lower = match vm.variables.get(b"$lower_ticks") {
+        Some(Value::Number(n)) => *n as i32,
+        other => panic!("expected numeric $lower_ticks, got {other:?}"),
+    };
+    assert!(
+        (1..=6).contains(&lip),
+        "expected bounded lip ticks, got {lip}"
+    );
+    assert!(
+        (1..=6).contains(&lower),
+        "expected bounded lower ticks, got {lower}"
+    );
+    Ok(())
+}

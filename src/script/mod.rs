@@ -137,9 +137,16 @@ impl ScriptContext {
             frames,
         }));
         for include in includes {
-            vfs.resolve(&include)
-                .and_then(|asset| Self::load_slot(vfs, &include, asset, files))
-                .with_context(|| format!("included from {}", display_bytes(path)))?;
+            // Native `sub_45DF90` (`0x45E0B2`) ignores `-1` from `sub_45BDE0` when an included
+            // file is absent (e.g., `nss/boot_第二章.nss` includes the missing
+            // `nss/ch02_047_インターミッション０７.nss`).
+            if let Some(asset) = vfs
+                .find(&include)
+                .with_context(|| format!("included from {}", display_bytes(path)))?
+            {
+                Self::load_slot(vfs, &include, asset, files)
+                    .with_context(|| format!("included from {}", display_bytes(path)))?;
+            }
         }
         Ok(())
     }

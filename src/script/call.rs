@@ -658,19 +658,17 @@ impl BoundArgs {
             .with_context(|| format!("missing {} argument {}", display_bytes(command), index + 1))
     }
 
-    pub(super) fn integer(&self, command: &[u8], index: usize) -> Result<i32> {
-        let value = self.required(command, index)?;
-        std::str::from_utf8(value)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .with_context(|| {
-                format!(
-                    "{} argument {} requires an absolute integer, got {:?}",
-                    display_bytes(command),
-                    index + 1,
-                    display_bytes(value)
-                )
-            })
+    /// Native `sub_412060` (`0x412060`): true iff non-empty and every byte is ASCII `'0'..='9'`, `'+'`, or `'-'`.
+    pub(super) fn native_digits_int(&self, index: usize) -> Option<i32> {
+        let value = self.get(index)?;
+        if value.is_empty()
+            || !value
+                .iter()
+                .all(|&b| b.is_ascii_digit() || b == b'+' || b == b'-')
+        {
+            return None;
+        }
+        Some(crate::scene::decimal(value))
     }
 
     pub(super) fn to_vec_bytes(&self) -> Vec<Vec<u8>> {
@@ -871,21 +869,49 @@ pub(super) fn build_action(spec: &CommandSpec, args: &BoundArgs) -> Result<Actio
             target: args.get_or_empty(0).to_vec(),
             verb: args.get_or_empty(1).to_vec(),
         },
-        CommandId::SetVolume => Action::SetVolume {
-            target: args.required(name, 0)?.to_vec(),
-            duration_ms: args.integer(name, 1)?,
-            volume: args.integer(name, 2)?,
-            ease: args.get(3).map(Vec::from),
-        },
+        CommandId::SetVolume => {
+            // Native `0x40ED30`: validates arg 2 via `0x412060` (`native_digits_int`) and silently
+            // skips the command if invalid (e.g. `"200&"` in `ch08_166_妄想トリガー３８■.nss:1011`),
+            // then parses arg 3 via `atoi` (`decimal`).
+            if let (Some(target), Some(duration_ms), Some(raw_vol)) =
+                (args.get(0), args.native_digits_int(1), args.get(2))
+            {
+                Action::SetVolume {
+                    target: target.to_vec(),
+                    duration_ms,
+                    volume: crate::scene::decimal(raw_vol),
+                    ease: args.get(3).map(Vec::from),
+                }
+            } else {
+                Action::Command {
+                    name: name.to_vec(),
+                    args: args.to_vec_bytes(),
+                }
+            }
+        }
         CommandId::SetAlias => Action::SetAlias {
             target: args.get_or_empty(0).to_vec(),
             alias: args.get_or_empty(1).to_vec(),
         },
-        CommandId::SetLoopPoint => Action::SetLoopPoint {
-            target: args.required(name, 0)?.to_vec(),
-            start_ms: args.integer(name, 1)?,
-            end_ms: args.integer(name, 2)?,
-        },
+        CommandId::SetLoopPoint => {
+            // Native `0x40F070`: validates args 2 and 3 via `0x412060` and silently skips if invalid.
+            if let (Some(target), Some(start_ms), Some(end_ms)) = (
+                args.get(0),
+                args.native_digits_int(1),
+                args.native_digits_int(2),
+            ) {
+                Action::SetLoopPoint {
+                    target: target.to_vec(),
+                    start_ms,
+                    end_ms,
+                }
+            } else {
+                Action::Command {
+                    name: name.to_vec(),
+                    args: args.to_vec_bytes(),
+                }
+            }
+        }
         _ => Action::Command {
             name: name.to_vec(),
             args: args.to_vec_bytes(),
