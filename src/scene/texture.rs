@@ -67,6 +67,23 @@ pub(crate) struct LoadedImage {
 }
 
 impl Scene {
+    fn borrowed_loaded_image(image: &LoadedImage) -> LoadedImage {
+        if image.filter.is_empty() {
+            image.clone()
+        } else {
+            // Native `0x442634` / `0x442704`: derived textures/masks copy-on-write from the
+            // named image's current (already-filtered) surface without inheriting its backup.
+            // Store `TextureSource::Screen` so `Snapshot` persists the filtered base pixels
+            // inline rather than reloading the unfiltered underlying asset.
+            LoadedImage {
+                source: TextureSource::Screen,
+                source_path: None,
+                surface: Rc::clone(&image.surface),
+                filter: SurfaceFilter::default(),
+            }
+        }
+    }
+
     pub(super) fn named_image(&self, scope: SceneScope<'_>, source: &[u8]) -> Option<LoadedImage> {
         // Native 0x43A180 resolves @alias globally and qualifies non-@ names with the
         // calling frame's scene/process prefix inside the current manager.
@@ -76,13 +93,13 @@ impl Scene {
                 .id_at(scope.manager, &target)
                 .and_then(|id| self.objects.get(&id))
             {
-                Some(Object::Image { image, .. }) => Some(image.clone()),
+                Some(Object::Image { image, .. }) => Some(Self::borrowed_loaded_image(image)),
                 _ => None,
             };
         }
         self.objects.values().find_map(|obj| match obj {
             Object::Image { node, image } if self.matches(node, &target, Some(scope.manager)) => {
-                Some(image.clone())
+                Some(Self::borrowed_loaded_image(image))
             }
             _ => None,
         })

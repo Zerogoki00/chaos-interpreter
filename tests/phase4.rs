@@ -1879,3 +1879,694 @@ fn snapshot_preserves_stacked_in_place_filters_and_rejects_excessive_ops() -> Re
     );
     Ok(())
 }
+
+/// Write a minimal valid uncompressed 24-bit BGR (`BI_RGB`) RIFF AVI container so tests can
+/// exercise `SetShade` pixel-level 3×3 box blur on a `>= 3×3` multi-frame `Object::Movie`.
+fn write_raw_bgr24_avi(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    frames_rgba: &[Vec<u8>],
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let row_stride = ((width * 3) + 3) & !3;
+    let frame_bytes = row_stride * height;
+    let frame_count = frames_rgba.len() as u32;
+
+    let mut avih = Vec::with_capacity(56);
+    avih.extend_from_slice(&(1_000_000u32 / fps).to_le_bytes()); // dwMicroSecPerFrame
+    avih.extend_from_slice(&(frame_bytes * fps).to_le_bytes()); // dwMaxBytesPerSec
+    avih.extend_from_slice(&0u32.to_le_bytes()); // dwPaddingGranularity
+    avih.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
+    avih.extend_from_slice(&frame_count.to_le_bytes()); // dwTotalFrames
+    avih.extend_from_slice(&0u32.to_le_bytes()); // dwInitialFrames
+    avih.extend_from_slice(&1u32.to_le_bytes()); // dwStreams
+    avih.extend_from_slice(&frame_bytes.to_le_bytes()); // dwSuggestedBufferSize
+    avih.extend_from_slice(&width.to_le_bytes()); // dwWidth
+    avih.extend_from_slice(&height.to_le_bytes()); // dwHeight
+    avih.extend_from_slice(&[0u8; 16]); // dwReserved[4]
+
+    let mut strh = Vec::with_capacity(56);
+    strh.extend_from_slice(b"vids"); // fccType
+    strh.extend_from_slice(b"DIB "); // fccHandler
+    strh.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
+    strh.extend_from_slice(&0u16.to_le_bytes()); // wPriority
+    strh.extend_from_slice(&0u16.to_le_bytes()); // wLanguage
+    strh.extend_from_slice(&0u32.to_le_bytes()); // dwInitialFrames
+    strh.extend_from_slice(&1u32.to_le_bytes()); // dwScale
+    strh.extend_from_slice(&fps.to_le_bytes()); // dwRate
+    strh.extend_from_slice(&0u32.to_le_bytes()); // dwStart
+    strh.extend_from_slice(&frame_count.to_le_bytes()); // dwLength
+    strh.extend_from_slice(&frame_bytes.to_le_bytes()); // dwSuggestedBufferSize
+    strh.extend_from_slice(&0u32.to_le_bytes()); // dwQuality
+    strh.extend_from_slice(&frame_bytes.to_le_bytes()); // dwSampleSize
+    strh.extend_from_slice(&0i16.to_le_bytes());
+    strh.extend_from_slice(&0i16.to_le_bytes());
+    strh.extend_from_slice(&(width as i16).to_le_bytes());
+    strh.extend_from_slice(&(height as i16).to_le_bytes());
+
+    let mut strf = Vec::with_capacity(40);
+    strf.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    strf.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    strf.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (bottom-up)
+    strf.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    strf.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
+    strf.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    strf.extend_from_slice(&frame_bytes.to_le_bytes()); // biSizeImage
+    strf.extend_from_slice(&[0u8; 16]); // pels/clr
+
+    let chunk = |fourcc: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len() + (body.len() & 1));
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    };
+    let list = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut inner = Vec::with_capacity(4 + body.len());
+        inner.extend_from_slice(kind);
+        inner.extend_from_slice(body);
+        chunk(b"LIST", &inner)
+    };
+
+    let mut strl_body = Vec::new();
+    strl_body.extend_from_slice(&chunk(b"strh", &strh));
+    strl_body.extend_from_slice(&chunk(b"strf", &strf));
+    let mut hdrl_body = Vec::new();
+    hdrl_body.extend_from_slice(&chunk(b"avih", &avih));
+    hdrl_body.extend_from_slice(&list(b"strl", &strl_body));
+
+    let mut movi_body = Vec::new();
+    for rgba in frames_rgba {
+        let mut bgr = vec![0u8; frame_bytes as usize];
+        for y in 0..height {
+            let src_y = height - 1 - y; // bottom-up DIB
+            let dst_row = (y * row_stride) as usize;
+            for x in 0..width {
+                let s = ((src_y * width + x) * 4) as usize;
+                let d = dst_row + (x * 3) as usize;
+                bgr[d] = rgba[s + 2];
+                bgr[d + 1] = rgba[s + 1];
+                bgr[d + 2] = rgba[s];
+            }
+        }
+        movi_body.extend_from_slice(&chunk(b"00db", &bgr));
+    }
+
+    let mut avi_body = Vec::new();
+    avi_body.extend_from_slice(b"AVI ");
+    avi_body.extend_from_slice(&list(b"hdrl", &hdrl_body));
+    avi_body.extend_from_slice(&list(b"movi", &movi_body));
+    let file_bytes = chunk(b"RIFF", &avi_body);
+    std::fs::write(path, file_bytes)?;
+    Ok(())
+}
+
+#[test]
+fn movie_set_shade_pixel_blur_snapshot_and_frame_reset_on_8x8_avi() -> Result<()> {
+    let tmp = tempdir()?;
+    // 3 distinct 8x8 frames at 25 fps (PTS 0ms, 40ms, 80ms; duration 120ms) with high contrast so
+    // `SetShade` visibly blurs interior and border pixels.
+    let mut f0 = vec![0u8; 8 * 8 * 4];
+    let mut f1 = vec![0u8; 8 * 8 * 4];
+    let mut f2 = vec![0u8; 8 * 8 * 4];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let off = (y * 8 + x) * 4;
+            let checker = (x + y) % 2 == 0;
+            f0[off..off + 4].copy_from_slice(&if checker {
+                [240, 20, 40, 255]
+            } else {
+                [20, 220, 240, 255]
+            });
+            f1[off..off + 4].copy_from_slice(&if x < 4 {
+                [30, 240, 60, 255]
+            } else {
+                [220, 50, 200, 255]
+            });
+            f2[off..off + 4].copy_from_slice(&if y < 4 {
+                [250, 210, 10, 255]
+            } else {
+                [10, 40, 230, 255]
+            });
+        }
+    }
+    write_raw_bgr24_avi(
+        &tmp.path().join("dx/blur.avi"),
+        8,
+        8,
+        25,
+        &[f0.clone(), f1, f2],
+    )?;
+    // Reference PNG identical to frame 0 so we verify exact pixel parity between `Movie` and `Texture`.
+    write_png(&tmp.path().join("cg/f0.png"), 8, 8, &f0)?;
+
+    std::fs::write(
+        tmp.path().join("boot.nss"),
+        b"\r\nchapter main {\r\n\
+            CreateColor(\"bg\", 0, 0, 0, 800, 600, #081018);\r\n\
+            CreateTexture(\"ref_shade\", 10, 40, 0, \"cg/f0.png\");\r\n\
+            SetShade(\"ref_shade\", LIGHT);\r\n\
+            CreateTexture(\"ref_stack\", 10, 80, 0, \"cg/f0.png\");\r\n\
+            SetTone(\"ref_stack\", Sepia);\r\n\
+            SetShade(\"ref_stack\", LIGHT);\r\n\
+            SetTone(\"ref_stack\", NegaPosi);\r\n\
+            CreateTexture(\"ref_unblurred\", 10, 120, 0, \"cg/f0.png\");\r\n\
+            SetTone(\"ref_unblurred\", Sepia);\r\n\
+            SetTone(\"ref_unblurred\", NegaPosi);\r\n\
+            \r\n\
+            CreateMovie(\"mv\", 10, 0, 0, false, false, \"dx/blur.avi\");\r\n\
+            Request(\"mv\", Pause);\r\n\
+            $raw_f0 = 1;\r\n\
+            \r\n\
+            SetShade(\"mv\", LIGHT);\r\n\
+            $shade_only_f0 = 1;\r\n\
+            SetShade(\"mv\", NONSHADE);\r\n\
+            \r\n\
+            SetTone(\"mv\", Sepia);\r\n\
+            SetShade(\"mv\", LIGHT);\r\n\
+            SetTone(\"mv\", NegaPosi);\r\n\
+            $stacked_f0 = 1;\r\n\
+            \r\n\
+            SetTone(\"mv\", NULL);\r\n\
+            $after_tone_null = 1;\r\n\
+            SetShade(\"mv\", NONSHADE);\r\n\
+            $after_all_null = 1;\r\n\
+            \r\n\
+            // Tone on frame 0, advance to frame 1 (PTS 40ms): filter resets; SetShade blurs frame 1,\r\n\
+            // then NONSHADE restores exact frame 1 (never resurrecting frame 0 or stale NegaPosi).\r\n\
+            SetTone(\"mv\", NegaPosi);\r\n\
+            Request(\"mv\", Resume);\r\n\
+            Wait(48);\r\n\
+            Request(\"mv\", Pause);\r\n\
+            $at_f1 = 1;\r\n\
+            SetShade(\"mv\", LIGHT);\r\n\
+            $f1_blurred = 1;\r\n\
+            SetShade(\"mv\", NONSHADE);\r\n\
+            $f1_restored = 1;\r\n\
+            \r\n\
+            // Tone on frame 1, SetStream seek to frame 2 (80ms): filter resets; SetShade blurs frame 2.\r\n\
+            SetTone(\"mv\", Sepia);\r\n\
+            SetStream(\"mv\", 80);\r\n\
+            $at_f2 = 1;\r\n\
+            SetShade(\"mv\", LIGHT);\r\n\
+            $f2_blurred = 1;\r\n\
+            SetShade(\"mv\", NONSHADE);\r\n\
+            $done = 1;\r\n\
+        }\r\n",
+    )?;
+
+    let vfs = Vfs::mount(tmp.path())?;
+    let ctx = ScriptContext::load(&vfs, b"boot.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+
+    run_until_var(&mut vm, b"$raw_f0", 1.0)?;
+    let (frame0_px, ref_shade_px, ref_stack_px, ref_unblurred_px) = {
+        let s = vm.scene().unwrap();
+        let mv = s.movie(b"mv").unwrap();
+        assert_eq!((mv.surface().width, mv.surface().height), (8, 8));
+        (
+            mv.surface().pixels.clone(),
+            s.texture(b"ref_shade").unwrap().surface.pixels.clone(),
+            s.texture(b"ref_stack").unwrap().surface.pixels.clone(),
+            s.texture(b"ref_unblurred").unwrap().surface.pixels.clone(),
+        )
+    };
+    assert_ne!(
+        ref_shade_px, frame0_px,
+        "8x8 checkerboard must visibly change under SetShade(LIGHT)"
+    );
+    assert_ne!(ref_stack_px, ref_unblurred_px);
+
+    // 1. Standalone SetShade(LIGHT) visibly blurs paused Movie frame 0 and matches Texture bit-for-bit.
+    run_until_var(&mut vm, b"$shade_only_f0", 1.0)?;
+    {
+        let mv = vm.scene().unwrap().movie(b"mv").unwrap();
+        assert_eq!(mv.shade(), Some(ShadeLevel::Light));
+        assert_ne!(
+            mv.surface().pixels,
+            frame0_px,
+            "SetShade(LIGHT) must visibly blur 8x8 Movie pixels"
+        );
+        assert_eq!(mv.surface().pixels, ref_shade_px);
+    }
+
+    // 2. Stacked Sepia + LIGHT + NegaPosi on Movie round-trips bit-for-bit across Snapshot.
+    run_until_var(&mut vm, b"$stacked_f0", 1.0)?;
+    {
+        let mv = vm.scene().unwrap().movie(b"mv").unwrap();
+        assert_eq!(mv.surface().pixels, ref_stack_px);
+        assert_ne!(mv.surface().pixels, ref_unblurred_px);
+    }
+    let mut frame_before = vec![0u8; FRAME_BYTES];
+    compose_cpu(0xff000000, &vm.scene().unwrap().layers(), &mut frame_before)?;
+    let snap = vm.save_snapshot()?;
+    let decoded = Snapshot::from_json_bytes(&snap.to_json_bytes()?)?;
+
+    let vfs_r = Vfs::mount(tmp.path())?;
+    let mut vm_r = Vm::with_vfs(&ctx, vfs_r);
+    vm_r.restore_snapshot(&decoded)?;
+    {
+        let mv = vm_r.scene().unwrap().movie(b"mv").unwrap();
+        assert_eq!(mv.tone(), Some(ToneKind::NegaPosi));
+        assert_eq!(mv.shade(), Some(ShadeLevel::Light));
+        assert_eq!(mv.surface().pixels, ref_stack_px);
+    }
+    let mut frame_after = vec![0u8; FRAME_BYTES];
+    compose_cpu(
+        0xff000000,
+        &vm_r.scene().unwrap().layers(),
+        &mut frame_after,
+    )?;
+    assert_eq!(frame_before, frame_after);
+
+    // 3. SetTone(NULL) after restore leaves visibly blurred Movie pixels (matching ref_shade_px)
+    //    and survives a second Snapshot!
+    run_until_var(&mut vm_r, b"$after_tone_null", 1.0)?;
+    {
+        let mv = vm_r.scene().unwrap().movie(b"mv").unwrap();
+        assert_eq!(mv.tone(), None);
+        assert_eq!(mv.shade(), Some(ShadeLevel::Light));
+        assert_ne!(mv.surface().pixels, frame0_px);
+        assert_eq!(mv.surface().pixels, ref_shade_px);
+
+        let snap_blur = vm_r.save_snapshot()?;
+        let dec_blur = Snapshot::from_json_bytes(&snap_blur.to_json_bytes()?)?;
+        let vfs_b = Vfs::mount(tmp.path())?;
+        let mut vm_b = Vm::with_vfs(&ctx, vfs_b);
+        vm_b.restore_snapshot(&dec_blur)?;
+        assert_eq!(
+            vm_b.scene().unwrap().movie(b"mv").unwrap().surface().pixels,
+            ref_shade_px
+        );
+    }
+
+    // 4. SetShade(NONSHADE) restores exact unfiltered frame 0.
+    run_until_var(&mut vm_r, b"$after_all_null", 1.0)?;
+    assert_eq!(
+        vm_r.scene().unwrap().movie(b"mv").unwrap().surface().pixels,
+        frame0_px
+    );
+
+    // 5. Frame advance resets filter; SetShade visibly blurs frame 1; NONSHADE keeps frame 1.
+    run_until_var(&mut vm_r, b"$at_f1", 1.0)?;
+    let frame1_px = {
+        let mv = vm_r.scene().unwrap().movie(b"mv").unwrap();
+        assert_eq!(mv.frame_pts_us(), 40_000);
+        assert_eq!(mv.tone(), None);
+        assert_eq!(mv.shade(), None);
+        assert_ne!(mv.surface().pixels, frame0_px);
+        mv.surface().pixels.clone()
+    };
+    run_until_var(&mut vm_r, b"$f1_blurred", 1.0)?;
+    {
+        let mv = vm_r.scene().unwrap().movie(b"mv").unwrap();
+        assert_eq!(mv.tone(), None);
+        assert_eq!(mv.shade(), Some(ShadeLevel::Light));
+        assert_ne!(
+            mv.surface().pixels,
+            frame1_px,
+            "SetShade(LIGHT) on frame 1 must visibly blur frame 1"
+        );
+        assert_ne!(mv.surface().pixels, frame0_px);
+    }
+    run_until_var(&mut vm_r, b"$f1_restored", 1.0)?;
+    assert_eq!(
+        vm_r.scene().unwrap().movie(b"mv").unwrap().surface().pixels,
+        frame1_px
+    );
+
+    // 6. SetStream seek resets filter; SetShade visibly blurs frame 2; NONSHADE keeps frame 2.
+    run_until_var(&mut vm_r, b"$at_f2", 1.0)?;
+    let frame2_px = {
+        let mv = vm_r.scene().unwrap().movie(b"mv").unwrap();
+        assert_eq!(mv.frame_pts_us(), 80_000);
+        assert_eq!(mv.tone(), None);
+        assert_eq!(mv.shade(), None);
+        assert_ne!(mv.surface().pixels, frame1_px);
+        assert_ne!(mv.surface().pixels, frame0_px);
+        mv.surface().pixels.clone()
+    };
+    run_until_var(&mut vm_r, b"$f2_blurred", 1.0)?;
+    assert_ne!(
+        vm_r.scene().unwrap().movie(b"mv").unwrap().surface().pixels,
+        frame2_px
+    );
+    run_to_end(&mut vm_r)?;
+    assert_eq!(vm_r.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        vm_r.scene().unwrap().movie(b"mv").unwrap().surface().pixels,
+        frame2_px
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_preserves_filtered_image_mask_derived_textures_and_mid_reveal_text_filters(
+) -> Result<()> {
+    let tmp = tempdir()?;
+    write_png(
+        &tmp.path().join("cg/grad.png"),
+        32,
+        32,
+        &make_gradient_rgba(32, 32, 40, 80, 140),
+    )?;
+    write_png(
+        &tmp.path().join("cg/other.png"),
+        32,
+        32,
+        &make_gradient_rgba(32, 32, 180, 60, 20),
+    )?;
+
+    std::fs::write(
+        tmp.path().join("boot.nss"),
+        b"\r\nchapter main {\r\n\
+            CreateColor(\"bg\", 0, 0, 0, 800, 600, #101820);\r\n\
+            CreateTexture(\"raw_grad\", 10, 400, 0, \"cg/grad.png\");\r\n\
+            \r\n\
+            // Filtered LoadImage / LoadColor / LoadClipImage + derived Texture / ClipTexture / SetImage / Mask\r\n\
+            LoadImage(\"img\", \"cg/grad.png\");\r\n\
+            SetTone(\"img\", Sepia);\r\n\
+            SetShade(\"img\", LIGHT);\r\n\
+            \r\n\
+            LoadColor(\"col_img\", 16, 16, #3070C0);\r\n\
+            SetTone(\"col_img\", NegaPosi);\r\n\
+            \r\n\
+            LoadClipImage(\"clip_img\", 4, 4, 16, 16, \"cg/grad.png\");\r\n\
+            SetTone(\"clip_img\", Sepia);\r\n\
+            SetTone(\"clip_img\", NegaPosi);\r\n\
+            \r\n\
+            CreateTexture(\"derived_tex\", 10, 0, 0, \"img\");\r\n\
+            CreateTexture(\"derived_tex_extra\", 10, 40, 0, \"img\");\r\n\
+            SetTone(\"derived_tex_extra\", NegaPosi);\r\n\
+            CreateClipTexture(\"derived_clip\", 10, 80, 0, 4, 4, 16, 16, \"img\");\r\n\
+            CreateTexture(\"swapped_tex\", 10, 120, 0, \"cg/other.png\");\r\n\
+            SetImage(\"swapped_tex\", \"img\");\r\n\
+            CreateTexture(\"from_col\", 10, 160, 0, \"col_img\");\r\n\
+            CreateTexture(\"from_clip_img\", 10, 200, 0, \"clip_img\");\r\n\
+            \r\n\
+            CreateMask(\"msk_filtered\", 10, 240, 0, \"cg/grad.png\", true);\r\n\
+            SetTone(\"msk_filtered\", Sepia);\r\n\
+            SetShade(\"msk_filtered\", LIGHT);\r\n\
+            CreateTexture(\"msk_filtered/child\", 11, 0, 0, \"cg/other.png\");\r\n\
+            \r\n\
+            CreateMask(\"msk_derived\", 10, 280, 0, \"img\", true);\r\n\
+            CreateTexture(\"msk_derived/child\", 11, 0, 0, \"cg/other.png\");\r\n\
+            \r\n\
+            // Text mid-reveal, interleaved, triple-NegaPosi across glyphs, and page_clear filters\r\n\
+            SetFont(\"MS Gothic\", 20, #E09040, #204080, 500, AROUND);\r\n\
+            SetBaseTextInterval(100);\r\n\
+            \r\n\
+            // Reference unfiltered ABCDE and post-reveal NegaPosi ABCDE\r\n\
+            CreateText(\"txt_plain\", 20, 0, 80, 240, 64, \"ABCDE\");\r\n\
+            Request(\"txt_plain\", PushText);\r\n\
+            Request(\"txt_plain\", Enter);\r\n\
+            WaitText(\"txt_plain\", null);\r\n\
+            \r\n\
+            CreateText(\"txt_post_neg\", 20, 0, 150, 240, 64, \"ABCDE\");\r\n\
+            Request(\"txt_post_neg\", PushText);\r\n\
+            Request(\"txt_post_neg\", Enter);\r\n\
+            WaitText(\"txt_post_neg\", null);\r\n\
+            SetTone(\"txt_post_neg\", NegaPosi);\r\n\
+            \r\n\
+            // Pre-reveal SetTone(NegaPosi): background turns [255,255,255,0], glyphs blit unfiltered!\r\n\
+            CreateText(\"txt_pre\", 20, 0, 220, 240, 64, \"ABCDE\");\r\n\
+            SetTone(\"txt_pre\", NegaPosi);\r\n\
+            Request(\"txt_pre\", PushText);\r\n\
+            Request(\"txt_pre\", Enter);\r\n\
+            WaitText(\"txt_pre\", null);\r\n\
+            \r\n\
+            // Interleaved: reveal AB -> Sepia -> reveal CD -> LIGHT -> reveal E\r\n\
+            CreateText(\"txt_inter\", 20, 0, 290, 240, 64, \"ABCDE\");\r\n\
+            Request(\"txt_inter\", Enter);\r\n\
+            Wait(250);\r\n\
+            SetTone(\"txt_inter\", Sepia);\r\n\
+            Wait(200);\r\n\
+            SetShade(\"txt_inter\", LIGHT);\r\n\
+            WaitText(\"txt_inter\", null);\r\n\
+            \r\n\
+            // Triple NegaPosi split across a glyph blit: NegaPosi(slot 0) -> reveal A -> NegaPosi x2(slot 1)\r\n\
+            CreateText(\"txt_split_neg\", 20, 0, 360, 240, 64, \"ABC\");\r\n\
+            SetTone(\"txt_split_neg\", NegaPosi);\r\n\
+            Request(\"txt_split_neg\", Enter);\r\n\
+            Wait(150);\r\n\
+            SetTone(\"txt_split_neg\", NegaPosi);\r\n\
+            SetTone(\"txt_split_neg\", NegaPosi);\r\n\
+            WaitText(\"txt_split_neg\", null);\r\n\
+            \r\n\
+            // Multi-page LoadText: Sepia on page 1 -> blank line page_clear -> page 2 unfiltered\r\n\
+            CreateWindow(\"box\", 30, 300, 100, 300, 120, false);\r\n\
+<PRE box>\r\n\
+[text001]\r\n\
+AAA{ SetTone(\"@text001\", Sepia); }X\r\n\
+\r\n\
+BBB\r\n\
+</PRE>\r\n\
+            LoadText(\"main\", \"box\", \"text001\", 300, 120, 0, 28);\r\n\
+            Request(\"@text001\", PushText);\r\n\
+            Request(\"@text001\", Enter);\r\n\
+            WaitText(\"@text001\", null);\r\n\
+            $snap_ready = 1;\r\n\
+            \r\n\
+            // COW check: NULL/NONSHADE on derived_tex keeps img's Sepia+LIGHT; on derived_tex_extra\r\n\
+            // undoes only its own NegaPosi; clearing img lets a new texture see unfiltered grad.png.\r\n\
+            SetTone(\"derived_tex\", NULL);\r\n\
+            SetShade(\"derived_tex\", NONSHADE);\r\n\
+            SetTone(\"derived_tex_extra\", NULL);\r\n\
+            SetTone(\"msk_derived\", NULL);\r\n\
+            SetShade(\"msk_derived\", NONSHADE);\r\n\
+            SetTone(\"img\", NULL);\r\n\
+            SetShade(\"img\", NONSHADE);\r\n\
+            CreateTexture(\"after_img_clear\", 10, 320, 0, \"img\");\r\n\
+            \r\n\
+            // Clear Text filters after restore -> recovers unfiltered glyphs!\r\n\
+            SetTone(\"txt_pre\", NULL);\r\n\
+            SetTone(\"txt_inter\", NULL);\r\n\
+            SetShade(\"txt_inter\", NONSHADE);\r\n\
+            SetShade(\"@text001\", NONSHADE);\r\n\
+            $after_page2_nonshade = 1;\r\n\
+            SetTone(\"@text001\", NULL);\r\n\
+            $done = 1;\r\n\
+        }\r\n",
+    )?;
+
+    let vfs = Vfs::mount(tmp.path())?;
+    let ctx = ScriptContext::load(&vfs, b"boot.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, vfs);
+
+    // Run until `$snap_ready == 1`, confirming the blank-line page break in `[text001]`.
+    for _ in 0..50_000 {
+        if vm.variables.get(b"$snap_ready") == Some(&Value::Number(1.0)) {
+            break;
+        }
+        match vm.step()? {
+            Some(_) => {}
+            None => {
+                if vm.waiting_for_text_input() {
+                    vm.confirm();
+                } else if let Some(deadline) = vm.next_deadline() {
+                    vm.advance_to(deadline)?;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(vm.variables.get(b"$snap_ready"), Some(&Value::Number(1.0)));
+
+    let (
+        raw_grad_px,
+        derived_tex_px,
+        derived_tex_extra_px,
+        derived_clip_px,
+        swapped_tex_px,
+        from_col_px,
+        from_clip_img_px,
+        txt_plain_px,
+        txt_pre_px,
+        txt_inter_px,
+        txt_split_neg_px,
+        page2_px,
+    ) = {
+        let s = vm.scene().unwrap();
+        let raw_grad = s.texture(b"raw_grad").unwrap().surface.pixels.clone();
+        let derived_tex = s.texture(b"derived_tex").unwrap().surface.pixels.clone();
+        let derived_tex_extra = s
+            .texture(b"derived_tex_extra")
+            .unwrap()
+            .surface
+            .pixels
+            .clone();
+        let derived_clip = s.texture(b"derived_clip").unwrap().surface.pixels.clone();
+        let swapped_tex = s.texture(b"swapped_tex").unwrap().surface.pixels.clone();
+        let from_col = s.texture(b"from_col").unwrap().surface.pixels.clone();
+        let from_clip_img = s.texture(b"from_clip_img").unwrap().surface.pixels.clone();
+        let txt_plain = s.text(b"txt_plain").unwrap().surface.pixels.clone();
+        let txt_post_neg = s.text(b"txt_post_neg").unwrap().surface.pixels.clone();
+        let txt_pre = s.text(b"txt_pre").unwrap().surface.pixels.clone();
+        let txt_inter = s.text(b"txt_inter").unwrap().surface.pixels.clone();
+        let txt_split_neg = s.text(b"txt_split_neg").unwrap().surface.pixels.clone();
+        let page2 = s.text(b"@text001").unwrap().surface.pixels.clone();
+
+        assert_ne!(derived_tex, raw_grad);
+        assert_eq!(swapped_tex, derived_tex);
+        assert_ne!(derived_tex_extra, derived_tex);
+        assert_ne!(
+            txt_pre, txt_post_neg,
+            "pre-reveal SetTone must differ from post-reveal SetTone"
+        );
+        assert_ne!(txt_inter, txt_plain);
+        // Page 2 background pixel (0, 0) must be transparent [0, 0, 0, 0] (NOT Sepia [0, 30, 30, 0]).
+        assert_eq!(&page2[..4], &[0, 0, 0, 0]);
+        assert_eq!(s.text(b"@text001").unwrap().tone(), Some(ToneKind::Sepia));
+
+        (
+            raw_grad,
+            derived_tex,
+            derived_tex_extra,
+            derived_clip,
+            swapped_tex,
+            from_col,
+            from_clip_img,
+            txt_plain,
+            txt_pre,
+            txt_inter,
+            txt_split_neg,
+            page2,
+        )
+    };
+
+    let mut frame_before = vec![0u8; FRAME_BYTES];
+    compose_cpu(0xff000000, &vm.scene().unwrap().layers(), &mut frame_before)?;
+
+    let snap = vm.save_snapshot()?;
+    let json = snap.to_json_bytes()?;
+    let decoded = Snapshot::from_json_bytes(&json)?;
+
+    // Restore into a fresh VM and verify bit-for-bit equality across ALL derived textures, masks, and mid-reveal texts!
+    let vfs_r = Vfs::mount(tmp.path())?;
+    let mut vm_r = Vm::with_vfs(&ctx, vfs_r);
+    vm_r.restore_snapshot(&decoded)?;
+    {
+        let s = vm_r.scene().unwrap();
+        assert_eq!(
+            s.texture(b"derived_tex").unwrap().surface.pixels,
+            derived_tex_px
+        );
+        assert_eq!(
+            s.texture(b"derived_tex_extra").unwrap().surface.pixels,
+            derived_tex_extra_px
+        );
+        assert_eq!(
+            s.texture(b"derived_clip").unwrap().surface.pixels,
+            derived_clip_px
+        );
+        assert_eq!(
+            s.texture(b"swapped_tex").unwrap().surface.pixels,
+            swapped_tex_px
+        );
+        assert_eq!(s.texture(b"from_col").unwrap().surface.pixels, from_col_px);
+        assert_eq!(
+            s.texture(b"from_clip_img").unwrap().surface.pixels,
+            from_clip_img_px
+        );
+        assert_eq!(s.text(b"txt_pre").unwrap().surface.pixels, txt_pre_px);
+        assert_eq!(s.text(b"txt_inter").unwrap().surface.pixels, txt_inter_px);
+        assert_eq!(
+            s.text(b"txt_split_neg").unwrap().surface.pixels,
+            txt_split_neg_px
+        );
+        assert_eq!(s.text(b"@text001").unwrap().surface.pixels, page2_px);
+    }
+    let mut frame_after = vec![0u8; FRAME_BYTES];
+    compose_cpu(
+        0xff000000,
+        &vm_r.scene().unwrap().layers(),
+        &mut frame_after,
+    )?;
+    assert_eq!(
+        frame_before, frame_after,
+        "full frame including filtered masks, derived textures, and mid-reveal texts must match bit-for-bit"
+    );
+
+    // Run both live and restored VMs forward through COW clears & page2 NONSHADE to verify parity!
+    run_until_var(&mut vm, b"$after_page2_nonshade", 1.0)?;
+    run_until_var(&mut vm_r, b"$after_page2_nonshade", 1.0)?;
+    {
+        let live_s = vm.scene().unwrap();
+        let rest_s = vm_r.scene().unwrap();
+        assert_eq!(
+            rest_s.texture(b"derived_tex").unwrap().surface.pixels,
+            derived_tex_px,
+            "SetTone(NULL)/SetShade(NONSHADE) on derived texture must not undo source LoadImage filters"
+        );
+        assert_eq!(
+            rest_s.texture(b"derived_tex_extra").unwrap().surface.pixels,
+            derived_tex_px,
+            "SetTone(NULL) on derived_tex_extra must recover LoadImage's filtered base pixels"
+        );
+        assert_eq!(
+            rest_s.texture(b"after_img_clear").unwrap().surface.pixels,
+            raw_grad_px,
+            "clearing filters on LoadImage must let subsequent textures use unfiltered pixels"
+        );
+        assert_eq!(
+            rest_s.text(b"txt_pre").unwrap().surface.pixels,
+            txt_plain_px
+        );
+        assert_eq!(
+            rest_s.text(b"txt_inter").unwrap().surface.pixels,
+            txt_plain_px
+        );
+        // SetShade(NONSHADE) on @text001 reapplies surviving Sepia to page 2, matching live!
+        assert_eq!(
+            rest_s.text(b"@text001").unwrap().surface.pixels,
+            live_s.text(b"@text001").unwrap().surface.pixels
+        );
+        assert_eq!(
+            &rest_s.text(b"@text001").unwrap().surface.pixels[..4],
+            &[0, 30, 30, 0]
+        );
+    }
+
+    run_to_end(&mut vm_r)?;
+    assert_eq!(vm_r.variables.get(b"$done"), Some(&Value::Number(1.0)));
+    assert_eq!(
+        vm_r.scene()
+            .unwrap()
+            .text(b"@text001")
+            .unwrap()
+            .surface
+            .pixels,
+        page2_px
+    );
+
+    // Untrusted JSON validation for `filter_op_slots`: length mismatch, non-monotonic, out-of-range.
+    for (label, bad_slots) in [
+        ("length mismatch", serde_json::json!([0, 1, 2])),
+        ("non-monotonic", serde_json::json!([4, 2])),
+        ("out-of-range", serde_json::json!([0, 999])),
+    ] {
+        let mut tampered: serde_json::Value = serde_json::from_slice(&json)?;
+        for obj in tampered["scene"]["objects"].as_array_mut().unwrap() {
+            if obj["node"]["name"] == "txt_inter" {
+                obj["payload"]["filter_op_slots"] = bad_slots;
+                break;
+            }
+        }
+        let bad_snap = Snapshot::from_json_bytes(&serde_json::to_vec(&tampered)?)?;
+        let vfs_bad = Vfs::mount(tmp.path())?;
+        let mut vm_bad = Vm::with_vfs(&ctx, vfs_bad);
+        assert!(
+            vm_bad.restore_snapshot(&bad_snap).is_err(),
+            "malformed text filter_op_slots ({label}) must be rejected during snapshot restore"
+        );
+    }
+    Ok(())
+}

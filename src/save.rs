@@ -1240,6 +1240,8 @@ pub enum SavedObjectPayload {
         slot_header_applied: bool,
         #[serde(default)]
         filter: SavedSurfaceFilter,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filter_op_slots: Vec<usize>,
     },
     Image {
         source: SavedImageSource,
@@ -2820,6 +2822,11 @@ fn capture_scene(scene: &Scene, audio: &dyn AudioBackend) -> Result<SavedScene> 
                         shade_first: t.shade_first,
                         ops: t.filter_ops.iter().copied().map(Into::into).collect(),
                     },
+                    filter_op_slots: if t.filter_op_slots.iter().any(|&s| s != t.slot_index) {
+                        t.filter_op_slots.clone()
+                    } else {
+                        Vec::new()
+                    },
                 }
             }
             Object::Image { image, .. } => SavedObjectPayload::Image {
@@ -3141,6 +3148,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                 slot_read_checked,
                 slot_header_applied,
                 filter,
+                filter_op_slots,
             } => {
                 let (restored_source, layout, surf_w, surf_h) = match source.as_ref() {
                     SavedTextSource::LoadText {
@@ -3238,6 +3246,25 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     }
                 };
                 let restored_filter = filter.to_surface_filter()?;
+                let clamped_slot = (*slot_index)
+                    .min(crate::scene::text::MAX_TEXT_SLOTS)
+                    .min(layout.slots.len());
+                let restored_filter_op_slots = if filter_op_slots.is_empty() {
+                    vec![clamped_slot; restored_filter.ops.len()]
+                } else {
+                    ensure!(
+                        filter_op_slots.len() == restored_filter.ops.len(),
+                        "snapshot text filter_op_slots length ({}) does not match filter ops ({})",
+                        filter_op_slots.len(),
+                        restored_filter.ops.len()
+                    );
+                    ensure!(
+                        filter_op_slots.windows(2).all(|w| w[0] <= w[1])
+                            && filter_op_slots.iter().all(|&s| s <= clamped_slot),
+                        "snapshot text filter_op_slots must be non-decreasing and within slot_index ({clamped_slot})"
+                    );
+                    filter_op_slots.clone()
+                };
                 let surface = allocate_text_surface(surf_w, surf_h)?;
                 let mut text = Text {
                     node: restore_node(&entry.node, SceneKind::Text, true, saved.now)?,
@@ -3245,7 +3272,7 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     source_slot: None,
                     surface,
                     slots: layout.slots,
-                    slot_index: (*slot_index).min(crate::scene::text::MAX_TEXT_SLOTS),
+                    slot_index: clamped_slot,
                     glyph_count: layout.glyph_count,
                     waiting_state: *waiting_state,
                     active_inline: *active_inline,
@@ -3279,8 +3306,8 @@ fn restore_scene(saved: &SavedScene, vfs: Arc<crate::vfs::Vfs>) -> Result<Scene>
                     shade: restored_filter.shade,
                     shade_first: restored_filter.shade_first,
                     filter_ops: restored_filter.ops,
+                    filter_op_slots: restored_filter_op_slots,
                 };
-                text.slot_index = text.slot_index.min(text.slots.len());
                 text.rebuild_surface_up_to_slot();
                 Object::Text(Box::new(text))
             }

@@ -6,7 +6,7 @@
 
 use super::color::read_color;
 use super::effects::{
-    apply_filter_sequence, apply_shade_pixels, apply_tone_pixels, push_filter_op, FilterOp,
+    apply_filter_op, apply_filter_sequence, apply_shade_pixels, apply_tone_pixels, FilterOp,
     ShadeLevel, ToneKind,
 };
 use super::{
@@ -213,6 +213,8 @@ pub struct Text {
     pub(crate) shade: Option<ShadeLevel>,
     pub(crate) shade_first: bool,
     pub(crate) filter_ops: Vec<FilterOp>,
+    /// `slot_index` at which each entry in `filter_ops` was applied (for exact mid-reveal replay).
+    pub(crate) filter_op_slots: Vec<usize>,
 }
 
 impl Deref for Text {
@@ -273,9 +275,11 @@ impl Text {
         contains_cp932_subslice(&voice.class, filter)
     }
 
-    /// Reset surface pixels and replay revealed glyphs up to `self.slot_index` (for snapshot restore).
+    /// Reset surface pixels and replay revealed glyphs (and any interleaved `SetTone`/`SetShade`
+    /// ops at their recorded slot indices) up to `self.slot_index` (for snapshot restore).
     pub(crate) fn rebuild_surface_up_to_slot(&mut self) {
         self.surface.pixels.fill(0);
+        self.original_surface = None;
         let end = self.slot_index.min(self.slots.len());
         let mut start = 0;
         for (i, slot) in self.slots[..end].iter().enumerate() {
@@ -292,6 +296,53 @@ impl Text {
             start = end;
         }
         self.last_glyph_pos = (0, 0);
+
+        let has_slot_schedule =
+            !self.filter_ops.is_empty() && self.filter_op_slots.len() == self.filter_ops.len();
+        if has_slot_schedule {
+            let mut next_op = 0;
+            // Ops applied before the active page's `page_clear` had their pixels wiped, while
+            // `original_surface` remained active so subsequent glyphs populate both surfaces.
+            while next_op < self.filter_ops.len() && self.filter_op_slots[next_op] < start {
+                if self.original_surface.is_none() {
+                    self.original_surface = Some(self.surface.clone_fresh());
+                }
+                next_op += 1;
+            }
+            for idx in start..end {
+                while next_op < self.filter_ops.len() && self.filter_op_slots[next_op] <= idx {
+                    if self.original_surface.is_none() {
+                        self.original_surface = Some(self.surface.clone_fresh());
+                    }
+                    apply_filter_op(&mut self.surface, self.filter_ops[next_op]);
+                    next_op += 1;
+                }
+                let slot = &self.slots[idx];
+                for ruby in &slot.ruby {
+                    blit_glyph(&mut self.surface, ruby.x, ruby.y, &ruby.glyph);
+                    if let Some(orig) = &mut self.original_surface {
+                        blit_glyph(orig, ruby.x, ruby.y, &ruby.glyph);
+                    }
+                }
+                if let Some(glyph) = &slot.glyph {
+                    blit_glyph(&mut self.surface, slot.x, slot.y, glyph);
+                    if let Some(orig) = &mut self.original_surface {
+                        blit_glyph(orig, slot.x, slot.y, glyph);
+                    }
+                    self.last_glyph_pos = (slot.x.saturating_add(glyph.cell_inc_x), slot.y);
+                }
+            }
+            while next_op < self.filter_ops.len() {
+                if self.original_surface.is_none() {
+                    self.original_surface = Some(self.surface.clone_fresh());
+                }
+                apply_filter_op(&mut self.surface, self.filter_ops[next_op]);
+                next_op += 1;
+            }
+            self.surface.mark_dirty();
+            return;
+        }
+
         for slot in &self.slots[start..end] {
             for ruby in &slot.ruby {
                 blit_glyph(&mut self.surface, ruby.x, ruby.y, &ruby.glyph);
@@ -303,9 +354,28 @@ impl Text {
         }
         self.surface.mark_dirty();
         if !self.filter_ops.is_empty() || self.tone.is_some() || self.shade.is_some() {
-            self.original_surface = None;
             self.apply_filters();
         }
+    }
+
+    fn push_text_filter_op(&mut self, op: FilterOp) {
+        let cur = self.slot_index;
+        // Collapse 3 consecutive `NegaPosi` inversions to 1 ONLY when no glyphs were blitted
+        // between them (all three share the same `slot_index`).
+        if op == FilterOp::Tone(ToneKind::NegaPosi)
+            && self.filter_ops.len() >= 2
+            && self.filter_ops[self.filter_ops.len() - 1] == op
+            && self.filter_ops[self.filter_ops.len() - 2] == op
+            && self.filter_op_slots.len() == self.filter_ops.len()
+            && self.filter_op_slots[self.filter_op_slots.len() - 1] == cur
+            && self.filter_op_slots[self.filter_op_slots.len() - 2] == cur
+        {
+            self.filter_ops.pop();
+            self.filter_op_slots.pop();
+            return;
+        }
+        self.filter_ops.push(op);
+        self.filter_op_slots.push(cur);
     }
 
     pub(crate) fn set_tone(&mut self, tone: Option<ToneKind>) {
@@ -314,6 +384,7 @@ impl Text {
                 self.tone = None;
                 self.shade_first = false;
                 self.filter_ops.clear();
+                self.filter_op_slots.clear();
                 if let Some(orig) = self.original_surface.take() {
                     self.surface = orig;
                     if let Some(shade) = self.shade {
@@ -326,7 +397,7 @@ impl Text {
                     self.shade_first = true;
                 }
                 self.tone = Some(kind);
-                push_filter_op(&mut self.filter_ops, FilterOp::Tone(kind));
+                self.push_text_filter_op(FilterOp::Tone(kind));
                 if self.original_surface.is_none() {
                     self.original_surface = Some(self.surface.clone_fresh());
                 }
@@ -342,6 +413,7 @@ impl Text {
                 self.shade = None;
                 self.shade_first = false;
                 self.filter_ops.clear();
+                self.filter_op_slots.clear();
                 if let Some(orig) = self.original_surface.take() {
                     self.surface = orig;
                     if let Some(tone) = self.tone {
@@ -354,7 +426,7 @@ impl Text {
                     self.shade_first = false;
                 }
                 self.shade = Some(level);
-                push_filter_op(&mut self.filter_ops, FilterOp::Shade(level));
+                self.push_text_filter_op(FilterOp::Shade(level));
                 if self.original_surface.is_none() {
                     self.original_surface = Some(self.surface.clone_fresh());
                 }
@@ -379,6 +451,16 @@ impl Text {
         if let Some(orig) = &mut self.original_surface {
             orig.pixels.fill(0);
             orig.mark_dirty();
+        }
+        // Mark any ops applied prior to this `page_clear` strictly before the new page start
+        // (preserving non-decreasing order) so snapshot rebuild skips their wiped pixel effect.
+        if self.slot_index > 0 {
+            let before = self.slot_index - 1;
+            for slot in &mut self.filter_op_slots {
+                if *slot > before {
+                    *slot = before;
+                }
+            }
         }
     }
 
@@ -1740,6 +1822,7 @@ impl Scene {
                     shade: None,
                     shade_first: false,
                     filter_ops: Vec::new(),
+                    filter_op_slots: Vec::new(),
                 }))
             },
         );
@@ -1861,6 +1944,7 @@ impl Scene {
                     shade: None,
                     shade_first: false,
                     filter_ops: Vec::new(),
+                    filter_op_slots: Vec::new(),
                 }))
             },
         );
