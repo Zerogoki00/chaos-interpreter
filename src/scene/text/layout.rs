@@ -1,13 +1,28 @@
-use super::super::decimal;
-use super::markup::{
-    bytes_to_code, contains_ascii_ci, parse_tag_attr, parse_tag_color, skip_one_newline,
-};
+use super::super::{decimal, integer_token};
+use super::markup::{bytes_to_code, parse_tag_attr, parse_tag_color, skip_one_newline};
 use super::{RubyGlyph, TextSlot, TextVoice, MAX_TEXT_SLOTS};
 use crate::config::SystemConfig;
-use crate::font::{FontEngine, FontStyle};
+use crate::font::{FontEngine, FontStyle, DEFAULT_GDI_HEIGHT};
 use crate::script::source::{closing_brace, comment};
 use crate::vfs::guest_char_width;
 use std::rc::Rc;
+
+/// Native `0x46A9D0` (`CreateText`) hardcoded line step (`0x10`) and post-layout Y shift (`0x46b012`).
+const CREATE_TEXT_Y_STEP: i32 = 16;
+const CREATE_TEXT_Y_SHIFT: i32 = 16;
+
+fn ruby_height_for(cfg: &SystemConfig, sz: i32) -> i32 {
+    if cfg.ruby_rate <= 0.0 {
+        10
+    } else {
+        let eff = if sz == 0 {
+            DEFAULT_GDI_HEIGHT
+        } else {
+            sz.unsigned_abs().min(i32::MAX as u32) as i32
+        };
+        ((cfg.ruby_rate * eff as f32) as i32).max(1)
+    }
+}
 
 /// Measured layout output from `layout_text`.
 pub(crate) struct LayoutResult {
@@ -37,8 +52,9 @@ pub(crate) fn load_text_surface_size(layout: &LayoutResult, box_w: i32, box_h: i
     (surf_w, surf_h)
 }
 
-/// Shared two-pass `CreateText` layout (`Auto` +32 px sizing + `<CENTER>`/`<MIDDLE>` re-layout)
-/// used by both live `CreateText` and portable `Snapshot` restore.
+/// Shared two-pass `CreateText` layout matching native `0x409830` + `0x46CAB0` (`Auto` `ruby_h` +
+/// `+32 px` padding) + `0x46A9D0` (`0x46b012` `+16 px` vertical shift on emitted glyphs), used by
+/// both live `CreateText` and portable `Snapshot` restore.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_create_text(
     raw: &[u8],
@@ -51,8 +67,10 @@ pub(crate) fn layout_create_text(
     cfg: &SystemConfig,
     engine: &mut FontEngine,
 ) -> (LayoutResult, i32, i32) {
-    let x_sp = cfg.margin_line;
-    let y_sp = cfg.margin_row;
+    // Native `0x46A9D0` / `0x46CAB0` advance X by `cell_inc_x` only (`x_spacing = 0`) and reset
+    // `line_h` to hardcoded `16` (`0x10`) on each line.
+    let x_sp = 0;
+    let y_sp = CREATE_TEXT_Y_STEP;
     let layout_w = if auto_w { 0 } else { req_w };
     let layout_h = if auto_h { 0 } else { req_h };
     let layout = layout_text(
@@ -68,18 +86,29 @@ pub(crate) fn layout_create_text(
         cfg,
         engine,
     );
-    // Native `0x409830` adds +32 px padding to auto-sized dimensions.
+    // Native `0x46CAB0` measures `Auto` height starting from `ruby_height_for(lfHeight)` and adds
+    // `+32 px` padding (`0x46ced4` / `0x46cee0`). When `ruby_rate <= 0`, `layout_text` already
+    // started at `10`, so only add `ruby_height_for` when `ruby_rate > 0`.
+    let auto_ruby_h = if cfg.ruby_rate <= 0.0 {
+        0
+    } else {
+        ruby_height_for(cfg, initial_style.size)
+    };
     let surf_w = if auto_w {
         layout.measured_width.saturating_add(32).max(1)
     } else {
         req_w.max(1)
     };
     let surf_h = if auto_h {
-        layout.measured_height.saturating_add(32).max(1)
+        layout
+            .measured_height
+            .saturating_add(auto_ruby_h)
+            .saturating_add(32)
+            .max(1)
     } else {
         req_h.max(1)
     };
-    let layout = if (auto_w || auto_h) && (layout.used_center || layout.used_middle) {
+    let mut layout = if (auto_w || auto_h) && (layout.used_center || layout.used_middle) {
         layout_text(
             raw,
             value_expansions,
@@ -96,6 +125,25 @@ pub(crate) fn layout_create_text(
     } else {
         layout
     };
+    // Native `0x46A9D0` (`0x46b007..0x46b02b`) shifts every emitted `CreateText` glyph down by
+    // `+16 px` (`add [eax+0x10], 0x10`), aligning `extra_tips.nss` (`$txt_y = $y - 16`),
+    // `sys_save.nss` / `sys_load.nss` box labels, and `ch01_002` `Middle` `Auto` monologues.
+    if !layout.used_middle {
+        for slot in &mut layout.slots {
+            if slot.glyph.is_some() {
+                slot.y = slot.y.saturating_add(CREATE_TEXT_Y_SHIFT);
+            }
+            for r in &mut slot.ruby {
+                r.y = r.y.saturating_add(CREATE_TEXT_Y_SHIFT).max(0);
+            }
+        }
+    } else {
+        for slot in &mut layout.slots {
+            for r in &mut slot.ruby {
+                r.y = r.y.max(0);
+            }
+        }
+    }
     (layout, surf_w, surf_h)
 }
 
@@ -118,20 +166,13 @@ pub(crate) fn layout_text(
     let mut style = initial_style.clone();
     let mut font_stack: Vec<FontStyle> = Vec::new();
 
-    let ruby_height_for = |sz: i32| -> i32 {
-        if cfg.ruby_rate <= 0.0 {
-            10
-        } else {
-            ((cfg.ruby_rate * sz as f32) as i32).max(1)
-        }
-    };
-
-    let has_ruby = contains_ascii_ci(raw, b"<ruby")
-        || value_expansions
-            .iter()
-            .any(|(_, v)| contains_ascii_ci(v, b"<ruby"));
-    let start_y = if is_load_text || has_ruby {
-        ruby_height_for(style.size)
+    // Native `0x46B070` (`LoadText`) calls `0x432810` before computing `ruby_height`, whereas
+    // `0x46A9D0` (`CreateText`) computes `ruby_height` before `0x432810` (yielding `10` when
+    // `ruby_rate <= 0`, `0` when `ruby_rate > 0`, followed by the `+16 px` shift at `0x46b012`).
+    let start_y = if is_load_text {
+        ruby_height_for(cfg, style.size)
+    } else if cfg.ruby_rate <= 0.0 {
+        10
     } else {
         0
     };
@@ -339,7 +380,7 @@ pub(crate) fn layout_text(
                 }
                 if !suppress_page_clear {
                     pen_x = 0;
-                    pen_y = ruby_height_for(style.size);
+                    pen_y = ruby_height_for(cfg, style.size);
                     page_start_slot = slots.len();
                 }
                 suppress_page_clear = false;
@@ -373,7 +414,7 @@ pub(crate) fn layout_text(
             just_pushed_k = false;
             if box_h > 0 && pen_y >= box_h {
                 current.page_clear = !suppress_page_clear;
-                pen_y = ruby_height_for(style.size);
+                pen_y = ruby_height_for(cfg, style.size);
                 page_start_slot = slots.len();
                 line_start_slot = slots.len();
                 suppress_page_clear = false;
@@ -453,7 +494,7 @@ pub(crate) fn layout_text(
                             current.backlog_newline = true;
                             if box_h > 0 && pen_y >= box_h {
                                 current.page_clear = !suppress_page_clear;
-                                pen_y = ruby_height_for(style.size);
+                                pen_y = ruby_height_for(cfg, style.size);
                                 page_start_slot = slots.len();
                                 line_start_slot = slots.len();
                                 suppress_page_clear = false;
@@ -549,8 +590,7 @@ pub(crate) fn layout_text(
                             }
                         }
                         if let Some(sz) = parse_tag_attr(attr_slice, b"size") {
-                            let n = decimal(&sz);
-                            if n > 0 {
+                            if let Some(n) = integer_token(&sz) {
                                 style.size = n;
                             }
                         }
@@ -615,7 +655,8 @@ pub(crate) fn layout_text(
                                 ruby_span_y,
                                 &rbytes,
                                 &style,
-                                ruby_height_for(style.size),
+                                ruby_height_for(cfg, style.size),
+                                is_load_text,
                                 engine,
                             );
                             if let Some(anchor) = slots.get(ruby_span_start_slot) {
@@ -735,7 +776,7 @@ pub(crate) fn layout_text(
                     } else {
                         current.page_clear = !suppress_page_clear;
                     }
-                    pen_y = ruby_height_for(style.size);
+                    pen_y = ruby_height_for(cfg, style.size);
                     page_start_slot = prev_end_idx;
                     line_start_slot = prev_end_idx;
                     suppress_page_clear = false;
@@ -823,6 +864,7 @@ fn attach_ruby_run(
     ruby_bytes: &[u8],
     base_style: &FontStyle,
     ruby_size: i32,
+    clamp_y: bool,
     engine: &mut FontEngine,
 ) {
     if ruby_bytes.is_empty() || span_start >= slots.len() {
@@ -864,7 +906,8 @@ fn attach_ruby_run(
     };
     let span_w = (base_x1 - base_x0).max(0);
     let mut rx = base_x0 + (span_w - total_w) / 2;
-    let ry = (actual_base_y - ruby_size).max(0);
+    let raw_ry = actual_base_y.saturating_sub(ruby_size);
+    let ry = if clamp_y { raw_ry.max(0) } else { raw_ry };
     let placed: Vec<RubyGlyph> = ruby_glyphs
         .into_iter()
         .map(|(code, glyph)| {

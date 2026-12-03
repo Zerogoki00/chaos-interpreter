@@ -6,7 +6,7 @@ use nss_emulator::script::vm::{Value, Vm};
 use nss_emulator::script::ScriptContext;
 use nss_emulator::sound::Playback;
 use nss_emulator::vfs::Vfs;
-use nss_emulator::HeadlessHost;
+use nss_emulator::{HeadlessHost, Host};
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
@@ -302,9 +302,9 @@ fn pre_dispatch_markup_tags_window_clipping_and_kinsoku() -> Result<()> {
     let kscript = cp932(concat!(
         "\r\nchapter main {\r\n",
         "    SetFont(\"ArialTahomaUnicod MS\", 20, #FFFFFF, #000000, 500, NONE);\r\n",
-        "    CreateText(\"ks\", 100, 0, 0, 72, 200, \"AAAA「B\");\r\n",
+        "    CreateText(\"ks\", 100, 0, 0, 62, 200, \"AAAA「B\");\r\n",
         "    Request(\"ks\", PushText);\r\n",
-        "    CreateText(\"ke\", 100, 0, 0, 52, 200, \"AAA。\");\r\n",
+        "    CreateText(\"ke\", 100, 0, 0, 42, 200, \"AAA。\");\r\n",
         "    Request(\"ke\", PushText);\r\n",
         "}\r\n",
     ));
@@ -314,12 +314,19 @@ fn pre_dispatch_markup_tags_window_clipping_and_kinsoku() -> Result<()> {
     let mut vm2 = Vm::with_host(&ctx2, vfs2, Box::new(HeadlessHost::with_software_audio()));
     run_to_completion(&mut vm2, 100)?;
     let ks = vm2.scene().unwrap().text(b"ks").unwrap();
+    let ks_line1_y = ks.slots[0].y;
     let quote_slot = ks.slots.iter().find(|s| s.code == Some(0x8175)).unwrap();
     let b_slot = ks
         .slots
         .iter()
         .find(|s| s.code == Some(u16::from(b'B')))
         .unwrap();
+    assert!(
+        b_slot.y > ks_line1_y,
+        "B must actually wrap onto line 2 in 62px box (got y={}, line1={})",
+        b_slot.y,
+        ks_line1_y
+    );
     assert_eq!(
         quote_slot.y, b_slot.y,
         "bad_end `「` must move onto the next line with `B` instead of stranding at line end"
@@ -327,6 +334,11 @@ fn pre_dispatch_markup_tags_window_clipping_and_kinsoku() -> Result<()> {
     let ke = vm2.scene().unwrap().text(b"ke").unwrap();
     let first_a_y = ke.slots[0].y;
     let period_slot = ke.slots.iter().find(|s| s.code == Some(0x8142)).unwrap();
+    let period_right = period_slot.x + period_slot.glyph.as_ref().unwrap().cell_inc_x;
+    assert!(
+        period_right > 42,
+        "period must actually overflow 42px box to exercise bad_start hanging (right={period_right})"
+    );
     assert_eq!(
         period_slot.y, first_a_y,
         "bad_start `。` should hang on line 1 instead of wrapping to start of line 2"
@@ -1867,20 +1879,38 @@ fn gdi_line_pitch_inline_font_size_ruby_create_text_auto_and_kinsoku_wrap() -> R
         "</PRE>\r\n",
         "    LoadText(\"main\", \"box10\", \"text_ruby\", 400, 200, 0, 28);\r\n",
         "    Request(\"@text_ruby\", PushText);\r\n",
-        // CreateText Auto sizing & true kinsoku wrap at cell-height advances.
+        // CreateText Auto sizing (`0x46CAB0` + `0x46A9D0:0x46b012` +16 px shift), `<RUBY>` in
+        // CreateText, fixed-height 2-line comment box, and true kinsoku wrap at cell-height advances.
         "    SetFont(\"ArialTahomaUnicod MS\", 20, #FFFFFF, #000000, 500, NONE);\r\n",
         "    CreateText(\"auto_box\", 100, 0, 0, Auto, Auto, \"Hello\");\r\n",
         "    Request(\"auto_box\", PushText);\r\n",
+        "    CreateText(\"ct_ruby\", 100, 0, 0, Auto, Auto, \"<RUBY text=\\\"ふり\\\">漢字</RUBY>\");\r\n",
+        "    Request(\"ct_ruby\", PushText);\r\n",
+        "    SetFont(\"ArialTahomaUnicod MS\", 19, #FFFFFF, #000000, 500, NONE);\r\n",
+        "    CreateText(\"ct_cmt\", 100, 51, 518, 354, 54, \"Line1<BR>Line2\");\r\n",
+        "    Request(\"ct_cmt\", PushText);\r\n",
+        "    SetFont(\"ArialTahomaUnicod MS\", 20, #FFFFFF, #000000, 500, NONE);\r\n",
         "    CreateText(\"ks_wrap\", 100, 0, 0, 62, 200, \"AAAA「B\");\r\n",
         "    Request(\"ks_wrap\", PushText);\r\n",
         "    CreateText(\"ke_hang\", 100, 0, 0, 42, 200, \"AAA。\");\r\n",
         "    Request(\"ke_hang\", PushText);\r\n",
+        // Zero and negative GDI `lfHeight` through `SetFont`, `<FONT size=...>`, `<RUBY>`, and Snapshot.
+        "    SetFont(\"ArialTahomaUnicod MS\", 0, #FFFFFF, #000000, 500, NONE);\r\n",
+        "    CreateText(\"sz_zero\", 100, 0, 0, Auto, Auto, \"<RUBY text=\\\"あ\\\">漢</RUBY>\");\r\n",
+        "    Request(\"sz_zero\", PushText);\r\n",
+        "    SetFont(\"ArialTahomaUnicod MS\", -24, #FFFFFF, #000000, 500, NONE);\r\n",
+        "    CreateText(\"sz_neg\", 100, 0, 0, Auto, Auto, \"<RUBY text=\\\"あ\\\">漢</RUBY><FONT size=24>C</FONT>\");\r\n",
+        "    Request(\"sz_neg\", PushText);\r\n",
         "}\r\n",
     ));
     fs::write(root.path().join("test.nss"), script)?;
     let vfs = Vfs::mount(root.path())?;
     let ctx = ScriptContext::load(&vfs, b"test.nss", b"main")?;
-    let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    let mut vm = Vm::with_host(
+        &ctx,
+        vfs.clone(),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
     run_to_completion(&mut vm, 200)?;
 
     let scene = vm.scene().unwrap();
@@ -1952,7 +1982,7 @@ fn gdi_line_pitch_inline_font_size_ruby_create_text_auto_and_kinsoku_wrap() -> R
         );
     }
 
-    // 5. CreateText Auto sizing includes +32 px padding around cell-height glyphs.
+    // 5. CreateText Auto sizing includes native `0x46CAB0` ruby_h + 32 px padding and `0x46b012` +16 px shift.
     let auto_box = scene.text(b"auto_box").unwrap();
     let last_slot = auto_box
         .slots
@@ -1960,9 +1990,38 @@ fn gdi_line_pitch_inline_font_size_ruby_create_text_auto_and_kinsoku_wrap() -> R
         .rev()
         .find(|s| s.glyph.is_some())
         .unwrap();
+    assert_eq!(
+        last_slot.y, 16,
+        "CreateText glyphs must include native +16 px shift"
+    );
     let content_w = last_slot.x + last_slot.glyph.as_ref().unwrap().cell_inc_x;
     assert!(auto_box.surface.width >= content_w + 32);
-    assert!(auto_box.surface.height >= 20 + 32);
+    assert!(auto_box.surface.height >= 10 + 20 + 32);
+
+    let ct_ruby = scene.text(b"ct_ruby").unwrap();
+    let ct_ruby_anchor = ct_ruby.slots.iter().find(|s| !s.ruby.is_empty()).unwrap();
+    assert_eq!(ct_ruby_anchor.y, 16);
+    assert_eq!(ct_ruby_anchor.ruby[0].style.size, 10);
+    assert_eq!(
+        ct_ruby_anchor.ruby[0].y, 6,
+        "CreateText ruby at size=20 (ruby_size=10) sits at 16 - 10 = 6 inside the +16 top strip"
+    );
+
+    let ct_cmt = scene.text(b"ct_cmt").unwrap();
+    let mut cmt_ys: Vec<i32> = ct_cmt
+        .slots
+        .iter()
+        .filter(|s| s.glyph.is_some())
+        .map(|s| s.y)
+        .collect();
+    cmt_ys.dedup();
+    assert_eq!(cmt_ys.len(), 2);
+    assert_eq!(cmt_ys[0], 16);
+    assert!(
+        cmt_ys[1] + 19 <= 54,
+        "2-line size=19 CreateText comment fits inside 54px height (line2 y={})",
+        cmt_ys[1]
+    );
 
     // 6. Real kinsoku wrap verification (not vacuous at cell-height advances).
     let ks = scene.text(b"ks_wrap").unwrap();
@@ -1996,6 +2055,200 @@ fn gdi_line_pitch_inline_font_size_ruby_create_text_auto_and_kinsoku_wrap() -> R
         period_slot.y, ke_line1_y,
         "bad_start `。` must hang on line 1 instead of wrapping"
     );
+
+    // 7. Zero and negative GDI `lfHeight` preserved in SetFont, <FONT size=...>, <RUBY>, and Snapshot.
+    assert_eq!(scene.active_font().size, -24);
+    let sz_zero = scene.text(b"sz_zero").unwrap();
+    let sz_zero_anchor = sz_zero.slots.iter().find(|s| !s.ruby.is_empty()).unwrap();
+    assert_eq!(
+        sz_zero_anchor.ruby[0].style.size, 8,
+        "size=0 defaults to GDI 16 -> ruby size 8 (not 1)"
+    );
+    let sz_neg = scene.text(b"sz_neg").unwrap();
+    let neg_anchor = sz_neg.slots.iter().find(|s| !s.ruby.is_empty()).unwrap();
+    assert_eq!(
+        neg_anchor.ruby[0].style.size, 12,
+        "size=-24 ruby size must be 12 (not 1)"
+    );
+    let neg_c = sz_neg
+        .slots
+        .iter()
+        .find(|s| s.code == Some(u16::from(b'C')))
+        .unwrap();
+    assert!(
+        neg_anchor.glyph.as_ref().unwrap().line_height > neg_c.glyph.as_ref().unwrap().line_height,
+        "EM=-24 glyph must be taller than positive cell-height 24 glyph"
+    );
+
+    // Snapshot round-trip preserves negative lfHeight and exact CreateText pixels.
+    let neg_pixels_before = sz_neg.surface.pixels.clone();
+    let snap = vm.save_snapshot()?;
+    let json = snap.to_json_bytes()?;
+    let parsed = Snapshot::from_json_bytes(&json)?;
+    let mut vm2 = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+    vm2.restore_snapshot(&parsed)?;
+    assert_eq!(vm2.scene().unwrap().active_font().size, -24);
+    assert_eq!(
+        vm2.scene().unwrap().text(b"sz_neg").unwrap().surface.pixels,
+        neg_pixels_before,
+        "Snapshot restore must preserve negative lfHeight and +16 CreateText pixels byte-for-byte"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn installed_create_text_vertical_alignment_in_tips_save_and_ch01_002() -> Result<()> {
+    use std::path::PathBuf;
+
+    let game_dir = std::env::var_os("NSS_GAME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".."));
+    let vfs = Vfs::mount(&game_dir)?;
+
+    // 1. `nss/extra_tips.nss`: Item #1 (`$y = 46`, `$txt_y = $y - 16 = 30`) inside `WND_title`
+    //    clip rect `[90..290, 46..473]` must render visible white pixels inside `y = 46..61`
+    //    (matching its hitbox `CreateColor` at `y = 46..60`), NOT clipped above `y = 46`!
+    {
+        let ctx = ScriptContext::load(&vfs, b"nss/extra_tips.nss", b"main")?;
+        let mut vm = Vm::with_host(
+            &ctx,
+            vfs.clone(),
+            Box::new(HeadlessHost::with_software_audio()),
+        );
+        vm.variables
+            .set(&cp932("#TIPS_ＭＭＯＲＰＧ"), Value::Number(1.0))?;
+        vm.variables
+            .set(&cp932("#TIPS_ＲＭＴ"), Value::Number(1.0))?;
+        let mut now_ms = 0u64;
+        for _ in 0..10_000 {
+            if vm.step()?.is_none() {
+                if vm.waiting_for_choice() {
+                    break;
+                }
+                now_ms = vm
+                    .next_deadline()
+                    .map_or(now_ms + 50, |d| d.max(now_ms + 1));
+                vm.advance_to(now_ms)?;
+            }
+        }
+        let scene = vm.scene().unwrap();
+        let item1 = scene
+            .text(b"WND_title/tps_ITEM_title1")
+            .expect("extra_tips.nss must create Item #1 CreateText");
+        assert_eq!((item1.x, item1.y), (90, 30), "$x=90, $txt_y=$y-16=30");
+        assert_eq!(
+            item1.slots.iter().find(|s| s.glyph.is_some()).unwrap().y,
+            16,
+            "native 0x46b012 +16 px shift aligns Item #1 to screen y = 30 + 16 = 46"
+        );
+        let layers = scene.layers();
+        let mut frame = vec![0u8; FRAME_BYTES];
+        compose_cpu(FRAME_CLEAR, &layers, &mut frame)?;
+        let mut item1_bright = 0usize;
+        for y in 46usize..61 {
+            for x in 90usize..180 {
+                let i = (y * FRAME_WIDTH as usize + x) * 4;
+                if frame[i] > 200 && frame[i + 1] > 200 && frame[i + 2] > 200 {
+                    item1_bright += 1;
+                }
+            }
+        }
+        assert!(
+            item1_bright > 30,
+            "extra_tips.nss Item #1 must render unclipped at screen y=46..60 (got {item1_bright} bright px)"
+        );
+    }
+
+    // 2. `nss/sys_save.nss`: Save slot #1 `CreateText` labels (`no`, `date`, `tm`, `cmt`) must
+    //    shift by +16 px into the graphical boxes in `セーブロード上帯.png` (`[16..39]`) and
+    //    `セーブロード下帯.png` (`[500..523]` and `▶` arrow `[536..551]`).
+    {
+        let ctx = ScriptContext::load(&vfs, b"nss/sys_save.nss", b"main")?;
+        let mut host = HeadlessHost::with_software_audio();
+        host.write_save(1, b"{}")?;
+        host.write_user_file(b"save/0001/date.npf", b"2026/12/03")?;
+        host.write_user_file(b"save/0001/time.npf", b"01:23:45")?;
+        host.write_user_file(b"save/0001/cmt.npf", &cp932("Save comment"))?;
+        let mut vm = Vm::with_host(&ctx, vfs.clone(), Box::new(host));
+        let mut now_ms = 0u64;
+        for _ in 0..20_000 {
+            if vm.step()?.is_none() {
+                if vm.waiting_for_choice() {
+                    break;
+                }
+                now_ms = vm
+                    .next_deadline()
+                    .map_or(now_ms + 50, |d| d.max(now_ms + 1));
+                vm.advance_to(now_ms)?;
+            }
+        }
+        let scene = vm.scene().unwrap();
+        let no = scene.text(b"savenum_1/MouseOver/no").unwrap();
+        let date = scene.text(b"savenum_1/MouseOver/date").unwrap();
+        let tm = scene.text(b"savenum_1/MouseOver/tm").unwrap();
+        let cmt = scene.text(b"savenum_1/MouseOver/cmt").unwrap();
+        let first_y = |t: &nss_emulator::scene::Text| {
+            t.y + t.slots.iter().find(|s| s.glyph.is_some()).unwrap().y
+        };
+        assert_eq!(
+            first_y(no),
+            504,
+            "NO.01 sits at 488+16=504 inside [500..523]"
+        );
+        assert_eq!(
+            first_y(date),
+            504,
+            "Date sits at 488+16=504 inside [500..523]"
+        );
+        assert_eq!(first_y(tm), 20, "Time sits at 4+16=20 inside [16..39]");
+        assert_eq!(
+            first_y(cmt),
+            534,
+            "Comment sits at 518+16=534 aligned to ▶ [536..551]"
+        );
+    }
+
+    // 3. `nss/ch01_002_西條拓巳.nss`: First Cyrillic `CreateText(..., center, Middle, Auto, Auto, ...)`
+    //    monologue uses native `0x46CAB0` height (`10 + 20 + 32 = 62`) and `+16 px` glyph shift
+    //    (placing text at screen `y = (600 - 62)/2 + 16 = 285`, centered vertically on 600 px).
+    {
+        let ctx = ScriptContext::load(&vfs, &cp932("nss/boot_第一章.nss"), b"main")?;
+        let mut vm = Vm::with_host(&ctx, vfs, Box::new(HeadlessHost::with_software_audio()));
+        vm.variables.set(b"$GameStart", Value::Number(1.0))?;
+        vm.variables
+            .set(b"$GameName", Value::Text(cp932("ch01_002_西條拓巳")))?;
+        let t1_name = cp932("SelectStoryMode01/テキスト１");
+        let mut now_ms = 0u64;
+        let mut found = false;
+        for _ in 0..20_000 {
+            if vm.step()?.is_none() {
+                if vm.scene().and_then(|s| s.text(&t1_name)).is_some() {
+                    found = true;
+                    break;
+                }
+                now_ms = vm
+                    .next_deadline()
+                    .map_or(now_ms + 50, |d| d.max(now_ms + 1));
+                vm.advance_to(now_ms)?;
+            } else if vm.scene().and_then(|s| s.text(&t1_name)).is_some() {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "ch01_002 must create テキスト１ monologue");
+        let t1 = vm.scene().unwrap().text(&t1_name).unwrap();
+        assert_eq!(
+            t1.surface.height, 62,
+            "0x46CAB0 Auto height = 10 + 20 + 32 = 62"
+        );
+        assert_eq!(t1.y, 269, "Middle placement = (600 - 62) / 2 = 269");
+        let slot_y = t1.slots.iter().find(|s| s.glyph.is_some()).unwrap().y;
+        assert_eq!(
+            slot_y, 16,
+            "native +16 px shift centers text at screen y = 285"
+        );
+    }
     Ok(())
 }
 

@@ -1143,7 +1143,7 @@ impl From<&SavedFontStyle> for FontStyle {
     fn from(s: &SavedFontStyle) -> Self {
         Self {
             face: s.face.0.clone(),
-            size: s.size.max(1),
+            size: s.size,
             weight: s.weight,
             fill_rgb: s.fill_rgb & 0x00FF_FFFF,
             outline_rgb: s.outline_rgb & 0x00FF_FFFF,

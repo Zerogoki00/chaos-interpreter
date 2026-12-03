@@ -224,7 +224,7 @@ impl SystemConfig {
                     cfg.font_face = val.to_vec();
                 } else if key.eq_ignore_ascii_case(b"size") {
                     if let Some(n) = parse_ini_int(val) {
-                        cfg.font_size = n.max(1);
+                        cfg.font_size = n;
                     }
                 } else if key.eq_ignore_ascii_case(b"weight") {
                     if let Some(n) = parse_ini_int(val) {

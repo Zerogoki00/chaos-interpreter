@@ -21,9 +21,7 @@ pub(crate) fn parse_set_font(
         style.face = face.to_vec();
     }
     if let Some(sz) = size.and_then(integer_token) {
-        if sz > 0 {
-            style.size = sz;
-        }
+        style.size = sz;
     }
     if let Some(fill) = fill.filter(|f| !f.is_empty()) {
         let (rgb, _) = read_color(fill, false)?;
@@ -109,12 +107,6 @@ pub(super) fn skip_one_newline(raw: &[u8], p: usize) -> usize {
         Some(b'\r' | b'\n') => p + 1,
         _ => p,
     }
-}
-
-pub(super) fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 pub(super) fn parse_tag_attr(attrs: &[u8], key: &[u8]) -> Option<Vec<u8>> {
