@@ -132,6 +132,9 @@ impl Default for DisplayProfile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostRequest {
     SetFullscreen(bool),
+    /// Native `$SYSTEM_show_cursor` (`0x468BEE` / `0x455E3C`): `true` pins the cursor visible
+    /// (disabling 5-second idle auto-hide and immediately waking a hidden cursor); `false`
+    /// releases the pin so idle auto-hide may activate during unlocked gameplay.
     SetCursorVisible(bool),
     SetVideoAspectMode(i32),
     OpenExternal(Vec<u8>),

@@ -510,8 +510,8 @@ fn persistence_reset_read_text_last_text_system_sync_and_clear_score_fidelity() 
 chapter main {
     $Logo = 1;
     $SYSTEM_window_full = true;
-    $SYSTEM_show_cursor = false;
-    $SYSTEM_break_play_movie = true;
+    $SYSTEM_show_cursor = true;
+    $SYSTEM_break_play_movie = false;
     $SYSTEM_video_aspect_fixed = 2;
     $SYSTEM_text_speed = 500;
     #user_flag = 42;
@@ -648,8 +648,8 @@ chapter main {
     let mut restored_after_clear = Vm::with_vfs(&ctx, Arc::clone(&vfs));
     restored_after_clear.restore_snapshot(&snap2)?;
     assert!(restored_after_clear.system().window_full);
-    assert!(!restored_after_clear.system().show_cursor);
-    assert!(restored_after_clear.system().break_play_movie);
+    assert!(restored_after_clear.system().show_cursor);
+    assert!(!restored_after_clear.system().break_play_movie);
     assert_eq!(restored_after_clear.system().video_aspect_fixed, 2);
     assert_eq!(restored_after_clear.system().text_speed, 0.5);
 

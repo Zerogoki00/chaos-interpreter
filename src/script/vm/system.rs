@@ -142,7 +142,9 @@ impl Default for SystemState {
             click_break_voice: false,
             save_last_select: 0,
             last_text: Vec::new(),
-            show_cursor: true,
+            // Native `0x465F1A` initializes `0x566C40` (`$SYSTEM_show_cursor`) to `0`:
+            // cursor starts visible (`0x455DE7`) with 5-second idle auto-hide allowed.
+            show_cursor: false,
             break_play_movie: false,
             low_thread_priority: false,
             video_aspect_fixed: 0,
@@ -175,6 +177,21 @@ impl Vm {
         } else {
             self.system.play_speed_multiplier()
         }
+    }
+
+    /// Whether native 5-second idle mouse-cursor auto-hide (`0x455E3C` + `0x466D80`) is permitted:
+    /// gameplay mode (`!is_overlay_active()`), `$SYSTEM_show_cursor == false` (`0x566C40 == 0`),
+    /// `$SYSTEM_menu_enable == 0`, and `$SYSTEM_menu_lock == 0`.
+    pub fn cursor_auto_hide_allowed(&self) -> bool {
+        let menu_enabled = matches!(
+            self.variables.get(b"$SYSTEM_menu_enable"),
+            Some(Value::Number(n)) if *n != 0.0
+        );
+        let menu_locked = match self.variables.get(b"$SYSTEM_menu_lock") {
+            Some(Value::Number(n)) => *n != 0.0,
+            _ => self.system.menu_lock,
+        };
+        !self.is_overlay_active() && !self.system.show_cursor && !menu_enabled && !menu_locked
     }
 
     /// Seed default `#SYSTEM_*` variables (if absent) and always-refreshed host/ini properties,
@@ -435,6 +452,14 @@ impl Vm {
         self.system = saved_base
             .cloned()
             .unwrap_or_else(|| SystemState::from_config(&self.config));
+        // Sanitize restored `saved_base.video_aspect_fixed` against the current host's HAL
+        // capability (portable saves captured on a HAL host or after `ClearScore(ALL)` must not
+        // retain mode 1 when `direct3d_hal == false`, or out-of-range values).
+        if !matches!(self.system.video_aspect_fixed, 1..=3)
+            || (self.system.video_aspect_fixed == 1 && !self.host.display_profile().direct3d_hal)
+        {
+            self.system.video_aspect_fixed = 0;
+        }
         self.last_text_buf = self.system.last_text.clone();
         self.last_text_buf.truncate(LAST_TEXT_CAP_BYTES);
         let mut system_writes = self.variables.system_entries();

@@ -3617,15 +3617,15 @@ fn save_restore_reconciles_system_hooks_atomically_and_rolls_back_audio_failures
     fs::write(root.path().join("s.ogg"), b"OggS")?;
     let vfs = Vfs::mount(root.path())?;
 
-    // 1. `$SYSTEM_show_cursor = false; $SYSTEM_break_play_movie = true;` must survive Save/Load
+    // 1. `$SYSTEM_show_cursor = true; $SYSTEM_break_play_movie = false;` must survive Save/Load
     //    without `show_cursor`'s fallthrough clobbering `break_play_movie`, and without emitting
-    //    spurious duplicate `SetCursorVisible(false)` when cursor was already hidden.
+    //    spurious duplicate `SetCursorVisible(true)` when cursor pin was already active.
     let ctx1 = context(
         br#"
 chapter main {
     $SYSTEM_window_full = true;
-    $SYSTEM_show_cursor = false;
-    $SYSTEM_break_play_movie = true;
+    $SYSTEM_show_cursor = true;
+    $SYSTEM_break_play_movie = false;
     $SYSTEM_video_aspect_fixed = 2;
     Save(1);
     $after = 1;
@@ -3634,8 +3634,8 @@ chapter main {
     )?;
     let mut vm1 = Vm::with_host(&ctx1, Arc::clone(&vfs), Box::new(HeadlessHost::new()));
     run_to_end(&mut vm1)?;
-    assert!(!vm1.system().show_cursor);
-    assert!(vm1.system().break_play_movie);
+    assert!(vm1.system().show_cursor);
+    assert!(!vm1.system().break_play_movie);
     assert!(vm1.system().window_full);
     assert_eq!(vm1.system().video_aspect_fixed, 2);
     let snap1 = Snapshot::from_json_bytes(&vm1.host().read_save(1)?.unwrap())?;
@@ -3697,8 +3697,8 @@ chapter main {
     run_to_end(&mut obs_vm)?;
     reqs.borrow_mut().clear();
     obs_vm.restore_snapshot(&snap1)?;
-    assert!(!obs_vm.system().show_cursor);
-    assert!(obs_vm.system().break_play_movie);
+    assert!(obs_vm.system().show_cursor);
+    assert!(!obs_vm.system().break_play_movie);
     assert!(
         reqs.borrow().is_empty(),
         "unchanged window state emitted spurious requests: {:?}",
@@ -3717,7 +3717,7 @@ chapter main {
         vec![
             HostRequest::SetVideoAspectMode(0),
             HostRequest::SetFullscreen(false),
-            HostRequest::SetCursorVisible(true),
+            HostRequest::SetCursorVisible(false),
         ]
     );
     reqs.borrow_mut().clear();
@@ -3727,16 +3727,49 @@ chapter main {
         vec![
             HostRequest::SetVideoAspectMode(2),
             HostRequest::SetFullscreen(true),
-            HostRequest::SetCursorVisible(false),
+            HostRequest::SetCursorVisible(true),
         ]
     );
 
-    // 3. When direct3d_hal == false and live VM has aspect=2, loading a snapshot with
-    //    `$SYSTEM_video_aspect_fixed = 1` resets both the variable AND emits SetVideoAspectMode(0)!
+    // 3. When direct3d_hal == false and live VM has aspect=2, loading a genuine portable snapshot
+    //    captured with `video_aspect_fixed == 1` (both with `$SYSTEM_video_aspect_fixed = 1` and
+    //    after `ClearScore(ALL)` where only `saved_base.video_aspect_fixed == 1` remains) resets
+    //    both `SystemState::video_aspect_fixed` and the variable to 0 and emits SetVideoAspectMode(0).
+    let hal_ctx = context(
+        br#"
+chapter main {
+    if (EnableDirect3DHAL()) {
+        $SYSTEM_video_aspect_fixed = 1;
+        Save(1);
+        ClearScore(ALL);
+        Save(2);
+    } else {
+        $SYSTEM_video_aspect_fixed = 2;
+    }
+}
+"#,
+    )?;
+    let mut hal_vm = Vm::with_host(&hal_ctx, Arc::clone(&vfs), Box::new(HeadlessHost::new()));
+    run_to_end(&mut hal_vm)?;
+    assert_eq!(hal_vm.system().video_aspect_fixed, 1);
+    let real_snap_mode1 = Snapshot::from_json_bytes(&hal_vm.host().read_save(1)?.unwrap())?;
+    let cleared_snap_mode1 = Snapshot::from_json_bytes(&hal_vm.host().read_save(2)?.unwrap())?;
+    assert_eq!(
+        real_snap_mode1.system.as_ref().unwrap().video_aspect_fixed,
+        1
+    );
+    assert_eq!(
+        cleared_snap_mode1
+            .system
+            .as_ref()
+            .unwrap()
+            .video_aspect_fixed,
+        1
+    );
+
     let reqs_nohal = Rc::new(RefCell::new(Vec::new()));
-    let aspect2_ctx = context(b"\nchapter main { $SYSTEM_video_aspect_fixed = 2; }\n")?;
     let mut nohal_vm = Vm::with_host(
-        &aspect2_ctx,
+        &hal_ctx,
         Arc::clone(&vfs),
         Box::new(ObsHost {
             inner: HeadlessHost::new().with_display_profile(DisplayProfile {
@@ -3750,20 +3783,35 @@ chapter main {
     assert_eq!(nohal_vm.system().video_aspect_fixed, 2);
     reqs_nohal.borrow_mut().clear();
 
-    let mut snap_mode1 = empty_snap.clone();
-    snap_mode1
-        .variables
-        .scenario
-        .push(nss_emulator::save::SavedVar {
-            name: b"$SYSTEM_video_aspect_fixed".as_slice().into(),
-            value: nss_emulator::save::SavedValue::Number(1.0),
-        });
-    nohal_vm.restore_snapshot(&snap_mode1)?;
+    nohal_vm.restore_snapshot(&real_snap_mode1)?;
     assert_eq!(nohal_vm.system().video_aspect_fixed, 0);
     assert_eq!(
         nohal_vm.variables.get(b"$SYSTEM_video_aspect_fixed"),
         Some(&Value::Number(0.0))
     );
+    assert_eq!(
+        *reqs_nohal.borrow(),
+        vec![HostRequest::SetVideoAspectMode(0)]
+    );
+
+    // Also verify ClearScore(ALL) snapshot whose saved_base had mode 1 cannot leak mode 1 onto a
+    // non-HAL host.
+    let mut nohal_vm2 = Vm::with_host(
+        &hal_ctx,
+        Arc::clone(&vfs),
+        Box::new(ObsHost {
+            inner: HeadlessHost::new().with_display_profile(DisplayProfile {
+                direct3d_hal: false,
+                ..DisplayProfile::default()
+            }),
+            reqs: Rc::clone(&reqs_nohal),
+        }),
+    );
+    run_to_end(&mut nohal_vm2)?;
+    assert_eq!(nohal_vm2.system().video_aspect_fixed, 2);
+    reqs_nohal.borrow_mut().clear();
+    nohal_vm2.restore_snapshot(&cleared_snap_mode1)?;
+    assert_eq!(nohal_vm2.system().video_aspect_fixed, 0);
     assert_eq!(
         *reqs_nohal.borrow(),
         vec![HostRequest::SetVideoAspectMode(0)]
@@ -5272,5 +5320,87 @@ chapter main {
         *cap_requests.borrow(),
         vec![HostRequest::SetFullscreen(true)]
     );
+    Ok(())
+}
+
+#[test]
+fn cursor_auto_hide_allowed_matches_native_0x466d80_and_show_cursor_gates() -> Result<()> {
+    use nss_emulator::host::HeadlessHost;
+
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("menu.nss"),
+        br#"
+chapter main {
+    WaitKey();
+}
+"#,
+    )?;
+    fs::write(
+        dir.path().join("main.nss"),
+        br#"
+chapter main {
+    WaitKey();
+    $SYSTEM_show_cursor = true;
+    WaitKey();
+    $SYSTEM_show_cursor = false;
+    WaitKey();
+    $SYSTEM_menu_lock = true;
+    WaitKey();
+    $SYSTEM_menu_lock = false;
+    WaitKey();
+    $SYSTEM_menu_enable = true;
+    WaitKey();
+    $SYSTEM_menu_enable = false;
+    WaitKey();
+}
+"#,
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let mut vm = Vm::with_host(&ctx, Arc::clone(&vfs), Box::new(HeadlessHost::new()));
+
+    // Default startup (`0x465F1A`): show_cursor == false, unlocked gameplay -> auto-hide allowed.
+    assert!(!vm.system().show_cursor);
+    while vm.step()?.is_some() {}
+    assert!(vm.cursor_auto_hide_allowed());
+
+    // `$SYSTEM_show_cursor = true` pins cursor visible (disables auto-hide).
+    vm.key_pressed();
+    while vm.step()?.is_some() {}
+    assert!(vm.system().show_cursor);
+    assert!(!vm.cursor_auto_hide_allowed());
+
+    // `$SYSTEM_show_cursor = false` releases pin (auto-hide allowed again).
+    vm.key_pressed();
+    while vm.step()?.is_some() {}
+    assert!(!vm.system().show_cursor);
+    assert!(vm.cursor_auto_hide_allowed());
+
+    // `$SYSTEM_menu_lock = true` (title screen / credits) disables auto-hide.
+    vm.key_pressed();
+    while vm.step()?.is_some() {}
+    assert!(!vm.cursor_auto_hide_allowed());
+    vm.key_pressed();
+    while vm.step()?.is_some() {}
+    assert!(vm.cursor_auto_hide_allowed());
+
+    // `$SYSTEM_menu_enable = true` (e.g. extra_tips / menus) disables auto-hide.
+    vm.key_pressed();
+    while vm.step()?.is_some() {}
+    assert!(!vm.cursor_auto_hide_allowed());
+    vm.key_pressed();
+    while vm.step()?.is_some() {}
+    assert!(vm.cursor_auto_hide_allowed());
+
+    // Overlay mode `400` (`0x190`) disables auto-hide even when `$SYSTEM_menu_enable == 0`.
+    assert!(vm.open_overlay(b"menu.nss", true)?);
+    while vm.step()?.is_some() {}
+    assert!(vm.is_overlay_active());
+    assert!(!vm.cursor_auto_hide_allowed());
+    vm.key_pressed();
+    while vm.step()?.is_some() {}
+    assert!(!vm.is_overlay_active());
+    assert!(vm.cursor_auto_hide_allowed());
     Ok(())
 }

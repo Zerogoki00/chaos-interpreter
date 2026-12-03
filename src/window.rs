@@ -11,7 +11,7 @@ use anyhow::{ensure, Context, Result};
 use ash::vk::{self, Handle};
 use sdl3::{
     event::{Event, WindowEvent},
-    keyboard::{Keycode, Mod},
+    keyboard::{Keycode, Mod, Scancode},
     mouse::MouseButton,
     properties::Properties,
     render::WindowCanvas,
@@ -118,14 +118,53 @@ fn presentation_config(fullscreen: bool, video_aspect_mode: i32) -> Presentation
     }
 }
 
-fn classify_key_down(keycode: Option<Keycode>, keymod: Mod) -> Option<InputEvent> {
+/// Map physical scancode to its corresponding virtual key ONLY when SDL3 produced no ASCII/named
+/// `Keycode` (e.g., Cyrillic/Japanese/non-Latin layouts where `SDL_Keycode` is a non-ASCII Unicode
+/// codepoint). On Latin layouts (QWERTY/AZERTY/DVORAK/QWERTZ) `keycode` is always `Some(...)` and
+/// takes precedence. Matches native Windows `FVIRTKEY` (`RES 132`) layout-independent shortcuts.
+fn fallback_keycode_from_scancode(scancode: Option<Scancode>) -> Option<Keycode> {
+    match scancode? {
+        Scancode::F => Some(Keycode::F),
+        Scancode::A => Some(Keycode::A),
+        Scancode::H => Some(Keycode::H),
+        Scancode::Space => Some(Keycode::Space),
+        Scancode::Return => Some(Keycode::Return),
+        Scancode::KpEnter => Some(Keycode::KpEnter),
+        Scancode::Escape => Some(Keycode::Escape),
+        Scancode::Up => Some(Keycode::Up),
+        Scancode::Down => Some(Keycode::Down),
+        Scancode::Left => Some(Keycode::Left),
+        Scancode::Right => Some(Keycode::Right),
+        Scancode::PageUp => Some(Keycode::PageUp),
+        Scancode::PageDown => Some(Keycode::PageDown),
+        Scancode::Home => Some(Keycode::Home),
+        Scancode::End => Some(Keycode::End),
+        Scancode::Tab => Some(Keycode::Tab),
+        Scancode::LCtrl => Some(Keycode::LCtrl),
+        Scancode::RCtrl => Some(Keycode::RCtrl),
+        Scancode::LAlt => Some(Keycode::LAlt),
+        Scancode::RAlt => Some(Keycode::RAlt),
+        Scancode::LShift => Some(Keycode::LShift),
+        Scancode::RShift => Some(Keycode::RShift),
+        Scancode::LGui => Some(Keycode::LGui),
+        Scancode::RGui => Some(Keycode::RGui),
+        _ => None,
+    }
+}
+
+fn classify_key_down(
+    keycode: Option<Keycode>,
+    scancode: Option<Scancode>,
+    keymod: Mod,
+) -> Option<InputEvent> {
     const ALT: Mod = Mod::LALTMOD.union(Mod::RALTMOD);
     const CTRL: Mod = Mod::LCTRLMOD.union(Mod::RCTRLMOD);
     const SHIFT: Mod = Mod::LSHIFTMOD.union(Mod::RSHIFTMOD);
     const GUI: Mod = Mod::LGUIMOD.union(Mod::RGUIMOD);
     let mods = keymod & (ALT | CTRL | SHIFT | GUI);
+    let effective_key = keycode.or_else(|| fallback_keycode_from_scancode(scancode));
 
-    match keycode {
+    match effective_key {
         Some(Keycode::Escape) if !mods.intersects(ALT | GUI) => Some(InputEvent::CloseRequested),
         Some(Keycode::LCtrl | Keycode::RCtrl) if !mods.intersects(ALT | GUI) => {
             Some(InputEvent::SkipHold(true))
@@ -279,6 +318,129 @@ impl FullscreenTracker {
     }
 }
 
+/// Native idle mouse-cursor auto-hide timeout (`ChäoS; HEAd.exe` `0x455E3C`: `0x1388` = 5,000 ms).
+const CURSOR_IDLE_HIDE_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+/// Tracks native cursor visibility (`0x455D90..0x455F60`, `0x465F1A`, `0x466D80`, `0x468BEE`).
+///
+/// The cursor starts visible (`0x455DE7`). `$SYSTEM_show_cursor` (`pinned`) suppresses idle
+/// auto-hide and immediately shows a hidden cursor when set `true`, while setting it `false`
+/// never hides the cursor immediately — it only permits auto-hiding after 5 seconds of pointer
+/// inactivity during normal unlocked gameplay (`auto_hide_allowed`).
+#[derive(Debug)]
+struct CursorVisibilityTracker {
+    visible: bool,
+    pinned: bool,
+    auto_hide_allowed: bool,
+    last_activity: Instant,
+    last_motion_pos: Option<(i32, i32)>,
+}
+
+impl CursorVisibilityTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            visible: true,
+            pinned: false,
+            auto_hide_allowed: false,
+            last_activity: now,
+            last_motion_pos: None,
+        }
+    }
+
+    fn visible(&self) -> bool {
+        self.visible
+    }
+
+    fn can_auto_hide(&self) -> bool {
+        self.auto_hide_allowed && !self.pinned
+    }
+
+    fn ensure_visible(&mut self, apply: impl FnOnce(bool) -> Result<()>) -> Result<()> {
+        if !self.visible {
+            apply(true)?;
+            self.visible = true;
+        }
+        Ok(())
+    }
+
+    fn set_pinned(
+        &mut self,
+        pinned: bool,
+        now: Instant,
+        apply: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        if pinned {
+            self.ensure_visible(apply)?;
+            self.last_activity = now;
+        } else if self.pinned {
+            self.last_activity = now;
+        }
+        self.pinned = pinned;
+        Ok(())
+    }
+
+    fn set_auto_hide_allowed(
+        &mut self,
+        allowed: bool,
+        now: Instant,
+        apply: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        if !allowed {
+            self.ensure_visible(apply)?;
+        } else if !self.auto_hide_allowed {
+            self.last_activity = now;
+        }
+        self.auto_hide_allowed = allowed;
+        Ok(())
+    }
+
+    fn on_pointer_motion(
+        &mut self,
+        pos: (i32, i32),
+        now: Instant,
+        apply: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        if self.last_motion_pos == Some(pos) {
+            return Ok(());
+        }
+        self.ensure_visible(apply)?;
+        self.last_motion_pos = Some(pos);
+        self.last_activity = now;
+        Ok(())
+    }
+
+    fn on_pointer_activity(
+        &mut self,
+        now: Instant,
+        apply: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        self.ensure_visible(apply)?;
+        self.last_activity = now;
+        Ok(())
+    }
+
+    fn tick(&mut self, now: Instant, apply: impl FnOnce(bool) -> Result<()>) -> Result<()> {
+        if self.visible
+            && self.can_auto_hide()
+            && now.saturating_duration_since(self.last_activity) >= CURSOR_IDLE_HIDE_TIMEOUT
+        {
+            apply(false)?;
+            self.visible = false;
+        }
+        Ok(())
+    }
+}
+
+fn apply_sdl_cursor_visible(visible: bool) -> Result<()> {
+    unsafe {
+        checked(if visible {
+            sdl3::sys::mouse::SDL_ShowCursor()
+        } else {
+            sdl3::sys::mouse::SDL_HideCursor()
+        })
+    }
+}
+
 pub struct GameWindow {
     // Drop the texture and swapchain before the surface and instance.
     // The SDL window keeps its Vulkan
@@ -292,7 +454,20 @@ pub struct GameWindow {
     device_name: String,
     started: Instant,
     fullscreen: FullscreenTracker,
+    cursor: CursorVisibilityTracker,
     video_aspect_mode: i32,
+}
+
+impl Drop for GameWindow {
+    fn drop(&mut self) {
+        // Restore SDL cursor visibility on shutdown (matching native `0x455F46`) while the SDL
+        // video subsystem and window are still alive (Drop runs before field drops).
+        if !self.cursor.visible() {
+            unsafe {
+                let _ = sdl3::sys::mouse::SDL_ShowCursor();
+            }
+        }
+    }
 }
 
 impl GameWindow {
@@ -353,6 +528,7 @@ impl GameWindow {
             checked(render::SDL_SetRenderDrawColor(canvas.raw(), 0, 0, 0, 255))?;
             frame
         };
+        let started = Instant::now();
         let mut game_window = Self {
             frame,
             canvas,
@@ -361,10 +537,12 @@ impl GameWindow {
             _window: window_context,
             events,
             device_name,
-            started: Instant::now(),
+            started,
             fullscreen: FullscreenTracker::default(),
+            cursor: CursorVisibilityTracker::new(started),
             video_aspect_mode: 0,
         };
+        apply_sdl_cursor_visible(true)?;
         game_window.apply_presentation()?;
         Ok(game_window)
     }
@@ -375,25 +553,40 @@ impl GameWindow {
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
         let now = Instant::now();
+        let prev_active = self.fullscreen.active();
         unsafe {
             checked(sdl3::sys::video::SDL_SetWindowFullscreen(
                 self.canvas.window().raw(),
                 fullscreen,
             ))?;
         }
-        self.apply_presentation_for(fullscreen, self.video_aspect_mode)?;
+        if let Err(err) = self.apply_presentation_for(fullscreen, self.video_aspect_mode) {
+            unsafe {
+                let _ = sdl3::sys::video::SDL_SetWindowFullscreen(
+                    self.canvas.window().raw(),
+                    prev_active,
+                );
+            }
+            return Err(err);
+        }
         self.fullscreen.record_request(fullscreen, now);
         Ok(())
     }
 
-    pub fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
-        unsafe {
-            checked(if visible {
-                sdl3::sys::mouse::SDL_ShowCursor()
-            } else {
-                sdl3::sys::mouse::SDL_HideCursor()
-            })
-        }
+    /// Apply guest `$SYSTEM_show_cursor` (`0x468BEE` / `0x455E3C`): `true` pins the cursor visible
+    /// and immediately wakes an auto-hidden cursor; `false` releases the pin without hiding the
+    /// cursor immediately (allowing 5-second idle auto-hide during unlocked gameplay).
+    pub fn set_cursor_visible(&mut self, pinned: bool) -> Result<()> {
+        self.cursor
+            .set_pinned(pinned, Instant::now(), apply_sdl_cursor_visible)
+    }
+
+    /// Update whether native 5-second idle mouse-cursor auto-hide (`0x466D80` && `!show_cursor`) is
+    /// permitted for the current VM state. Entering an overlay/menu/lock immediately shows an
+    /// auto-hidden cursor; leaving resets the 5-second idle timer.
+    pub fn set_cursor_auto_hide_allowed(&mut self, allowed: bool) -> Result<()> {
+        self.cursor
+            .set_auto_hide_allowed(allowed, Instant::now(), apply_sdl_cursor_visible)
     }
 
     pub fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
@@ -516,6 +709,7 @@ impl GameWindow {
 
     pub fn poll_input(&mut self) -> Result<WindowInput> {
         let id = self.canvas.window().id();
+        let now = Instant::now();
         let mut events = Vec::new();
         while let Some(event) = self.events.poll_event() {
             let input = match event {
@@ -551,20 +745,33 @@ impl GameWindow {
                     win_event: WindowEvent::FocusLost,
                     ..
                 } if window_id == id => {
+                    self.cursor
+                        .on_pointer_activity(now, apply_sdl_cursor_visible)?;
                     events.push(InputEvent::PointerReleased(None));
                     events.push(InputEvent::PointerMoved(None));
                     InputEvent::SkipHold(false)
                 }
                 Event::MouseMotion {
                     window_id, x, y, ..
-                } if window_id == id => InputEvent::PointerMoved(self.native_point(x, y)?),
+                } if window_id == id => {
+                    self.cursor.on_pointer_motion(
+                        (x.round() as i32, y.round() as i32),
+                        now,
+                        apply_sdl_cursor_visible,
+                    )?;
+                    InputEvent::PointerMoved(self.native_point(x, y)?)
+                }
                 Event::MouseButtonDown {
                     window_id,
                     mouse_btn: MouseButton::Left,
                     x,
                     y,
                     ..
-                } if window_id == id => InputEvent::PointerPressed(self.native_point(x, y)?),
+                } if window_id == id => {
+                    self.cursor
+                        .on_pointer_activity(now, apply_sdl_cursor_visible)?;
+                    InputEvent::PointerPressed(self.native_point(x, y)?)
+                }
                 Event::MouseButtonUp {
                     window_id,
                     mouse_btn: MouseButton::Left,
@@ -576,8 +783,14 @@ impl GameWindow {
                     window_id,
                     mouse_btn: MouseButton::Right,
                     ..
-                } if window_id == id => InputEvent::RightClick,
+                } if window_id == id => {
+                    self.cursor
+                        .on_pointer_activity(now, apply_sdl_cursor_visible)?;
+                    InputEvent::RightClick
+                }
                 Event::MouseWheel { window_id, y, .. } if window_id == id && y != 0.0 => {
+                    self.cursor
+                        .on_pointer_activity(now, apply_sdl_cursor_visible)?;
                     InputEvent::MouseWheel(if y > 0.0 { 1 } else { -1 })
                 }
                 Event::KeyUp {
@@ -588,10 +801,11 @@ impl GameWindow {
                 Event::KeyDown {
                     window_id,
                     keycode,
+                    scancode,
                     keymod,
                     repeat: false,
                     ..
-                } if window_id == id => match classify_key_down(keycode, keymod) {
+                } if window_id == id => match classify_key_down(keycode, scancode, keymod) {
                     Some(ev) => ev,
                     None => continue,
                 },
@@ -599,8 +813,10 @@ impl GameWindow {
             };
             events.push(input);
         }
+        let now = Instant::now();
+        self.cursor.tick(now, apply_sdl_cursor_visible)?;
         let actual_fullscreen = self.window_fullscreen_flag();
-        if let Some(ev) = self.reconcile_expired_fullscreen(Instant::now(), actual_fullscreen)? {
+        if let Some(ev) = self.reconcile_expired_fullscreen(now, actual_fullscreen)? {
             events.push(ev);
         }
         Ok(WindowInput {
@@ -615,6 +831,9 @@ impl GameWindow {
         unsafe {
             sdl3::sys::mouse::SDL_WarpMouseInWindow(self.canvas.window().raw(), x, y);
         }
+        self.cursor
+            .on_pointer_activity(Instant::now(), apply_sdl_cursor_visible)?;
+        self.cursor.last_motion_pos = Some((x.round() as i32, y.round() as i32));
         Ok(())
     }
 
@@ -887,53 +1106,97 @@ mod tests {
     fn classify_key_down_handles_fullscreen_shortcuts_and_modifiers() {
         // Native `F` accelerator (with or without CapsLock/NumLock) toggles fullscreen.
         assert_eq!(
-            classify_key_down(Some(Keycode::F), Mod::NOMOD),
+            classify_key_down(Some(Keycode::F), Some(Scancode::F), Mod::NOMOD),
             Some(InputEvent::ToggleFullscreen)
         );
         assert_eq!(
-            classify_key_down(Some(Keycode::F), Mod::NUMMOD | Mod::CAPSMOD),
+            classify_key_down(
+                Some(Keycode::F),
+                Some(Scancode::F),
+                Mod::NUMMOD | Mod::CAPSMOD
+            ),
             Some(InputEvent::ToggleFullscreen)
+        );
+        // Non-Latin keyboard layout (e.g., Russian Cyrillic 'а' on physical F key, where SDL3
+        // yields `keycode: None, scancode: Some(Scancode::F)`) falls back to physical scancode,
+        // matching Windows `FVIRTKEY` (`RES 132`) shortcuts.
+        assert_eq!(
+            classify_key_down(None, Some(Scancode::F), Mod::NOMOD),
+            Some(InputEvent::ToggleFullscreen)
+        );
+        assert_eq!(
+            classify_key_down(None, Some(Scancode::A), Mod::NOMOD),
+            Some(InputEvent::KeyPressed(WindowKey::Auto))
+        );
+        assert_eq!(
+            classify_key_down(None, Some(Scancode::H), Mod::NOMOD),
+            Some(InputEvent::KeyPressed(WindowKey::TextErase))
+        );
+        // Latin layouts (e.g., AZERTY where physical Scancode::A emits Keycode::Q) always honor
+        // the layout-mapped `keycode` over `scancode`.
+        assert_eq!(
+            classify_key_down(Some(Keycode::Q), Some(Scancode::A), Mod::NOMOD),
+            Some(InputEvent::KeyPressed(WindowKey::Other))
         );
         // Modified `F` does not trigger the plain-F accelerator.
         assert_eq!(
-            classify_key_down(Some(Keycode::F), Mod::LCTRLMOD),
+            classify_key_down(Some(Keycode::F), Some(Scancode::F), Mod::LCTRLMOD),
             Some(InputEvent::KeyPressed(WindowKey::Other))
         );
         assert_eq!(
-            classify_key_down(Some(Keycode::F), Mod::LSHIFTMOD),
+            classify_key_down(Some(Keycode::F), Some(Scancode::F), Mod::LSHIFTMOD),
             Some(InputEvent::KeyPressed(WindowKey::Other))
         );
-        assert_eq!(classify_key_down(Some(Keycode::F), Mod::LALTMOD), None);
+        assert_eq!(
+            classify_key_down(Some(Keycode::F), Some(Scancode::F), Mod::LALTMOD),
+            None
+        );
 
         // `Alt+Return` and `Alt+KpEnter` toggle fullscreen instead of confirming.
         assert_eq!(
-            classify_key_down(Some(Keycode::Return), Mod::LALTMOD),
+            classify_key_down(Some(Keycode::Return), Some(Scancode::Return), Mod::LALTMOD),
             Some(InputEvent::ToggleFullscreen)
         );
         assert_eq!(
-            classify_key_down(Some(Keycode::Return), Mod::RALTMOD | Mod::NUMMOD),
+            classify_key_down(
+                Some(Keycode::Return),
+                Some(Scancode::Return),
+                Mod::RALTMOD | Mod::NUMMOD
+            ),
             Some(InputEvent::ToggleFullscreen)
         );
         assert_eq!(
-            classify_key_down(Some(Keycode::KpEnter), Mod::LALTMOD),
+            classify_key_down(
+                Some(Keycode::KpEnter),
+                Some(Scancode::KpEnter),
+                Mod::LALTMOD
+            ),
             Some(InputEvent::ToggleFullscreen)
         );
         // Extra Ctrl/Shift/Gui modifiers on Alt+Enter are ignored.
         assert_eq!(
-            classify_key_down(Some(Keycode::Return), Mod::LALTMOD | Mod::LCTRLMOD),
+            classify_key_down(
+                Some(Keycode::Return),
+                Some(Scancode::Return),
+                Mod::LALTMOD | Mod::LCTRLMOD
+            ),
             None
         );
         assert_eq!(
-            classify_key_down(Some(Keycode::Return), Mod::LALTMOD | Mod::LSHIFTMOD),
+            classify_key_down(
+                Some(Keycode::Return),
+                Some(Scancode::Return),
+                Mod::LALTMOD | Mod::LSHIFTMOD
+            ),
             None
         );
         // Plain Enter confirms.
         assert_eq!(
-            classify_key_down(Some(Keycode::Return), Mod::NOMOD),
+            classify_key_down(Some(Keycode::Return), Some(Scancode::Return), Mod::NOMOD),
             Some(InputEvent::KeyPressed(WindowKey::Confirm))
         );
         assert_eq!(
-            classify_key_down(Some(Keycode::KpEnter), Mod::NUMMOD),
+            classify_key_down(Some(Keycode::KpEnter), Some(Scancode::KpEnter), Mod::NUMMOD),
             Some(InputEvent::KeyPressed(WindowKey::Confirm))
         );
 
@@ -950,28 +1213,179 @@ mod tests {
             Keycode::NumLockClear,
             Keycode::ScrollLock,
         ] {
-            assert_eq!(classify_key_down(Some(key), Mod::NOMOD), None);
+            assert_eq!(classify_key_down(Some(key), None, Mod::NOMOD), None);
         }
-        assert_eq!(classify_key_down(Some(Keycode::Tab), Mod::LALTMOD), None);
-        assert_eq!(classify_key_down(Some(Keycode::F4), Mod::LALTMOD), None);
-        assert_eq!(classify_key_down(Some(Keycode::Escape), Mod::LALTMOD), None);
         assert_eq!(
-            classify_key_down(Some(Keycode::LCtrl), Mod::LALTMOD | Mod::LCTRLMOD),
+            classify_key_down(Some(Keycode::Tab), Some(Scancode::Tab), Mod::LALTMOD),
             None
         );
         assert_eq!(
-            classify_key_down(Some(Keycode::RCtrl), Mod::LGUIMOD | Mod::RCTRLMOD),
+            classify_key_down(Some(Keycode::F4), Some(Scancode::F4), Mod::LALTMOD),
             None
         );
-        assert_eq!(classify_key_down(Some(Keycode::A), Mod::LGUIMOD), None);
         assert_eq!(
-            classify_key_down(Some(Keycode::Escape), Mod::NOMOD),
+            classify_key_down(Some(Keycode::Escape), Some(Scancode::Escape), Mod::LALTMOD),
+            None
+        );
+        assert_eq!(
+            classify_key_down(
+                Some(Keycode::LCtrl),
+                Some(Scancode::LCtrl),
+                Mod::LALTMOD | Mod::LCTRLMOD
+            ),
+            None
+        );
+        assert_eq!(
+            classify_key_down(
+                Some(Keycode::RCtrl),
+                Some(Scancode::RCtrl),
+                Mod::LGUIMOD | Mod::RCTRLMOD
+            ),
+            None
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::A), Some(Scancode::A), Mod::LGUIMOD),
+            None
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::Escape), Some(Scancode::Escape), Mod::NOMOD),
             Some(InputEvent::CloseRequested)
         );
         assert_eq!(
-            classify_key_down(Some(Keycode::LCtrl), Mod::LCTRLMOD),
+            classify_key_down(Some(Keycode::LCtrl), Some(Scancode::LCtrl), Mod::LCTRLMOD),
             Some(InputEvent::SkipHold(true))
         );
+    }
+
+    #[test]
+    fn cursor_visibility_tracker_matches_native_auto_hide_and_pin_semantics() -> Result<()> {
+        let t0 = Instant::now();
+        let mut tracker = CursorVisibilityTracker::new(t0);
+        let mut ops = Vec::new();
+        assert!(tracker.visible());
+
+        // While auto_hide_allowed == false (title/menu/lock), cursor never hides.
+        tracker.tick(t0 + Duration::from_secs(30), |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(tracker.visible());
+        assert!(ops.is_empty());
+
+        // Enabling auto-hide (entering normal unlocked gameplay) resets the 5s timer.
+        let t1 = t0 + Duration::from_secs(30);
+        tracker.set_auto_hide_allowed(true, t1, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        tracker.tick(
+            t1 + CURSOR_IDLE_HIDE_TIMEOUT - Duration::from_millis(1),
+            |v| {
+                ops.push(v);
+                Ok(())
+            },
+        )?;
+        assert!(tracker.visible());
+        assert!(ops.is_empty());
+
+        // Duplicate motion at the exact same pixel does NOT reset the idle timer.
+        tracker.on_pointer_motion((100, 100), t1 + Duration::from_secs(1), |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        let t_move = t1 + Duration::from_secs(1);
+        tracker.on_pointer_motion((100, 100), t_move + Duration::from_secs(4), |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        // At t_move + 5s (only 1s after the duplicate same-pixel motion), cursor hides!
+        // Failed apply leaves tracker visible so a retry succeeds.
+        assert!(tracker
+            .tick(t_move + CURSOR_IDLE_HIDE_TIMEOUT, |_| anyhow::bail!(
+                "simulated hide failure"
+            ))
+            .is_err());
+        assert!(tracker.visible());
+        tracker.tick(t_move + CURSOR_IDLE_HIDE_TIMEOUT, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(!tracker.visible());
+        assert_eq!(ops, vec![false]);
+
+        // Duplicate same-pixel motion while hidden does NOT spuriously wake the cursor.
+        let t_hidden = t_move + CURSOR_IDLE_HIDE_TIMEOUT + Duration::from_millis(100);
+        tracker.on_pointer_motion((100, 100), t_hidden, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(!tracker.visible());
+
+        // Real pointer motion to a new pixel immediately wakes the cursor (atomic on failure).
+        assert!(tracker
+            .on_pointer_motion((101, 100), t_hidden, |_| anyhow::bail!("wake failed"))
+            .is_err());
+        assert!(!tracker.visible());
+        tracker.on_pointer_motion((101, 100), t_hidden, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(tracker.visible());
+        assert_eq!(ops, vec![false, true]);
+
+        // Let it auto-hide again, then `$SYSTEM_show_cursor = true` (`set_pinned(true)`) wakes it
+        // immediately and keeps it visible past 5 seconds; `$SYSTEM_show_cursor = false` NEVER
+        // immediately hides it, instead starting a fresh 5-second idle timer.
+        let t_hide2 = t_hidden + CURSOR_IDLE_HIDE_TIMEOUT;
+        tracker.tick(t_hide2, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(!tracker.visible());
+        let t_pin = t_hide2 + Duration::from_millis(200);
+        tracker.set_pinned(true, t_pin, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(tracker.visible());
+        tracker.tick(t_pin + Duration::from_secs(20), |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(tracker.visible());
+
+        let t_unpin = t_pin + Duration::from_secs(20);
+        tracker.set_pinned(false, t_unpin, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(
+            tracker.visible(),
+            "$SYSTEM_show_cursor=false must NOT immediately hide cursor"
+        );
+        tracker.tick(
+            t_unpin + CURSOR_IDLE_HIDE_TIMEOUT - Duration::from_millis(1),
+            |v| {
+                ops.push(v);
+                Ok(())
+            },
+        )?;
+        assert!(tracker.visible());
+        tracker.tick(t_unpin + CURSOR_IDLE_HIDE_TIMEOUT, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(!tracker.visible());
+
+        // Opening an overlay/menu (`set_auto_hide_allowed(false)`) immediately wakes cursor.
+        let t_menu = t_unpin + CURSOR_IDLE_HIDE_TIMEOUT + Duration::from_millis(50);
+        tracker.set_auto_hide_allowed(false, t_menu, |v| {
+            ops.push(v);
+            Ok(())
+        })?;
+        assert!(tracker.visible());
+        assert_eq!(ops, vec![false, true, false, true, false, true]);
+        Ok(())
     }
 
     #[test]
@@ -1689,8 +2103,13 @@ mod tests {
                 SDLK_KP_ENTER,
                 SDL_KMOD_LALT | SDL_KMOD_NUM,
             );
-            // Plain F (even with CapsLock) triggers ToggleFullscreen; Ctrl+F does not.
+            // Plain F (even with CapsLock) and non-Latin Cyrillic 'а' on physical F trigger ToggleFullscreen; Ctrl+F does not.
             push_key(SDL_Scancode::F, SDLK_F, SDL_KMOD_CAPS);
+            push_key(
+                SDL_Scancode::F,
+                sdl3::sys::keycode::SDL_Keycode(0x0430),
+                sdl3::sys::keycode::SDL_KMOD_NONE,
+            );
             push_key(SDL_Scancode::F, SDLK_F, SDL_KMOD_LCTRL);
 
             // External WM EnterFullscreen updates presentation to stored mode 2 (NEAREST) and emits FullscreenChanged(true).
@@ -1710,6 +2129,7 @@ mod tests {
         assert_eq!(
             polled.events,
             vec![
+                InputEvent::ToggleFullscreen,
                 InputEvent::ToggleFullscreen,
                 InputEvent::ToggleFullscreen,
                 InputEvent::ToggleFullscreen,
@@ -1830,6 +2250,87 @@ mod tests {
             render::SDL_LOGICAL_PRESENTATION_LETTERBOX
         );
         assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 presentation device"]
+    fn cursor_auto_hide_wakes_on_input_pin_overlay_and_restores_on_drop() -> Result<()> {
+        use sdl3::sys::events::{SDL_Event, SDL_EventType, SDL_MouseMotionEvent, SDL_PushEvent};
+
+        let _guard = SDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut window = open_test_window()?;
+        let win_id = window.canvas.window().id();
+        let _ = window.poll_input()?;
+
+        // Startup: SDL cursor is visible, and releasing `$SYSTEM_show_cursor` (`false`) must NOT
+        // immediately hide it.
+        assert!(unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+        window.set_cursor_visible(true)?;
+        window.set_cursor_visible(false)?;
+        assert!(unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+
+        // Enable auto-hide (unlocked gameplay) and advance clock past 5s -> SDL hides cursor.
+        window.set_cursor_auto_hide_allowed(true)?;
+        let future = Instant::now() + CURSOR_IDLE_HIDE_TIMEOUT;
+        window.cursor.tick(future, apply_sdl_cursor_visible)?;
+        assert!(!unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+
+        // Moving the mouse (even in a letterbox margin) immediately wakes SDL cursor.
+        unsafe {
+            let mut motion = SDL_Event {
+                motion: SDL_MouseMotionEvent {
+                    r#type: SDL_EventType::MOUSE_MOTION,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    x: 12.0,
+                    y: 34.0,
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut motion));
+        }
+        let _ = window.poll_input()?;
+        assert!(unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+
+        // Hide again, then verify `warp_pointer` wakes cursor.
+        window.cursor.tick(
+            Instant::now() + CURSOR_IDLE_HIDE_TIMEOUT,
+            apply_sdl_cursor_visible,
+        )?;
+        assert!(!unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+        window.warp_pointer((100, 100))?;
+        assert!(unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+
+        // Hide again, then verify `$SYSTEM_show_cursor = true` (`set_cursor_visible(true)`) wakes it.
+        window.cursor.tick(
+            Instant::now() + CURSOR_IDLE_HIDE_TIMEOUT,
+            apply_sdl_cursor_visible,
+        )?;
+        assert!(!unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+        window.set_cursor_visible(true)?;
+        assert!(unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+        window.set_cursor_visible(false)?;
+
+        // Hide again, then verify opening overlay/menu (`set_cursor_auto_hide_allowed(false)`) wakes it.
+        window.cursor.tick(
+            Instant::now() + CURSOR_IDLE_HIDE_TIMEOUT,
+            apply_sdl_cursor_visible,
+        )?;
+        assert!(!unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+        window.set_cursor_auto_hide_allowed(false)?;
+        assert!(unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+
+        // Hide one final time and drop GameWindow while keeping the SDL video subsystem alive ->
+        // `Drop` must restore `SDL_ShowCursor()` (`0x455F46`) before releasing the window.
+        let _video_keepalive = window.canvas.window().subsystem().clone();
+        window.set_cursor_auto_hide_allowed(true)?;
+        window.cursor.tick(
+            Instant::now() + CURSOR_IDLE_HIDE_TIMEOUT,
+            apply_sdl_cursor_visible,
+        )?;
+        assert!(!unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
+        drop(window);
+        assert!(unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
         Ok(())
     }
 }

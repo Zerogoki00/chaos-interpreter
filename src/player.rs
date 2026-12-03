@@ -134,6 +134,9 @@ fn validate_external_url(target: &[u8]) -> Option<&str> {
 trait WindowControl {
     fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()>;
     fn set_cursor_visible(&mut self, visible: bool) -> Result<()>;
+    fn set_cursor_auto_hide_allowed(&mut self, _allowed: bool) -> Result<()> {
+        Ok(())
+    }
     fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()>;
     fn open_external(&mut self, _url: &str) -> Result<()> {
         Ok(())
@@ -167,6 +170,10 @@ impl WindowControl for nss_emulator::window::GameWindow {
 
     fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
         Self::set_cursor_visible(self, visible)
+    }
+
+    fn set_cursor_auto_hide_allowed(&mut self, allowed: bool) -> Result<()> {
+        Self::set_cursor_auto_hide_allowed(self, allowed)
     }
 
     fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
@@ -492,6 +499,7 @@ impl<'a> PlayerSession<'a> {
             eprintln!("warning: failed to load common variables: {err:#}");
         }
         handle_host_requests(&requests, Some(window), trace)?;
+        window.set_cursor_auto_hide_allowed(vm.cursor_auto_hide_allowed())?;
         Ok(Self {
             context,
             save_dir,
@@ -550,6 +558,7 @@ impl<'a> PlayerSession<'a> {
         if next.show_cursor != prev_cursor {
             window.set_cursor_visible(next.show_cursor)?;
         }
+        window.set_cursor_auto_hide_allowed(self.vm().cursor_auto_hide_allowed())?;
         Ok(())
     }
 
@@ -580,6 +589,7 @@ impl<'a> PlayerSession<'a> {
             })?;
         match action {
             HostAction::Continue => {
+                window.set_cursor_auto_hide_allowed(self.vm().cursor_auto_hide_allowed())?;
                 if self.vm().position().is_none() {
                     Ok(FrameStatus::Exit)
                 } else {
@@ -1130,7 +1140,7 @@ chapter main {
         // After Load(1) rolls guest time back from 250ms to 50ms, Wait(200) runs again to 250ms.
         #stage = 1;
         // Set scenario-only window overrides, then Reset -- window must reconcile back!
-        $SYSTEM_show_cursor = false;
+        $SYSTEM_show_cursor = true;
         $SYSTEM_video_aspect_fixed = 2;
         Save(0);
         Reset();
@@ -1171,10 +1181,10 @@ chapter main {
             FrameStatus::Present
         );
         assert_eq!(session.vm().guest_time_ms(), 66);
-        // Frame 5 (t=476, delta=+200 -> guest 266 >= 250): wakes Wait(200), sets cursor=false & aspect=2, calls Reset()!
+        // Frame 5 (t=476, delta=+200 -> guest 266 >= 250): wakes Wait(200), sets cursor=true & aspect=2, calls Reset()!
         assert_eq!(session.step_frame(476, &[], &mut win)?, FrameStatus::Reset);
-        // Reset reconciled scenario-only cursor=false -> true and aspect=2 -> 0, while keeping common fullscreen=true!
-        assert_eq!(win.cursor, vec![false, true]);
+        // Reset reconciled scenario-only cursor=true -> false and aspect=2 -> 0, while keeping common fullscreen=true!
+        assert_eq!(win.cursor, vec![true, false]);
         assert_eq!(win.aspect, vec![2, 0]);
         assert_eq!(win.fullscreen, vec![true]);
         // Frame 6 & 7: freshly reset VM loads #stage=1 from common.json, waits 50ms, and executes Exit().
@@ -1654,8 +1664,149 @@ chapter main {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn player_session_tracks_cursor_auto_hide_across_locks_choices_and_overlays() -> Result<()> {
+        use nss_emulator::window::InputEvent;
+
+        #[derive(Default)]
+        struct CursorWindow {
+            pinned: Vec<bool>,
+            auto_hide: Vec<bool>,
+        }
+        impl WindowControl for CursorWindow {
+            fn set_fullscreen(&mut self, _fullscreen: bool) -> Result<()> {
+                Ok(())
+            }
+            fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+                self.pinned.push(visible);
+                Ok(())
+            }
+            fn set_cursor_auto_hide_allowed(&mut self, allowed: bool) -> Result<()> {
+                self.auto_hide.push(allowed);
+                Ok(())
+            }
+            fn set_video_aspect_mode(&mut self, _mode: i32) -> Result<()> {
+                Ok(())
+            }
+            fn warp_pointer(&mut self, _point: (i32, i32)) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempdir()?;
+        let save_dir = tempdir()?;
+        fs::create_dir_all(dir.path().join("system"))?;
+        fs::write(dir.path().join("system/system.ini"), b"[script]\r\n")?;
+        fs::write(
+            dir.path().join("menu.nss"),
+            br#"
+chapter main {
+    $SYSTEM_menu_enable = true;
+    WaitKey();
+    $SYSTEM_menu_enable = false;
+}
+"#,
+        )?;
+        fs::write(
+            dir.path().join("main.nss"),
+            br#"
+chapter main {
+    $SYSTEM_script_menu = "menu.nss";
+    $SYSTEM_menu_lock = true;
+    WaitKey();
+    $SYSTEM_menu_lock = false;
+    WaitKey();
+    // Mirrors `function_select.nss` / `function_karte.nss`: pin true during choice, then false.
+    $SYSTEM_show_cursor = true;
+    WaitKey();
+    $SYSTEM_show_cursor = false;
+    WaitKey();
+}
+"#,
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+        let mut win = CursorWindow::default();
+        let mut session = PlayerSession::new(
+            &ctx,
+            Arc::clone(&vfs),
+            save_dir.path().to_path_buf(),
+            false,
+            &mut win,
+        )?;
+        // Title / menu-locked screen disables auto-hide.
+        assert_eq!(session.step_frame(0, &[], &mut win)?, FrameStatus::Present);
+        assert_eq!(win.auto_hide.last().copied(), Some(false));
+
+        // Unlocked gameplay allows 5s auto-hide.
+        assert_eq!(
+            session.step_frame(
+                16,
+                &[InputEvent::KeyPressed(
+                    nss_emulator::window::WindowKey::Other
+                )],
+                &mut win,
+            )?,
+            FrameStatus::Present
+        );
+        assert_eq!(win.auto_hide.last().copied(), Some(true));
+
+        // Choice enters (`$SYSTEM_show_cursor = true`) -> pins cursor, disables auto-hide.
+        assert_eq!(
+            session.step_frame(
+                32,
+                &[InputEvent::KeyPressed(
+                    nss_emulator::window::WindowKey::Other
+                )],
+                &mut win,
+            )?,
+            FrameStatus::Present
+        );
+        assert_eq!(win.pinned, vec![true]);
+        assert_eq!(win.auto_hide.last().copied(), Some(false));
+
+        // Choice ends (`$SYSTEM_show_cursor = false`) -> releases pin, allows auto-hide.
+        assert_eq!(
+            session.step_frame(
+                48,
+                &[InputEvent::KeyPressed(
+                    nss_emulator::window::WindowKey::Other
+                )],
+                &mut win,
+            )?,
+            FrameStatus::Present
+        );
+        assert_eq!(win.pinned, vec![true, false]);
+        assert_eq!(win.auto_hide.last().copied(), Some(true));
+
+        // Right-click opens menu overlay -> disables auto-hide so cursor is guaranteed visible.
+        assert_eq!(
+            session.step_frame(64, &[InputEvent::RightClick], &mut win)?,
+            FrameStatus::Present
+        );
+        assert!(session.vm().is_overlay_active());
+        assert_eq!(win.auto_hide.last().copied(), Some(false));
+
+        // Closing menu overlay returns to unlocked gameplay -> re-enables auto-hide.
+        assert_eq!(
+            session.step_frame(
+                80,
+                &[InputEvent::KeyPressed(
+                    nss_emulator::window::WindowKey::Other
+                )],
+                &mut win,
+            )?,
+            FrameStatus::Present
+        );
+        assert!(!session.vm().is_overlay_active());
+        assert_eq!(win.auto_hide.last().copied(), Some(true));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "requires a Vulkan 1.1 presentation device"]
     fn player_session_real_window_fullscreen_startup_and_reset_reconcile() -> Result<()> {
+        use anyhow::Context;
         use nss_emulator::save::{
             CommonSnapshot, GuestBytes, SavedValue, SavedVar, SCHEMA_VERSION,
         };
@@ -1669,12 +1820,42 @@ chapter main {
                 }
             }
         }
+        fn env_nonempty(name: &str) -> bool {
+            std::env::var_os(name).is_some_and(|value| !value.is_empty())
+        }
+        fn open_test_window(title: &str) -> Result<GameWindow> {
+            if env_nonempty("SDL_VIDEODRIVER") || env_nonempty("SDL_VIDEO_DRIVER") {
+                return GameWindow::new(title);
+            }
+            let offscreen = {
+                let _reset = ResetDriverHint;
+                unsafe {
+                    sdl3::sys::hints::SDL_SetHintWithPriority(
+                        sdl3::sys::hints::SDL_HINT_VIDEO_DRIVER,
+                        c"offscreen".as_ptr(),
+                        sdl3::sys::hints::SDL_HINT_OVERRIDE,
+                    );
+                }
+                GameWindow::new(title)
+            };
+            match offscreen {
+                Ok(window) => Ok(window),
+                Err(err) if env_nonempty("DISPLAY") || env_nonempty("WAYLAND_DISPLAY") => {
+                    GameWindow::new(title)
+                        .with_context(|| format!("offscreen also failed: {err:#}"))
+                }
+                Err(err) => Err(err),
+            }
+        }
+
         let dir = tempdir()?;
         fs::write(
             dir.path().join("boot.nss"),
             br#"
 chapter main {
     if (#did_reset == 0) {
+        $SYSTEM_show_cursor = true;
+        $SYSTEM_show_cursor = false;
         WaitKey();
         #did_reset = 1;
         $SYSTEM_video_aspect_fixed = 3;
@@ -1688,18 +1869,6 @@ chapter main {
         let ctx = ScriptContext::load(&vfs, b"boot.nss", b"main")?;
 
         for aspect_mode in [0, 2] {
-            let _reset_hint = ResetDriverHint;
-            if std::env::var_os("SDL_VIDEODRIVER").is_none()
-                && std::env::var_os("SDL_VIDEO_DRIVER").is_none()
-            {
-                unsafe {
-                    sdl3::sys::hints::SDL_SetHintWithPriority(
-                        sdl3::sys::hints::SDL_HINT_VIDEO_DRIVER,
-                        c"offscreen".as_ptr(),
-                        sdl3::sys::hints::SDL_HINT_OVERRIDE,
-                    );
-                }
-            }
             let save_dir = tempdir()?;
             let store = DiskSaveStore::new(save_dir.path().to_path_buf());
             let seeded = CommonSnapshot {
@@ -1718,7 +1887,7 @@ chapter main {
             };
             store.write_common(&seeded.to_json_bytes()?)?;
 
-            let mut window = GameWindow::new("startup fullscreen test")?;
+            let mut window = open_test_window("startup fullscreen test")?;
             let mut session = PlayerSession::new(
                 &ctx,
                 Arc::clone(&vfs),
@@ -1730,7 +1899,8 @@ chapter main {
             assert_eq!(session.vm().system().video_aspect_fixed, aspect_mode);
 
             // Frame 1: polling the real GameWindow after startup SetFullscreen(true) must NOT
-            // emit a spurious FullscreenChanged event or race with PlayerSession::build.
+            // emit a spurious FullscreenChanged event or race with PlayerSession::build, and
+            // `$SYSTEM_show_cursor = true; $SYSTEM_show_cursor = false;` must NOT hide the cursor.
             let polled = window.poll_input()?;
             assert!(
                 !polled
@@ -1743,6 +1913,10 @@ chapter main {
             assert_eq!(
                 session.step_frame(16, &polled.events, &mut window)?,
                 FrameStatus::Present
+            );
+            assert!(
+                unsafe { sdl3::sys::mouse::SDL_CursorVisible() },
+                "cursor must stay visible immediately after $SYSTEM_show_cursor = false"
             );
             window.present(&vec![0u8; nss_emulator::render::FRAME_BYTES])?;
 
@@ -1762,6 +1936,7 @@ chapter main {
             );
             assert!(!session.vm().system().window_full);
             assert_eq!(session.vm().system().video_aspect_fixed, aspect_mode);
+            assert!(unsafe { sdl3::sys::mouse::SDL_CursorVisible() });
             let after_reset = window.poll_input()?;
             assert!(
                 !after_reset
