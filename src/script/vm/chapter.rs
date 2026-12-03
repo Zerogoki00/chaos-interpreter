@@ -398,7 +398,10 @@ impl Vm {
                     Activation::new_grouped(id, frame_body, chapter, Some(Rc::from(qualified)));
                 let ctx = self.active_ctx_mut();
                 let process = &mut ctx.processes[running];
-                process.stack.last_mut().unwrap().pc = resume;
+                let Some(top) = process.stack.last_mut() else {
+                    return Ok(Action::Skip);
+                };
+                top.pc = resume;
                 process.stack.push(activation);
                 if running == 0 {
                     ctx.needs_present_process_sync = true;
@@ -471,7 +474,9 @@ impl Vm {
                     Activation::new_grouped(id, frame_body, chapter, Some(Rc::from(qualified)));
                 let ctx = self.active_ctx_mut();
                 let process = &mut ctx.processes[running];
-                process.stack.pop();
+                if process.stack.pop().is_none() {
+                    return Ok(Action::Skip);
+                }
                 process.stack.push(activation);
                 if running == 0 {
                     ctx.needs_present_process_sync = true;
@@ -515,12 +520,13 @@ impl Vm {
             )
         };
 
-        let mut deleted_same_context_scene = false;
+        let mut modified_scene = false;
         if has_caller && (external || kind == Kind::Chapter || owns_group) {
             let (scene, host) = self.active_scene_and_host_mut();
             if let Some(scene) = scene {
                 if external {
                     scene.drop_manager(frame_chapter.instance, host.audio_mut());
+                    modified_scene = true;
                 } else {
                     let scope = SceneScope::new(frame_chapter.instance, frame_prefix.as_deref());
                     scene.execute_command_in(
@@ -529,11 +535,11 @@ impl Vm {
                         &[frame_prefix.as_deref().unwrap_or(b"*").into()],
                         host.audio_mut(),
                     )?;
-                    deleted_same_context_scene = true;
+                    modified_scene = true;
                 }
             }
         }
-        if deleted_same_context_scene {
+        if modified_scene {
             self.reconcile_inline_workers();
         }
         self.sync_backlog_enabled();
@@ -542,7 +548,10 @@ impl Vm {
             let ctx = self.active_ctx_mut();
             let clock_ms = ctx.clock_ms;
             let process = &mut ctx.processes[running];
-            let chapter = process.stack.pop().unwrap().chapter;
+            let Some(popped) = process.stack.pop() else {
+                return Ok(());
+            };
+            let chapter = popped.chapter;
             let stack_empty = process.stack.is_empty();
             let finished_object = stack_empty.then_some(process.object_id).flatten();
             let finished_inline = stack_empty.then(|| process.inline_owner.take()).flatten();
@@ -619,7 +628,7 @@ impl Vm {
                 }
             }
         }
-        self.sync_backlog_enabled();
+        self.reconcile_inline_workers();
     }
 }
 

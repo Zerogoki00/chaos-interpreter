@@ -560,50 +560,58 @@ impl Vm {
     /// Retire any inline `{...}` workers whose owning `Text` object no longer exists in the scene,
     /// and clear stale `Backlog::enabled` if the last `BacklogView` was removed or replaced.
     pub(super) fn reconcile_inline_workers(&mut self) {
-        let doomed: Vec<usize> = {
-            let ctx = self.active_ctx();
-            ctx.scene.as_ref().map_or_else(Vec::new, |scene| {
-                ctx.processes
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter_map(|(i, p)| {
-                        let owner = p.inline_owner?;
-                        scene.node(owner).is_none().then_some(i)
-                    })
-                    .collect()
-            })
-        };
-        for i in doomed {
-            self.cleanup_worker_external_chapters(i);
-            let ctx = self.active_ctx_mut();
-            ctx.processes[i].stop();
-            ctx.processes[i].inline_owner = None;
-            ctx.processes[i].prefix = None;
+        loop {
+            let doomed: Vec<usize> = {
+                let ctx = self.active_ctx();
+                ctx.scene.as_ref().map_or_else(Vec::new, |scene| {
+                    ctx.processes
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .filter_map(|(i, p)| {
+                            let owner = p.inline_owner?;
+                            scene.node(owner).is_none().then_some(i)
+                        })
+                        .collect()
+                })
+            };
+            if doomed.is_empty() {
+                break;
+            }
+            let mut external = Vec::new();
+            for i in doomed {
+                for ch in self.worker_external_chapters(i) {
+                    if !external.contains(&ch) {
+                        external.push(ch);
+                    }
+                }
+                let ctx = self.active_ctx_mut();
+                ctx.processes[i].stop();
+                ctx.processes[i].inline_owner = None;
+                ctx.processes[i].prefix = None;
+            }
+            for chapter in external {
+                self.cleanup_chapter_tree(chapter);
+            }
         }
         self.sync_backlog_enabled();
     }
 
-    /// Clean up any external chapters still active on worker `i`'s call stack before resetting or
-    /// retiring that worker.
-    fn cleanup_worker_external_chapters(&mut self, i: usize) {
-        let external: Vec<Chapter> = {
-            let ctx = self.active_ctx();
-            let Some(p) = ctx.processes.get(i) else {
-                return;
-            };
-            let base = p.chapter;
-            let mut chapters = Vec::new();
-            for act in p.stack.iter().rev() {
-                if act.chapter != base && !chapters.contains(&act.chapter) {
-                    chapters.push(act.chapter);
-                }
-            }
-            chapters
+    /// Collect any external chapters still active on worker `i`'s call stack so they can be
+    /// cleaned up after detaching or resetting that worker.
+    fn worker_external_chapters(&self, i: usize) -> Vec<Chapter> {
+        let ctx = self.active_ctx();
+        let Some(p) = ctx.processes.get(i) else {
+            return Vec::new();
         };
-        for chapter in external {
-            self.cleanup_chapter_tree(chapter);
+        let base = p.chapter;
+        let mut chapters = Vec::new();
+        for act in p.stack.iter().rev() {
+            if act.chapter != base && !chapters.contains(&act.chapter) {
+                chapters.push(act.chapter);
+            }
         }
+        chapters
     }
 
     /// Wake active `Wait(ms)` (`Wake::Time`) processes and rescale bounded `WaitAction` timeouts
@@ -1280,7 +1288,9 @@ impl Vm {
         match outcome {
             CommandOutcome::Continue => {
                 let ctx = self.active_ctx_mut();
-                ctx.processes[ctx.running].stack.last_mut().unwrap().pc = resume;
+                if let Some(top) = ctx.processes[ctx.running].stack.last_mut() {
+                    top.pc = resume;
+                }
             }
             CommandOutcome::Wait(kind) => {
                 let skip = !self.is_overlay_active() && self.system.skip != 0;
@@ -1290,14 +1300,17 @@ impl Vm {
                     Some(ov) => ov,
                     None => &mut self.gameplay,
                 };
+                if ctx.processes[ctx.running].stack.is_empty() {
+                    return Ok(());
+                }
                 let on = Wake::from_wait_kind(ctx.clock_ms, kind, mult);
                 let keep_waiting =
                     !on.ready(ctx.clock_ms, skip, mult, ctx.scene.as_ref().unwrap(), audio);
                 let process = &mut ctx.processes[ctx.running];
                 if keep_waiting {
                     process.wait = Some(Wait::Call { resume, on });
-                } else {
-                    process.stack.last_mut().unwrap().pc = resume;
+                } else if let Some(top) = process.stack.last_mut() {
+                    top.pc = resume;
                 }
             }
             CommandOutcome::LoadSave { slot, delete_after } => {
@@ -1452,7 +1465,7 @@ impl Vm {
                     let Some(i) = self.worker(id) else {
                         continue;
                     };
-                    self.cleanup_worker_external_chapters(i);
+                    let external = self.worker_external_chapters(i);
                     let entry = self.active_ctx().processes[i].entry;
                     let begin = self.sources.files[entry.slot].frames[entry.frame].begin;
                     let ctx = self.active_ctx_mut();
@@ -1464,15 +1477,21 @@ impl Vm {
                     if let Some(scene) = &mut ctx.scene {
                         scene.set_process_active(id, true);
                     }
+                    for chapter in external {
+                        self.cleanup_chapter_tree(chapter);
+                    }
                     cleared_wait = true;
                 }
                 ProcessEvent::Stop { id } => {
                     if let Some(i) = self.worker(id) {
-                        self.cleanup_worker_external_chapters(i);
+                        let external = self.worker_external_chapters(i);
                         let ctx = self.active_ctx_mut();
                         ctx.processes[i].stop();
                         if let Some(scene) = &mut ctx.scene {
                             scene.set_process_active(id, false);
+                        }
+                        for chapter in external {
+                            self.cleanup_chapter_tree(chapter);
                         }
                         cleared_wait = true;
                     }
@@ -1506,7 +1525,7 @@ impl Vm {
     }
 
     fn retire_worker(&mut self, i: usize) {
-        self.cleanup_worker_external_chapters(i);
+        let external = self.worker_external_chapters(i);
         let ctx = self.active_ctx_mut();
         let oid = ctx.processes[i].object_id;
         let inline_owner = ctx.processes[i].inline_owner.take();
@@ -1524,6 +1543,9 @@ impl Vm {
             if matches!(parent.wait, Some(Wait::Initializer(child)) if child == i) {
                 parent.wait = None;
             }
+        }
+        for chapter in external {
+            self.cleanup_chapter_tree(chapter);
         }
     }
 

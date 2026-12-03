@@ -169,7 +169,11 @@ impl Snapshot {
             current_col: vm.backlog.current_col,
             rows: vm.backlog.rows,
             lines: vm.backlog.lines,
-            enabled: vm.backlog.enabled,
+            enabled: vm.backlog.enabled
+                && gp
+                    .scene
+                    .as_ref()
+                    .is_some_and(crate::scene::Scene::has_backlog_view),
             dirty: vm.backlog.dirty,
             entries: vm
                 .backlog

@@ -352,6 +352,7 @@ impl Vm {
                         None => self.gameplay.scene.as_mut().unwrap(),
                     };
                     let audio = host.audio_mut();
+                    let mut load_res = Ok(());
                     for label in matched {
                         let end =
                             if file.bytes.get(label.end..).is_some_and(|s| {
@@ -366,7 +367,7 @@ impl Vm {
                         } else {
                             &[]
                         };
-                        scene.load_text_label(
+                        if let Err(err) = scene.load_text_label(
                             scope,
                             frame_name,
                             box_name,
@@ -381,9 +382,13 @@ impl Vm {
                             y_spacing,
                             &resolve_var,
                             audio,
-                        )?;
+                        ) {
+                            load_res = Err(err);
+                            break;
+                        }
                     }
                     self.reconcile_inline_workers();
+                    load_res?;
                 }
                 Ok(CommandOutcome::Continue)
             }
@@ -563,11 +568,11 @@ impl Vm {
                 self.backlog.clear();
                 let host = &mut self.host;
                 let backlog = &mut self.backlog;
-                let scene = match self.overlay.as_mut() {
-                    Some(ov) => ov.scene.as_mut(),
-                    None => self.gameplay.scene.as_mut(),
-                };
-                if let Some(scene) = scene {
+                if let Some(scene) = self.overlay.as_mut().and_then(|ov| ov.scene.as_mut()) {
+                    scene.stop_backlog_replays(host.audio_mut());
+                    scene.sync_backlog_views(backlog);
+                }
+                if let Some(scene) = self.gameplay.scene.as_mut() {
                     scene.stop_backlog_replays(host.audio_mut());
                     scene.sync_backlog_views(backlog);
                 }

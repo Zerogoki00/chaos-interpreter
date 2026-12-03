@@ -997,6 +997,416 @@ function Worker() {
 }
 
 #[test]
+fn backlog_enabled_edge_cases_inline_drop_worker_delete_failed_pos_snapshot_and_overlay_exit(
+) -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("ext_inline.nss"),
+        br#"
+chapter main {
+    CreateBacklog("inline_ext_log", 100);
+    $inline_ext_created = EnableBacklog();
+    Wait(500);
+}
+"#,
+    )?;
+    fs::write(
+        dir.path().join("sub_inline_return.nss"),
+        concat!(
+            "\r\nchapter main {\r\n",
+            "    CreateWindow(\"box10\", 100, 0, 0, 400, 200, false);\r\n",
+            "<PRE box10>\r\n",
+            "[t1]\r\n",
+            "A{\r\n",
+            "    call_chapter ext_inline.nss;\r\n",
+            "}B\r\n",
+            "</PRE>\r\n",
+            "    LoadText(\"main\", \"box10\", \"t1\", 400, 200, 0, 28);\r\n",
+            "    Request(\"@t1\", Enter);\r\n",
+            "    Wait(250);\r\n",
+            "}\r\n",
+        ),
+    )?;
+    fs::write(
+        dir.path().join("sub_inline_hold.nss"),
+        concat!(
+            "\r\nchapter main {\r\n",
+            "    CreateWindow(\"box10\", 100, 0, 0, 400, 200, false);\r\n",
+            "<PRE box10>\r\n",
+            "[t2]\r\n",
+            "A{\r\n",
+            "    call_chapter ext_inline.nss;\r\n",
+            "}B\r\n",
+            "</PRE>\r\n",
+            "    LoadText(\"main\", \"box10\", \"t2\", 400, 200, 0, 28);\r\n",
+            "    Request(\"@t2\", Enter);\r\n",
+            "    Wait(600);\r\n",
+            "}\r\n",
+        ),
+    )?;
+    fs::write(
+        dir.path().join("worker_ext.nss"),
+        br#"
+chapter main {
+    CreateBacklog("worker_ext_log", 100);
+    Wait(500);
+}
+"#,
+    )?;
+    fs::write(
+        dir.path().join("ov_exit.nss"),
+        br#"
+chapter main {
+    CreateBacklog("ov_log", 100);
+    WaitKey();
+    Exit();
+}
+"#,
+    )?;
+    fs::write(
+        dir.path().join("main.nss"),
+        concat!(
+            "\r\nchapter main {\r\n",
+            "    SetBacklog(\"Line one\", null, null);\r\n",
+            "\r\n",
+            "    // 1a. External chapter dropped by `return_frame()` (`drop_manager`) owning a Text whose\r\n",
+            "    //     inline worker (tagged with foreground's chapter) entered an external chapter owning\r\n",
+            "    //     the only BacklogView.\r\n",
+            "    CreateProcess(\"wp_ret\", 0, 0, 0, \"InlineReturnWorker\");\r\n",
+            "    Request(\"wp_ret\", Start);\r\n",
+            "    Wait(180);\r\n",
+            "    $during_inline_ret = EnableBacklog();\r\n",
+            "    Wait(120);\r\n",
+            "    $after_inline_ret = EnableBacklog();\r\n",
+            "    CreateBacklog(\"after_inline_ret\", 100);\r\n",
+            "    $recreated_inline_ret = EnableBacklog();\r\n",
+            "    Delete(\"after_inline_ret\");\r\n",
+            "\r\n",
+            "    // 1b. Same nested inline-worker external chapter, torn down via `Delete(\"wp_hold\")`\r\n",
+            "    //     (`cleanup_chapter_tree()` -> `drop_manager`).\r\n",
+            "    CreateProcess(\"wp_hold\", 0, 0, 0, \"InlineHoldWorker\");\r\n",
+            "    Request(\"wp_hold\", Start);\r\n",
+            "    Wait(180);\r\n",
+            "    $during_inline_hold = EnableBacklog();\r\n",
+            "    Delete(\"wp_hold\");\r\n",
+            "    $after_inline_del = EnableBacklog();\r\n",
+            "    CreateBacklog(\"after_inline_del\", 100);\r\n",
+            "    $recreated_inline_del = EnableBacklog();\r\n",
+            "    Delete(\"after_inline_del\");\r\n",
+            "\r\n",
+            "    // 1c. Inline worker deleting its own owning Text object must retire cleanly without panicking.\r\n",
+            "    CreateWindow(\"self_box\", 100, 0, 0, 400, 200, false);\r\n",
+            "<PRE self_box>\r\n",
+            "[self_text]\r\n",
+            "A{\r\n",
+            "    $self_del_started = 1;\r\n",
+            "    Delete(\"@self_text\");\r\n",
+            "    $self_del_after = 99;\r\n",
+            "}B\r\n",
+            "</PRE>\r\n",
+            "    LoadText(\"main\", \"self_box\", \"self_text\", 400, 200, 0, 28);\r\n",
+            "    Request(\"@self_text\", Enter);\r\n",
+            "    Wait(200);\r\n",
+            "\r\n",
+            "    // 2a. `Delete(\"wp_del\")` retiring a worker inside an external chapter owning the BacklogView.\r\n",
+            "    CreateProcess(\"wp_del\", 0, 0, 0, \"ExtWorker\");\r\n",
+            "    Request(\"wp_del\", Start);\r\n",
+            "    Wait(10);\r\n",
+            "    Delete(\"wp_del\");\r\n",
+            "    $after_wp_del = EnableBacklog();\r\n",
+            "    CreateBacklog(\"after_wp_del\", 100);\r\n",
+            "    $recreated_wp_del = EnableBacklog();\r\n",
+            "    Delete(\"after_wp_del\");\r\n",
+            "\r\n",
+            "    // 2b. `CreateProcess` replacing a worker by name and by shared function entry.\r\n",
+            "    CreateProcess(\"wp_rep\", 0, 0, 0, \"ExtWorker\");\r\n",
+            "    Request(\"wp_rep\", Start);\r\n",
+            "    Wait(10);\r\n",
+            "    CreateProcess(\"wp_rep\", 0, 0, 0, \"IdleWorker\");\r\n",
+            "    $after_wp_name_rep = EnableBacklog();\r\n",
+            "    CreateBacklog(\"after_wp_name_rep\", 100);\r\n",
+            "    $recreated_wp_name_rep = EnableBacklog();\r\n",
+            "    Delete(\"after_wp_name_rep\");\r\n",
+            "\r\n",
+            "    CreateProcess(\"wp_fn1\", 0, 0, 0, \"ExtWorker\");\r\n",
+            "    Request(\"wp_fn1\", Start);\r\n",
+            "    Wait(10);\r\n",
+            "    CreateProcess(\"wp_fn2\", 0, 0, 0, \"ExtWorker\");\r\n",
+            "    $after_wp_fn_rep = EnableBacklog();\r\n",
+            "    CreateBacklog(\"after_wp_fn_rep\", 100);\r\n",
+            "    $recreated_wp_fn_rep = EnableBacklog();\r\n",
+            "    Delete(\"after_wp_fn_rep\");\r\n",
+            "\r\n",
+            "    // 3. Failed-position `CreateCamera` / `CreateEffect` (`remove_at` without replacement insert).\r\n",
+            "    CreateBacklog(\"bad_pos_cam\", 100);\r\n",
+            "    CreateCamera(\"bad_pos_cam\", \"INVALID_POS\", 0, 0);\r\n",
+            "    $after_bad_cam = EnableBacklog();\r\n",
+            "    CreateBacklog(\"bad_pos_eff\", 100);\r\n",
+            "    $recreated_after_cam = EnableBacklog();\r\n",
+            "    CreateEffect(\"bad_pos_eff\", 100, \"INVALID_POS\", 0, 32, 32, \"Lens\");\r\n",
+            "    $after_bad_eff = EnableBacklog();\r\n",
+            "    CreateBacklog(\"after_bad_eff\", 100);\r\n",
+            "    $recreated_after_eff = EnableBacklog();\r\n",
+            "    Delete(\"after_bad_eff\");\r\n",
+            "\r\n",
+            "    WaitKey();\r\n",
+            "    CreateBacklog(\"after_restore\", 100);\r\n",
+            "    $recreated_after_restore = EnableBacklog();\r\n",
+            "}\r\n",
+            "\r\n",
+            "function InlineReturnWorker() {\r\n",
+            "    call_chapter sub_inline_return.nss;\r\n",
+            "}\r\n",
+            "\r\n",
+            "function InlineHoldWorker() {\r\n",
+            "    call_chapter sub_inline_hold.nss;\r\n",
+            "}\r\n",
+            "\r\n",
+            "function ExtWorker() {\r\n",
+            "    call_chapter worker_ext.nss;\r\n",
+            "}\r\n",
+            "\r\n",
+            "function IdleWorker() {\r\n",
+            "    Wait(10);\r\n",
+            "}\r\n",
+        ),
+    )?;
+
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let mut vm = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+
+    for _ in 0..400 {
+        run_until_pause(&mut vm, 5_000)?;
+        if vm.variables.get(b"$recreated_after_eff").is_some() {
+            break;
+        }
+        let now = vm.guest_time_ms();
+        let next = vm
+            .next_deadline()
+            .map_or(now.saturating_add(10), |d| d.min(now.saturating_add(20)));
+        vm.advance_to(next.max(now.saturating_add(1)))?;
+    }
+
+    assert_eq!(
+        vm.variables.get(b"$inline_ext_created"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$during_inline_ret"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_inline_ret"),
+        Some(&Value::Number(0.0)),
+        "returning from external chapter owning Text with inline-spawned BacklogView must clear EnableBacklog()"
+    );
+    assert_eq!(
+        vm.variables.get(b"$recreated_inline_ret"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$during_inline_hold"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_inline_del"),
+        Some(&Value::Number(0.0)),
+        "Delete(worker) tearing down Text with inline-spawned BacklogView must clear EnableBacklog()"
+    );
+    assert_eq!(
+        vm.variables.get(b"$recreated_inline_del"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$self_del_started"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$self_del_after"),
+        None,
+        "inline worker that deletes its own owning Text must stop immediately without continuing or panicking"
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_wp_del"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$recreated_wp_del"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_wp_name_rep"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$recreated_wp_name_rep"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_wp_fn_rep"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$recreated_wp_fn_rep"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_bad_cam"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$recreated_after_cam"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$after_bad_eff"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        vm.variables.get(b"$recreated_after_eff"),
+        Some(&Value::Number(1.0))
+    );
+
+    // 4. Overlay owns the only BacklogView: Snapshot::capture must NOT persist stale enabled=true,
+    //    Snapshot::restore must clear stale enabled=true from legacy JSON, and Exit() in overlay
+    //    must clear vm.backlog.enabled().
+    assert!(!vm.backlog.enabled());
+    assert!(vm.open_overlay(b"ov_exit.nss", true)?);
+    run_until_pause(&mut vm, 500)?;
+    assert!(vm.backlog.enabled());
+    assert!(vm.active_scene().unwrap().backlog_view(b"ov_log").is_some());
+    assert!(!vm.gameplay_scene().unwrap().has_backlog_view());
+
+    let mut snap = vm.save_snapshot()?;
+    assert!(
+        !snap.backlog.enabled,
+        "gameplay Snapshot::capture must not record backlog.enabled=true from an overlay-only BacklogView"
+    );
+
+    // Simulate a legacy/hand-crafted JSON snapshot with stale `backlog.enabled = true` and no
+    // gameplay `Object::Backlog`, restore into a fresh VM, and verify CreateBacklog succeeds.
+    snap.backlog.enabled = true;
+    let json = snap.to_json_bytes()?;
+    let parsed = Snapshot::from_json_bytes(&json)?;
+    let mut vm2 = Vm::with_vfs(&ctx, Arc::clone(&vfs));
+    vm2.restore_snapshot(&parsed)?;
+    assert!(
+        !vm2.backlog.enabled(),
+        "Snapshot::restore must clear stale backlog.enabled when restored scene has no BacklogView"
+    );
+    vm2.key_pressed();
+    run_until_pause(&mut vm2, 500)?;
+    assert_eq!(
+        vm2.variables.get(b"$recreated_after_restore"),
+        Some(&Value::Number(1.0))
+    );
+    assert!(vm2
+        .active_scene()
+        .unwrap()
+        .backlog_view(b"after_restore")
+        .is_some());
+
+    // Finally resume overlay to `Exit()` (`teardown_all_contexts()`): `backlog.enabled()` clears.
+    vm.key_pressed();
+    run_until_pause(&mut vm, 500)?;
+    assert!(!vm.is_overlay_active());
+    assert!(
+        !vm.backlog.enabled(),
+        "Exit() from an overlay holding the only BacklogView must clear backlog.enabled()"
+    );
+    Ok(())
+}
+
+#[test]
+fn overlay_clear_backlog_stops_gameplay_replays_and_syncs_gameplay_views() -> Result<()> {
+    let dir = tempdir()?;
+    write_sine_wav(&dir.path().join("voice/v1.wav"), 22_050, 500, 440.0)?;
+    fs::write(
+        dir.path().join("ov_clear.nss"),
+        br#"
+chapter main {
+    ClearBacklog();
+}
+"#,
+    )?;
+    fs::write(
+        dir.path().join("main.nss"),
+        br#"
+chapter main {
+    SetBacklog("Voiced line", "voice/v1", "cls");
+    CreateBacklog("gp_log", 100);
+    WaitKey();
+}
+"#,
+    )?;
+
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+    let mut vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    run_until_pause(&mut vm, 500)?;
+
+    let (btn_x, btn_y) = {
+        let bv = vm
+            .gameplay_scene()
+            .unwrap()
+            .backlog_view(b"gp_log")
+            .expect("gp_log created");
+        assert_eq!(bv.visible_row_count, 1);
+        assert_eq!(bv.visible_voices.len(), 1);
+        let btn = &bv.visible_voices[0];
+        (btn.x + 2, btn.y + 2)
+    };
+    vm.pointer_press(Some((btn_x, btn_y)));
+    vm.pointer_release(Some((btn_x, btn_y)));
+    let replay_sid = vm
+        .gameplay_scene()
+        .unwrap()
+        .backlog_view(b"gp_log")
+        .unwrap()
+        .replay_sound_id()
+        .expect("voice replay started");
+    assert!(vm.host().audio().is_playing(replay_sid));
+
+    // Open overlay (suspending gameplay replay), run `ClearBacklog()`, and close overlay.
+    assert!(vm.open_overlay(b"ov_clear.nss", true)?);
+    run_until_pause(&mut vm, 500)?;
+    assert!(!vm.is_overlay_active());
+
+    let bv = vm
+        .gameplay_scene()
+        .unwrap()
+        .backlog_view(b"gp_log")
+        .expect("gp_log still exists");
+    assert_eq!(
+        bv.replay_sound_id(),
+        None,
+        "overlay ClearBacklog() must stop and clear gameplay BacklogView voice replay"
+    );
+    assert!(
+        !vm.host().audio().is_playing(replay_sid),
+        "cleared gameplay backlog voice replay must not resume when overlay closes"
+    );
+    assert_eq!(
+        bv.visible_row_count, 0,
+        "overlay ClearBacklog() must re-render gameplay BacklogView to empty"
+    );
+    assert!(
+        bv.visible_voices.is_empty(),
+        "overlay ClearBacklog() must clear stale gameplay BacklogView voice buttons"
+    );
+    assert!(
+        bv.surface.pixels.iter().all(|&b| b == 0),
+        "overlay ClearBacklog() must clear stale gameplay BacklogView pixels"
+    );
+    Ok(())
+}
+
+#[test]
 fn system_persistence_commands_datetime_writefile_cursorposition_system_and_delete_save(
 ) -> Result<()> {
     let dir = tempdir()?;
