@@ -41,6 +41,8 @@ pub struct Vulkan {
     cube_targets: GpuBuffer,
     lens_snapshot: GpuBuffer,
     readback_buffer: GpuBuffer,
+    #[cfg(test)]
+    fail_after_cube_prepare: bool,
     device: VulkanDevice,
 }
 
@@ -115,6 +117,8 @@ impl Vulkan {
             cube_targets,
             lens_snapshot,
             readback_buffer,
+            #[cfg(test)]
+            fail_after_cube_prepare: false,
             device,
         };
         gpu.init_pipelines()?;
@@ -398,6 +402,10 @@ impl Vulkan {
         } else {
             None
         };
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_after_cube_prepare) {
+            anyhow::bail!("injected post-prepare compose failure");
+        }
         if upload.has_lens && self.lens_snapshot.size < FRAME_BYTES as u64 {
             self.lens_snapshot = GpuBuffer::new(
                 &self.device,
@@ -546,12 +554,17 @@ impl Vulkan {
             )?;
             record(device, self.cmd);
             device.end_command_buffer(self.cmd)?;
+            // Defensive reset (valid no-op when unsignaled) in case a previous reset_fences failed.
+            device.reset_fences(&[self.fence])?;
             let commands = [self.cmd];
             let submits = [vk::SubmitInfo::default().command_buffers(&commands)];
             device.queue_submit(self.device.queue, &submits, self.fence)?;
             let wait = device.wait_for_fences(&[self.fence], true, u64::MAX);
             if wait.is_ok() {
                 device.reset_fences(&[self.fence])?;
+            } else if device.device_wait_idle().is_ok() {
+                // Ensure in-flight command buffers finish before callers drop staging/retired/cached resources.
+                let _ = device.reset_fences(&[self.fence]);
             }
             wait?;
         }
@@ -678,6 +691,200 @@ mod tests {
         let frame3 = gpu.compose(0xFF00_0000, &[make_cube_layer(1)])?.to_vec();
         assert_eq!(gpu.cube_pass.as_ref().unwrap().cached_face_count(), 6);
         assert_eq!(frame1, frame3);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 compute device"]
+    fn same_frame_conflicting_cube_face_revision_does_not_clobber_or_hazard() -> Result<()> {
+        let mut gpu = Vulkan::new()?;
+        if !gpu.has_graphics_cube_pass() {
+            return Ok(());
+        }
+        let red_pixels = [0u8, 0, 255, 255].repeat(8 * 8);
+        let blue_pixels = [255u8, 0, 0, 255].repeat(8 * 8);
+        let shared_id = SurfaceId(9001);
+        fn make_cube<'a>(pixels: &'a [u8], id: SurfaceId, revision: u64, dest: Rect) -> Layer<'a> {
+            Layer {
+                surface: Surface::Cube(CubeSpec {
+                    faces: std::array::from_fn(|_| CubeFace {
+                        pixels,
+                        size: 8,
+                        stride: 32,
+                        key: Some(SurfaceKey { id, revision }),
+                    }),
+                    pos: [0, 0, 0],
+                    rot_deg: [0.0, 0.0, 0.0],
+                    scale: [1000, 1000, 1000],
+                    fov_deg: 60,
+                }),
+                destination: dest,
+                clip: None,
+                has_alpha: false,
+                opacity: 255,
+                mode: BlendMode::Normal,
+                smoothing: false,
+                mask: None,
+                transition: None,
+            }
+        }
+        let layers = [
+            make_cube(
+                &red_pixels,
+                shared_id,
+                1,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 600,
+                },
+            ),
+            make_cube(
+                &blue_pixels,
+                shared_id,
+                2,
+                Rect {
+                    x: 400,
+                    y: 0,
+                    width: 400,
+                    height: 600,
+                },
+            ),
+        ];
+        let mut cpu = vec![0u8; FRAME_BYTES];
+        crate::render::compose_cpu(0xFF00_0000, &layers, &mut cpu)?;
+        let vk = gpu.compose(0xFF00_0000, &layers)?;
+        let max_diff = cpu
+            .iter()
+            .zip(vk)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "same-frame conflicting cube face revision clobbered output (max_diff={max_diff})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 compute device"]
+    fn post_prepare_compose_error_evicts_undefined_faces_and_bumped_revisions() -> Result<()> {
+        let mut gpu = Vulkan::new()?;
+        if !gpu.has_graphics_cube_pass() {
+            return Ok(());
+        }
+        let pixels_v1 = [20u8, 40, 220, 255].repeat(8 * 8);
+        let pixels_v2 = [40u8, 220, 40, 255].repeat(8 * 8);
+        let pixels_new = [220u8, 180, 20, 255].repeat(8 * 8);
+        let bg_pixels = [16u8, 32, 64, 255].repeat(16 * 16);
+        fn make_cube<'a>(pixels: &'a [u8], base_id: u64, revision: u64, dest: Rect) -> Layer<'a> {
+            Layer {
+                surface: Surface::Cube(CubeSpec {
+                    faces: std::array::from_fn(|fi| CubeFace {
+                        pixels,
+                        size: 8,
+                        stride: 32,
+                        key: Some(SurfaceKey {
+                            id: SurfaceId(base_id + fi as u64),
+                            revision,
+                        }),
+                    }),
+                    pos: [0, 0, 0],
+                    rot_deg: [10.0, 20.0, 0.0],
+                    scale: [1000, 1000, 1000],
+                    fov_deg: 60,
+                }),
+                destination: dest,
+                clip: None,
+                has_alpha: false,
+                opacity: 255,
+                mode: BlendMode::Normal,
+                smoothing: false,
+                mask: None,
+                transition: None,
+            }
+        }
+        let bg_layer = Layer {
+            surface: Surface::Bgra {
+                pixels: &bg_pixels,
+                width: 16,
+                height: 16,
+                stride: 64,
+                key: Some(SurfaceKey {
+                    id: SurfaceId(7000),
+                    revision: 1,
+                }),
+            },
+            destination: Rect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+            clip: None,
+            has_alpha: false,
+            opacity: 255,
+            mode: BlendMode::Normal,
+            smoothing: false,
+            mask: None,
+            transition: None,
+        };
+        let left = Rect {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 600,
+        };
+        let right = Rect {
+            x: 400,
+            y: 0,
+            width: 400,
+            height: 600,
+        };
+
+        // Frame 1 succeeds: caches 6 persistent cube faces (rev 1) + 1 SurfacePool entry.
+        let frame1 = gpu
+            .compose(
+                0xFF00_0000,
+                &[bg_layer, make_cube(&pixels_v1, 8000, 1, left)],
+            )?
+            .to_vec();
+        assert_eq!(gpu.cube_pass.as_ref().unwrap().cached_face_count(), 6);
+        assert_eq!(gpu.upload_stats().resident_surfaces, 1);
+
+        // Frame 2: `cube_pass.prepare(...)` SUCCEEDS — bumping rev 1 -> rev 2 on faces 8000..8006
+        // AND inserting 6 brand-new UNDEFINED-layout faces 8100..8106 — then compose_inner fails
+        // strictly *after* prepare (modeling lens_snapshot / prepare_gpu / submit_and_wait Err).
+        let frame2_layers = [
+            bg_layer,
+            make_cube(&pixels_v2, 8000, 2, left),
+            make_cube(&pixels_new, 8100, 1, right),
+        ];
+        gpu.fail_after_cube_prepare = true;
+        assert!(gpu.compose(0xFF00_0000, &frame2_layers).is_err());
+        assert_eq!(gpu.cube_pass.as_ref().unwrap().cached_face_count(), 0);
+        assert_eq!(gpu.upload_stats().resident_surfaces, 0);
+
+        // Frame 3 re-submits Frame 2's layers cleanly: both bumped rev 2 faces and newly created
+        // faces must be uploaded (zero UNDEFINED-layout sampling or stale rev 1 pixels).
+        let mut cpu = vec![0u8; FRAME_BYTES];
+        crate::render::compose_cpu(0xFF00_0000, &frame2_layers, &mut cpu)?;
+        let frame3 = gpu.compose(0xFF00_0000, &frame2_layers)?.to_vec();
+        assert_eq!(gpu.cube_pass.as_ref().unwrap().cached_face_count(), 12);
+        assert_eq!(gpu.upload_stats().resident_surfaces, 1);
+        assert_ne!(frame1, frame3);
+        let max_diff = cpu
+            .iter()
+            .zip(&frame3)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "post-prepare recovery mismatch vs CPU (max_diff={max_diff})"
+        );
         Ok(())
     }
 }

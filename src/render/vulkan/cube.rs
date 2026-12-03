@@ -187,8 +187,6 @@ pub(super) struct PreparedCubes {
     vertex_buffer: vk::Buffer,
     /// Temporary `FaceImage`s kept alive until the submitted frame finishes.
     _ephemeral_faces: Vec<FaceImage>,
-    /// Evicted persistent `FaceImage`s kept alive until after wait.
-    _retired_faces: Vec<FaceImage>,
 }
 
 impl PreparedCubes {
@@ -456,7 +454,12 @@ impl CubePass {
             );
             device.destroy_shader_module(vert_mod, None);
             device.destroy_shader_module(frag_mod, None);
-            self.pipeline = pipeline_res.map_err(|(_, e)| e)?[0];
+            self.pipeline = pipeline_res.map_err(|(partial, e)| {
+                for p in partial {
+                    device.destroy_pipeline(p, None);
+                }
+                e
+            })?[0];
 
             let max_sets = (MAX_CACHED_FACES * 2 + MAX_EPHEMERAL_FACES) as u32;
             let pool_sizes = [vk::DescriptorPoolSize {
@@ -487,7 +490,6 @@ impl CubePass {
                 staging_buffer: vk::Buffer::null(),
                 vertex_buffer: vk::Buffer::null(),
                 _ephemeral_faces: Vec::new(),
-                _retired_faces: Vec::new(),
             });
         }
 
@@ -506,7 +508,7 @@ impl CubePass {
             for id in inserted_keys {
                 self.cached_faces.remove(&id);
             }
-            for (id, old_rev) in bumped_revisions {
+            for (id, old_rev) in bumped_revisions.into_iter().rev() {
                 if let Some(entry) = self.cached_faces.get_mut(&id) {
                     entry.revision = old_rev;
                 }
@@ -523,8 +525,16 @@ impl CubePass {
         inserted_keys: &mut Vec<SurfaceId>,
         bumped_revisions: &mut Vec<(SurfaceId, u64)>,
     ) -> Result<PreparedCubes> {
-        let mut retired_faces = Vec::new();
+        enum FaceAction {
+            Hit,
+            UpdateInPlace,
+            ReplaceOrInsert,
+            Ephemeral,
+        }
+
         let mut ephemeral_faces = Vec::new();
+        let mut ephemeral_dedup: HashMap<(*const u8, u32, usize), vk::DescriptorSet> =
+            HashMap::new();
         let mut raw_uploads: Vec<(vk::Image, CubeFace<'_>)> = Vec::new();
         let mut planned_cubes = Vec::with_capacity(specs.len());
         let mut all_vertices: Vec<CubeVertex> = Vec::with_capacity(specs.len() * 24);
@@ -533,27 +543,47 @@ impl CubePass {
             let face_size = spec.faces[0].size;
             let mut face_sets = [vk::DescriptorSet::null(); 6];
             for (fi, face) in spec.faces.iter().enumerate() {
-                if let Some(key) = face.key {
-                    let needs_create = match self.cached_faces.get(&key.id) {
-                        Some(entry) if entry.size == face.size => false,
-                        Some(_) => true,
-                        None => true,
-                    };
-                    if needs_create {
-                        if let Some(old) = self.cached_faces.remove(&key.id) {
-                            if old.last_used < frame_index {
-                                // Synchronous `submit_and_wait` ensures prior-frame images/sets are idle.
-                                drop(old);
-                            } else {
-                                retired_faces.push(old);
-                            }
+                let action = match face.key {
+                    Some(key) => match self.cached_faces.get(&key.id) {
+                        Some(entry)
+                            if entry.size == face.size && entry.revision == key.revision =>
+                        {
+                            FaceAction::Hit
                         }
+                        // Never overwrite or evict a cached image already bound earlier in this
+                        // same frame (mirrors `SurfacePool::acquire` and avoids WAW hazards).
+                        Some(entry) if entry.last_used == frame_index => FaceAction::Ephemeral,
+                        Some(entry) if entry.size == face.size => FaceAction::UpdateInPlace,
+                        Some(_) | None => FaceAction::ReplaceOrInsert,
+                    },
+                    None => FaceAction::Ephemeral,
+                };
+                match action {
+                    FaceAction::Hit => {
+                        let key = face.key.unwrap();
+                        let entry = self.cached_faces.get_mut(&key.id).unwrap();
+                        entry.last_used = frame_index;
+                        face_sets[fi] = entry.set;
+                    }
+                    FaceAction::UpdateInPlace => {
+                        let key = face.key.unwrap();
+                        let entry = self.cached_faces.get_mut(&key.id).unwrap();
+                        entry.last_used = frame_index;
+                        bumped_revisions.push((key.id, entry.revision));
+                        entry.revision = key.revision;
+                        raw_uploads.push((entry.image, *face));
+                        face_sets[fi] = entry.set;
+                    }
+                    FaceAction::ReplaceOrInsert => {
+                        let key = face.key.unwrap();
+                        // Guaranteed `old.last_used < frame_index` (idle after prior `submit_and_wait`).
+                        drop(self.cached_faces.remove(&key.id));
                         while self.cached_faces.len() >= MAX_CACHED_FACES {
                             if let Some((&evict_id, _)) = self
                                 .cached_faces
                                 .iter()
                                 .filter(|(_, f)| f.last_used < frame_index)
-                                .min_by_key(|(_, f)| f.last_used)
+                                .min_by_key(|(&id, f)| (f.last_used, id.0))
                             {
                                 // Idle prior-frame entry: drop immediately to free its descriptor set.
                                 drop(self.cached_faces.remove(&evict_id));
@@ -580,33 +610,32 @@ impl CubePass {
                         inserted_keys.push(key.id);
                         raw_uploads.push((vk_img, *face));
                         face_sets[fi] = vk_set;
-                    } else {
-                        let entry = self.cached_faces.get_mut(&key.id).unwrap();
-                        entry.last_used = frame_index;
-                        if entry.revision != key.revision {
-                            bumped_revisions.push((key.id, entry.revision));
-                            entry.revision = key.revision;
-                            raw_uploads.push((entry.image, *face));
-                        }
-                        face_sets[fi] = entry.set;
                     }
-                } else {
-                    ensure!(
-                        ephemeral_faces.len() < MAX_EPHEMERAL_FACES,
-                        "too many ephemeral cube faces in one frame"
-                    );
-                    let img = FaceImage::new(
-                        dev,
-                        face.size,
-                        0,
-                        frame_index,
-                        self.descriptor_pool,
-                        self.set_layout,
-                        self.sampler,
-                    )?;
-                    raw_uploads.push((img.image, *face));
-                    face_sets[fi] = img.set;
-                    ephemeral_faces.push(img);
+                    FaceAction::Ephemeral => {
+                        let dedup_key = (face.pixels.as_ptr(), face.size, face.stride);
+                        if let Some(&vk_set) = ephemeral_dedup.get(&dedup_key) {
+                            face_sets[fi] = vk_set;
+                        } else {
+                            ensure!(
+                                ephemeral_faces.len() < MAX_EPHEMERAL_FACES,
+                                "too many ephemeral cube faces in one frame"
+                            );
+                            let img = FaceImage::new(
+                                dev,
+                                face.size,
+                                0,
+                                frame_index,
+                                self.descriptor_pool,
+                                self.set_layout,
+                                self.sampler,
+                            )?;
+                            let vk_set = img.set;
+                            raw_uploads.push((img.image, *face));
+                            face_sets[fi] = vk_set;
+                            ephemeral_dedup.insert(dedup_key, vk_set);
+                            ephemeral_faces.push(img);
+                        }
+                    }
                 }
             }
 
@@ -698,7 +727,6 @@ impl CubePass {
             staging_buffer: staging_handle,
             vertex_buffer: vertex_buf.handle,
             _ephemeral_faces: ephemeral_faces,
-            _retired_faces: retired_faces,
         })
     }
 
@@ -1001,6 +1029,52 @@ mod tests {
             drop(prepared);
             pass.reset_cached_faces();
             assert_eq!(pass.cached_face_count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 compute device"]
+    fn prepare_error_rolls_back_inserted_faces_and_bumped_revisions() -> Result<()> {
+        let dev = VulkanDevice::new()?;
+        if !dev.has_graphics {
+            return Ok(());
+        }
+        let mut pass = CubePass::new(&dev)?;
+        let pixels = vec![0x7Fu8; 4 * 4 * 4];
+        let make_spec = |base_id: u64, revision: u64| CubeSpec {
+            faces: std::array::from_fn(|i| CubeFace {
+                pixels: &pixels,
+                size: 4,
+                stride: 16,
+                key: Some(SurfaceKey {
+                    id: SurfaceId(base_id + i as u64),
+                    revision,
+                }),
+            }),
+            pos: [0; 3],
+            rot_deg: [0.0; 3],
+            scale: [1000; 3],
+            fov_deg: 60,
+        };
+
+        // Frame 1: seed 6 faces at revision 1.
+        let p1 = pass.prepare(&dev, &[make_spec(100, 1)], 1)?;
+        assert_eq!(pass.cached_face_count(), 6);
+        drop(p1);
+
+        // Frame 2: bump existing 6 faces to rev 2 and overflow MAX_CACHED_FACES with 3 new cubes.
+        let specs = [
+            make_spec(100, 2),
+            make_spec(200, 1),
+            make_spec(300, 1),
+            make_spec(400, 1),
+        ];
+        assert!(pass.prepare(&dev, &specs, 2).is_err());
+        // Only the original 6 faces remain and their revisions were rolled back to 1.
+        assert_eq!(pass.cached_face_count(), 6);
+        for i in 0..6u64 {
+            assert_eq!(pass.cached_faces[&SurfaceId(100 + i)].revision, 1);
         }
         Ok(())
     }

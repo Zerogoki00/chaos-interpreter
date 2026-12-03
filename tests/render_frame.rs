@@ -1463,6 +1463,7 @@ fn vulkan_matches_cpu_for_smoothing_subrect_spans_rotate_camera_wave_split_and_l
 }
 
 #[test]
+#[ignore = "requires a Vulkan 1.1 compute device"]
 fn vulkan_cube_pass_eviction_stress_and_compute_only_fallback() -> Result<()> {
     use nss_emulator::render::{CubeFace, CubeSpec};
 
