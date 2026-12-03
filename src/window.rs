@@ -489,7 +489,10 @@ impl GameWindow {
             .resizable()
             .high_pixel_density()
             .vulkan()
-            .build()?;
+            .build()
+            .context(
+                "creating SDL3 Vulkan window (ensure DISPLAY or WAYLAND_DISPLAY is available and a Vulkan 1.1 driver is installed)",
+            )?;
         let extensions = window
             .vulkan_instance_extensions()?
             .into_iter()
@@ -932,7 +935,7 @@ fn create_canvas(
         let adapters = surface.adapters(instance)?;
         ensure!(
             !adapters.is_empty(),
-            "no Vulkan 1.1 device can present to this window"
+            "no Vulkan 1.1 device can present to this window; ensure a Vulkan 1.1 GPU driver is installed and active for the current display session"
         );
         let mut last_error = None;
         for adapter in adapters {

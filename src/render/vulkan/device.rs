@@ -34,28 +34,26 @@ impl VulkanDevice {
         let driver = VulkanInstance::load()?;
         let instance = &driver.instance;
         unsafe {
-            let candidates = order_compute_devices(
-                instance
-                    .enumerate_physical_devices()?
-                    .into_iter()
-                    .filter_map(|physical| {
-                        let properties = instance.get_physical_device_properties(physical);
-                        if properties.api_version < API {
-                            return None;
-                        }
-                        let families =
-                            instance.get_physical_device_queue_family_properties(physical);
-                        let family = select_queue_family(&families)?;
-                        let has_graphics = families[family as usize]
-                            .queue_flags
-                            .contains(vk::QueueFlags::GRAPHICS);
-                        let device_type = properties.device_type;
-                        Some(((physical, properties, family, has_graphics), device_type))
-                    }),
-            );
+            let physical_devices = instance.enumerate_physical_devices().context(
+                "enumerating Vulkan physical devices; install a Vulkan 1.1 GPU driver (e.g. vulkan-intel, vulkan-radeon, nvidia-utils, or vulkan-swrast)",
+            )?;
+            let candidates =
+                order_compute_devices(physical_devices.into_iter().filter_map(|physical| {
+                    let properties = instance.get_physical_device_properties(physical);
+                    if properties.api_version < API {
+                        return None;
+                    }
+                    let families = instance.get_physical_device_queue_family_properties(physical);
+                    let family = select_queue_family(&families)?;
+                    let has_graphics = families[family as usize]
+                        .queue_flags
+                        .contains(vk::QueueFlags::GRAPHICS);
+                    let device_type = properties.device_type;
+                    Some(((physical, properties, family, has_graphics), device_type))
+                }));
             ensure!(
                 !candidates.is_empty(),
-                "no Vulkan 1.1 physical device with a compute queue"
+                "no Vulkan 1.1 physical device with a compute queue was found; install a Vulkan 1.1 GPU driver (e.g. vulkan-intel, vulkan-radeon, nvidia-utils, or vulkan-swrast)"
             );
             let mut last_error = None;
             for (physical, properties, queue_family, has_graphics) in candidates {

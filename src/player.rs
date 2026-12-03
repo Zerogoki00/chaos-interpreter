@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use nss_emulator::host::{
     DiskSaveStore, DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime,
 };
@@ -620,7 +620,9 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bo
     use nss_emulator::window::GameWindow;
     use std::time::Duration;
 
-    let mut gpu = Vulkan::new()?;
+    let mut gpu = Vulkan::new().context(
+        "initializing Vulkan 1.1 compositor (ensure vulkan-icd-loader and a Vulkan 1.1 GPU driver are installed; run `nss-emulator verify-pixels --cpu-only` for headless CPU verification)",
+    )?;
     let title = window_title_for_vfs(&vfs);
     let mut window = GameWindow::new(&title)?;
     println!(

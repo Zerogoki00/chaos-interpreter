@@ -2,11 +2,13 @@
 
 A Rust implementation of the NitroplusSystem2.0 engine used by ChäoS;HEAd. Point the runner at an existing game installation. Game assets are read in place.
 
-Linux builds require Rust, pkg-config, libclang, and development files for SDL3, FreeType (`freetype2`), libjpeg-turbo 3, and FFmpeg (`libavformat`, `libavcodec`, `libavutil` and `libswscale`). The movie decoder was tested with FFmpeg 9.1. To play, start the release binary from this repository with the game directory as its argument. Vulkan uses the installed system driver.
+Linux builds require Rust, pkg-config, libclang, and development files for SDL3, FreeType (`freetype2`), libjpeg-turbo 3, and FFmpeg (`libavformat`, `libavcodec`, `libavutil` and `libswscale`). The movie decoder was tested with FFmpeg 9.1. To play directly from a source checkout, pass `--game-dir` (or set `NSS_GAME_DIR`). Vulkan 1.1 uses the installed system driver, and all four SPIR-V shaders are already embedded in the binary.
 
 ~~~sh
 cargo run --release --locked -- --game-dir .. play
 ~~~
+
+Once installed, `nss-emulator` defaults to interactive `play` on Linux when invoked with no subcommand, accepts an optional positional directory (`nss-emulator play /path/to/game`), and resolves the game directory in order: `--game-dir` (or positional `play <DIR>`) → `NSS_GAME_DIR` → the current working directory if it contains `system/system.ini` (loose or inside an `.npa` archive) → the executable's directory if it contains `system/system.ini`. Saves and common progress are stored under `$XDG_DATA_HOME/nss_emulator/<game-dir-hash>/saves` (or `--save-dir <DIR>`).
 
 The game script loads the four startup logos and opens the translated main menu with live streaming Vorbis audio output over SDL3. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return. Selecting Exit plays `dx/mvout.ngs`, waits for it to finish, runs `nss/sys_close.nss`, and exits cleanly. Selecting Start captures the title, plays the static-noise movie through the mosaic, fades to black, runs `nss/boot_開始スクリプト.nss` (`ClearScore(LOCAL)` and `ClearBacklog()`), enters `nss/boot_第一章.nss` → `ch00_001_インターミッション０１`, writes the portable slot `9999` snapshot, and plays the entire prologue end-to-end with FreeType CP932 + Cyrillic dialogue rendering (`system/ArialTahomaUnicod MS.ttf`), inline `{...}` events, voiced dialogue, animated prompt icons, and fullscreen `MoviePlay` cutscenes (`dx/mvINTER01.ngs`, `dx/mvOP.ngs` with decoded AVI PCM / MPEG-PS MP2 audio) through all of Chapter 1's opening scene (`nss/ch01_002_西條拓巳.nss` — all 18 Russian `CreateText` monologues, `CubeRoom3` 3D textured room cube rendered on Vulkan 1.1 + CPU, inline room rotations, and all 12 `<PRE box00>` dialogue blocks) into `nss/ch01_003_チャット■.nss`. Character stands (`CreateClipTexture`, parent-child `Move`, voice `SoundAmplitude` lip-sync), 3-axis perspective `Rotate`, bilinear `Smoothing`, `Shake`/`BezierMove`, `SetTone`/`SetShade`/`SetBlur`, and all three shipped `CreateEffect` effects (`Lens`, `Split`, `Wave`) are supported on both CPU and Vulkan. All in-game overlay and Extra menus execute end-to-end (`sys_menu`, `sys_save`, `sys_load`, `sys_config`, `sys_backlog`, `sys_backselect`, `sys_reset`, `sys_close`, `extra_menu`, `extra_gallery`, `extra_sound`, `extra_tips`), including interactive scrollbars, backlog voice replay, and on-disk saves with `NPSI` thumbnails and metadata. While playing dialogue, hold `Ctrl` to skip, press `A` to toggle auto-advance, press `H` or `Space` to hide/show `Hideable` text layers, press `F` or `Alt+Enter` to toggle fullscreen, scroll the mouse wheel up or press `PageUp`/`Up` to open the backlog, right-click to cancel skip / close backlog / open the system menu, and press `Escape` or close the window to open the close confirmation overlay. In menus, drag scrollbars, scroll with the mouse wheel or `PageUp`/`PageDown`/`Home`/`End`, or cycle controls with `Tab` and arrow keys. Add `--trace` after `play` to see the guest calls, or `--save-dir <PATH>` to override the default XDG save directory. [Script command status](SCRIPT_COMMANDS.md)
 
@@ -102,6 +104,58 @@ spirv-val --target-env vulkan1.1 shaders/cube.frag.spv
 Linux builds use SDL3 development files discoverable through `pkg-config`. The window API accepts tightly packed, top-down 800 × 600 BGRA frames, titles the window from `[ウィンドウ] title` in `system/System.ini`, selects a Vulkan 1.1 adapter with graphics and presentation support on the actual window surface, and presents through SDL’s swapchain. Windowed resizing always preserves the 4:3 game aspect ratio with smooth linear scaling and black margins; fullscreen mode applies `#SYSTEM_video_aspect_fixed` (`0` stretches across the display with linear filtering, `1` and `3` keep 4:3 letterboxing with linear filtering, and `2` keeps 4:3 letterboxing with nearest-neighbor scaling). During unlocked gameplay, the mouse cursor auto-hides after 5 seconds of pointer inactivity unless pinned by `$SYSTEM_show_cursor`, and immediately reappears on pointer motion, clicks, wheel, keyboard focus warps, or entering menus/overlays.
 
 `GameWindow::poll_input` returns monotonic elapsed time, pointer movement, primary press and release (`PointerPressed`/`PointerReleased`, clearing active drags on focus loss), vertical mouse wheel ticks (`InputEvent::MouseWheel`), right-click menu/cancel events (`InputEvent::RightClick`), window close / `Escape` close-confirmation events (`InputEvent::CloseRequested`), fullscreen toggle shortcuts (`F` and `Alt+Enter`, `InputEvent::ToggleFullscreen`, with physical scancode fallback on non-Latin layouts), external window-manager fullscreen transitions (`InputEvent::FullscreenChanged`), `H` / `Space` text-erase toggles, `Ctrl` skip-hold edges, `A` auto-mode toggles, arrow/`PageUp`/`PageDown`/`Home`/`End`/`Tab` navigation keys, keyboard presses and quit requests. Mouse coordinates address the original game pixels. Positions in the margins have no game coordinate. Arrow keys follow the script’s focus links (or step a focused scrollbar) and move the pointer to the destination hit sprite. Return and keypad Enter produce a confirm press. The `run` and verification commands operate headlessly. [Window interface](src/window.rs)
+
+## Linux packaging and installation
+
+All four Vulkan 1.1 SPIR-V shaders and built-in verification fixtures are compiled directly into the single `nss-emulator` executable, so installation only needs the system runtime libraries (`sdl3`, `ffmpeg`, `libjpeg-turbo`, `freetype2`, and a Vulkan 1.1 loader + GPU driver).
+
+### Arch Linux (`PKGBUILD`)
+
+Build and install the native package from [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD):
+
+~~~sh
+cd packaging/arch
+makepkg -si
+~~~
+
+To test-package without writing build artifacts into the repository, point `BUILDDIR` and `PKGDEST` at a temporary directory:
+
+~~~sh
+cd packaging/arch
+BUILDDIR=/tmp/nss-build PKGDEST=/tmp/nss-pkg makepkg -f --clean
+~~~
+
+If you copy `PKGBUILD` outside the checkout, set `NSS_EMULATOR_SRCDIR=/path/to/nss_emulator`. The package installs `/usr/bin/nss-emulator`, `/usr/share/applications/nss-emulator.desktop`, and documentation under `/usr/share/doc/nss-emulator/`.
+
+### Other Linux distributions (`packaging/install.sh`)
+
+[packaging/install.sh](packaging/install.sh) verifies build prerequisites (`cargo`, `pkg-config`, `libclang`, `sdl3`, `libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libturbojpeg`, `freetype2`), builds with `cargo build --release --locked`, and installs the binary, desktop entry, and docs:
+
+~~~sh
+# Check build prerequisites only
+./packaging/install.sh --check-deps
+
+# Rootless user install into ~/.local
+./packaging/install.sh --prefix "$HOME/.local"
+
+# System-wide install into /usr/local
+./packaging/install.sh --build-only
+sudo ./packaging/install.sh --skip-build --prefix /usr/local
+
+# Staged packaging install with DESTDIR
+DESTDIR=/tmp/nss-stage ./packaging/install.sh --prefix /usr
+
+# Uninstall cleanly
+./packaging/install.sh --prefix "$HOME/.local" --uninstall
+~~~
+
+### Desktop launcher & `NSS_GAME_DIR`
+
+The installed `.desktop` entry launches `nss-emulator play %f` (rewritten to `<prefix>/bin/nss-emulator` for custom prefixes such as `$HOME/.local`). Point it at your existing game directory in any of three ways:
+
+- Set `NSS_GAME_DIR=/path/to/game` in your session environment (for example `~/.config/environment.d/nss-emulator.conf`), then launch **NSS Emulator** from your application menu or run `nss-emulator`.
+- Pass the directory explicitly from a terminal or custom launcher (`nss-emulator --game-dir "/path/to/ChäoS; HEAd" play` or `nss-emulator play "/path/to/ChäoS; HEAd"`).
+- Run `nss-emulator` directly from inside your game installation directory (or place the binary alongside `system/system.ini`).
 
 ## Testing
 

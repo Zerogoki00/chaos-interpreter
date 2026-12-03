@@ -87,7 +87,10 @@ impl Vfs {
         let mut files = Vec::new();
         for item in fs::read_dir(root).with_context(|| format!("opening {}", root.display()))? {
             let item = item?;
-            if item.file_type()?.is_file() {
+            let ft = item.file_type()?;
+            if ft.is_file()
+                || (ft.is_symlink() && fs::metadata(item.path()).is_ok_and(|m| m.is_file()))
+            {
                 files.push(item.path());
             }
         }
@@ -118,6 +121,10 @@ impl Vfs {
     pub fn resolve(&self, requested: &[u8]) -> Result<Asset> {
         self.find(requested)?
             .with_context(|| format!("guest file not found: {}", display_bytes(requested)))
+    }
+
+    pub fn has_asset(&self, requested: &[u8]) -> Result<bool> {
+        Ok(self.find(requested)?.is_some())
     }
 
     pub(crate) fn find(&self, requested: &[u8]) -> Result<Option<Asset>> {
