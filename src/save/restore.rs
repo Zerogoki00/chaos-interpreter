@@ -88,6 +88,16 @@ impl Snapshot {
             "snapshot backlog exceeds {MAX_BACKLOG_CODE_UNITS} entries ({})",
             self.backlog.entries.len()
         );
+        let max_entry_bytes = MAX_BACKLOG_CODE_UNITS * 4;
+        let entry_bytes: usize = self.backlog.entries.iter().fold(0usize, |acc, e| {
+            acc.saturating_add(e.text.0.len())
+                .saturating_add(e.voice_path.as_ref().map_or(0, |v| v.0.len()))
+                .saturating_add(e.voice_class.as_ref().map_or(0, |v| v.0.len()))
+        });
+        ensure!(
+            entry_bytes <= max_entry_bytes,
+            "snapshot backlog entries exceed {max_entry_bytes} bytes ({entry_bytes})"
+        );
         if let Some(saved_scene) = &self.scene {
             ensure!(
                 saved_scene.now == self.guest_time_ms,

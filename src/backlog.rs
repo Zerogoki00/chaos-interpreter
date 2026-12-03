@@ -146,16 +146,16 @@ impl Backlog {
     pub fn push(&mut self, text: &[u8], voice_path: Option<&[u8]>, voice_class: Option<&[u8]>) {
         self.streaming_entry_open = false;
         let voice = voice_path.filter(|path| !path.is_empty() && !is_null_prefix(path));
-        let mut wrote_any = false;
+        let mut wrote_voice = false;
         if let Some(path) = voice {
             let class = voice_class.unwrap_or_default();
             if self.push_voice_header(path, class) {
-                wrote_any = true;
+                wrote_voice = true;
             }
         }
+        let mut written_text_end = 0usize;
         if !text.is_empty() {
             let mut offset = 0;
-            let mut wrote_text = false;
             while offset < text.len() {
                 let len = guest_char_width(text, offset);
                 let unit = match text[offset..offset + len] {
@@ -166,19 +166,19 @@ impl Backlog {
                 if !self.push_code_unit(unit) {
                     break;
                 }
-                wrote_text = true;
                 offset += len;
+                written_text_end = offset;
             }
-            if wrote_text {
+            if written_text_end > 0 {
                 let _ = self.push_code_unit(0x000A);
-                wrote_any = true;
             }
         }
-        if wrote_any && self.entries.len() < self.max_code_units {
+        if (wrote_voice || written_text_end > 0) && self.entries.len() < self.max_code_units {
+            let recorded_voice = wrote_voice.then_some(voice).flatten();
             self.entries.push(BacklogEntry {
-                text: text.to_vec(),
-                voice_path: voice.map(Vec::from),
-                voice_class: voice.map(|_| voice_class.unwrap_or_default().to_vec()),
+                text: text[..written_text_end].to_vec(),
+                voice_path: recorded_voice.map(Vec::from),
+                voice_class: recorded_voice.map(|_| voice_class.unwrap_or_default().to_vec()),
             });
         }
     }
@@ -277,25 +277,35 @@ impl Backlog {
             self.dirty = true;
             return true;
         }
-        let max_delta = if matches!(unit, 0x000A | 0x000D | 0x0009) {
+        let bad_start_hang = matches!(self.code_units.last(), Some(0x000A | 0x000D))
+            && self.bad_start.contains(&unit);
+        let coalesce_newline = !bad_start_hang
+            && unit == 0x000A
+            && matches!(self.code_units.last(), Some(0x000D | 0x0009));
+        let needed_delta = if bad_start_hang {
             1
-        } else {
+        } else if coalesce_newline {
+            0
+        } else if matches!(unit, 0x000A | 0x000D | 0x0009) {
+            1
+        } else if self.current_col + 1 >= clamp_word_in_row(self.word_in_row) {
             2
+        } else {
+            1
         };
-        if self.code_units.len().saturating_add(max_delta) > self.max_code_units {
+        if self.code_units.len().saturating_add(needed_delta) > self.max_code_units {
             return false;
         }
         let mut to_push = unit;
         // Native `0x403736..0x403774`: line-start prohibited char (`bad_start`, `0x46D820`)
         // following `0x000A` or `0x000D` replaces the break and hangs before a `0x0009` soft wrap.
-        if matches!(self.code_units.last(), Some(0x000A | 0x000D)) && self.bad_start.contains(&unit)
-        {
+        if bad_start_hang {
             self.rows = self.rows.saturating_sub(1);
             if let Some(last) = self.code_units.last_mut() {
                 *last = unit;
             }
             to_push = 0x0009;
-        } else if unit == 0x000A && matches!(self.code_units.last(), Some(0x000D | 0x0009)) {
+        } else if coalesce_newline {
             self.code_units.pop();
             self.rows = self.rows.saturating_sub(1);
         }
@@ -531,5 +541,43 @@ mod tests {
         big.clear();
         assert!(big.code_units.capacity() <= CLEAR_RETAIN_CODE_UNITS_CAP);
         assert!(big.entries.capacity() <= CLEAR_RETAIN_ENTRIES_CAP);
+    }
+
+    #[test]
+    fn boundary_cap_preserves_exact_fill_coalescing_and_entry_consistency() {
+        // 1. Exact fill to `max_code_units` with `0x000D -> 0x000A` coalescing (net delta = 0).
+        let mut exact = Backlog::with_word_in_row(4);
+        exact.max_code_units = 5;
+        exact.push(b"abcd", None, None);
+        assert_eq!(
+            exact.code_units,
+            vec![b'a' as u16, b'b' as u16, b'c' as u16, b'd' as u16, 0x000A]
+        );
+        assert_eq!(exact.rows(), 1);
+        assert_eq!(exact.entries.len(), 1);
+        assert_eq!(exact.entries[0].text, b"abcd");
+
+        // 2. Rejected voice header must NOT be recorded on `BacklogEntry`, and partial text must
+        //    fill up to exact `max_code_units` and store only the actually-written prefix.
+        let mut partial = Backlog::with_word_in_row(30);
+        partial.max_code_units = 6;
+        // Voice header needs 4 + 2 + 8 = 14 units -> rejected. Text has 10 chars -> 6 fit!
+        partial.push(b"0123456789", Some(b"voice/01"), Some(b"tk"));
+        assert_eq!(partial.code_units.len(), 6);
+        assert_eq!(
+            partial.code_units,
+            vec![
+                b'0' as u16,
+                b'1' as u16,
+                b'2' as u16,
+                b'3' as u16,
+                b'4' as u16,
+                b'5' as u16
+            ]
+        );
+        assert_eq!(partial.entries.len(), 1);
+        assert_eq!(partial.entries[0].text, b"012345");
+        assert_eq!(partial.entries[0].voice_path, None);
+        assert_eq!(partial.entries[0].voice_class, None);
     }
 }

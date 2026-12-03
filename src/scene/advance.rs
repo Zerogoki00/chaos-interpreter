@@ -117,36 +117,55 @@ impl Scene {
                     node.invalidate_spans();
                 }
             }
+            if let Object::Sound(sound) = obj {
+                if let Some([v]) = Tween::advance(&mut sound.volume_action, action_now) {
+                    if sound.volume != v {
+                        sound.volume = v;
+                        audio.set_volume(sound.sound_id(), v);
+                    }
+                    // Native `0x462C17`: when a volume fade completes at 0 while Playing or
+                    // Paused (`(sound->state & 0x10) != 0`), stop playback.
+                    if sound.volume_action.is_none()
+                        && sound.volume == 0
+                        && sound.playback != Playback::Stopped
+                    {
+                        sound.playback = Playback::Stopped;
+                        sound.backend_playing = false;
+                        audio.set_playback(sound.sound_id(), Playback::Stopped);
+                    }
+                }
+                if let Some([p]) = Tween::advance(&mut sound.pan_action, action_now) {
+                    let p = p.clamp(-1000, 1000);
+                    if sound.pan != p {
+                        sound.pan = p;
+                        audio.set_pan(sound.sound_id(), p);
+                    }
+                }
+                if let Some([f]) = Tween::advance(&mut sound.frequency_action, action_now) {
+                    let f = f.max(1);
+                    if sound.frequency != f {
+                        sound.frequency = f;
+                        audio.set_frequency(sound.sound_id(), f);
+                    }
+                }
+            }
+        }
+        for cam_id in dirty_cameras {
+            self.invalidate_subtree_spans(cam_id);
+        }
+        // Advance audio to `audio_clock_ms` BEFORE movie wrap re-syncs so `Movie::advance_to`'s
+        // `audio.seek_ms(sync_ms)` at a video loop boundary is not immediately shifted forward by
+        // another `+dt` on the same tick.
+        audio.advance_to(audio_clock_ms);
+        for obj in self.objects.values_mut() {
             match obj {
                 Object::Sound(sound) => {
-                    if let Some([v]) = Tween::advance(&mut sound.volume_action, action_now) {
-                        if sound.volume != v {
-                            sound.volume = v;
-                            audio.set_volume(sound.sound_id(), v);
-                        }
-                        // Native `0x462C17`: when a volume fade completes at 0 while Playing or
-                        // Paused (`(sound->state & 0x10) != 0`), stop playback.
-                        if sound.volume_action.is_none()
-                            && sound.volume == 0
-                            && sound.playback != Playback::Stopped
-                        {
-                            sound.playback = Playback::Stopped;
+                    if sound.playback == Playback::Playing && !sound.menu_suspended {
+                        if audio.is_playing(sound.sound_id()) {
+                            sound.backend_playing = true;
+                        } else if sound.backend_playing || audio.tracks_playback() {
                             sound.backend_playing = false;
-                            audio.set_playback(sound.sound_id(), Playback::Stopped);
-                        }
-                    }
-                    if let Some([p]) = Tween::advance(&mut sound.pan_action, action_now) {
-                        let p = p.clamp(-1000, 1000);
-                        if sound.pan != p {
-                            sound.pan = p;
-                            audio.set_pan(sound.sound_id(), p);
-                        }
-                    }
-                    if let Some([f]) = Tween::advance(&mut sound.frequency_action, action_now) {
-                        let f = f.max(1);
-                        if sound.frequency != f {
-                            sound.frequency = f;
-                            audio.set_frequency(sound.sound_id(), f);
+                            sound.playback = Playback::Stopped;
                         }
                     }
                 }
@@ -158,25 +177,9 @@ impl Scene {
                 _ => {}
             }
         }
-        for cam_id in dirty_cameras {
-            self.invalidate_subtree_spans(cam_id);
-        }
         if let Some(fg) = &mut self.foreground_movie {
             if let Err(cause) = fg.advance_to(now, audio) {
                 error.get_or_insert(cause);
-            }
-        }
-        audio.advance_to(audio_clock_ms);
-        for obj in self.objects.values_mut() {
-            if let Object::Sound(sound) = obj {
-                if sound.playback == Playback::Playing && !sound.menu_suspended {
-                    if audio.is_playing(sound.sound_id()) {
-                        sound.backend_playing = true;
-                    } else if sound.backend_playing || audio.tracks_playback() {
-                        sound.backend_playing = false;
-                        sound.playback = Playback::Stopped;
-                    }
-                }
             }
         }
         // After a reveal to full opacity the native callback restores the sprite blitter.

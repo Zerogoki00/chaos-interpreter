@@ -1693,3 +1693,264 @@ fn sync_all_audio_removes_eof_restored_text_voice_without_leaking() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn looping_movie_audio_sync_prevents_double_advance_and_handles_tail_pause_seek_and_longer_audio(
+) -> Result<()> {
+    #[derive(Clone, Copy)]
+    struct MockTrack {
+        playback: Playback,
+        looping: bool,
+        pos_ms: u64,
+        dur_ms: u64,
+    }
+
+    struct MockTimedAudio {
+        clock_ms: u64,
+        default_dur_ms: u64,
+        tracks: std::collections::HashMap<SoundId, MockTrack>,
+    }
+
+    impl MockTimedAudio {
+        fn new(default_dur_ms: u64) -> Self {
+            Self {
+                clock_ms: 0,
+                default_dur_ms,
+                tracks: std::collections::HashMap::new(),
+            }
+        }
+    }
+
+    impl AudioBackend for MockTimedAudio {
+        fn create_movie_audio(&mut self, id: SoundId, _path: &std::path::Path) -> Result<bool> {
+            self.tracks.insert(
+                id,
+                MockTrack {
+                    playback: Playback::Stopped,
+                    looping: false,
+                    pos_ms: 0,
+                    dur_ms: self.default_dur_ms,
+                },
+            );
+            Ok(true)
+        }
+        fn remove(&mut self, id: SoundId) {
+            self.tracks.remove(&id);
+        }
+        fn set_loop(&mut self, id: SoundId, looping: bool) {
+            if let Some(t) = self.tracks.get_mut(&id) {
+                t.looping = looping;
+            }
+        }
+        fn seek_ms(&mut self, id: SoundId, ms: u64) {
+            if let Some(t) = self.tracks.get_mut(&id) {
+                t.pos_ms = ms.min(t.dur_ms);
+                if t.playback == Playback::Playing && !t.looping && t.pos_ms >= t.dur_ms {
+                    t.playback = Playback::Stopped;
+                    t.pos_ms = 0;
+                }
+            }
+        }
+        fn set_playback(&mut self, id: SoundId, state: Playback) {
+            if let Some(t) = self.tracks.get_mut(&id) {
+                match state {
+                    Playback::Playing => {
+                        if t.playback == Playback::Playing {
+                            return;
+                        }
+                        if !t.looping && t.pos_ms >= t.dur_ms {
+                            t.playback = Playback::Stopped;
+                            t.pos_ms = 0;
+                        } else {
+                            t.playback = Playback::Playing;
+                        }
+                    }
+                    Playback::Paused => t.playback = Playback::Paused,
+                    Playback::Stopped => {
+                        t.playback = Playback::Stopped;
+                        t.pos_ms = 0;
+                    }
+                }
+            }
+        }
+        fn advance_to(&mut self, now_ms: u64) {
+            if now_ms <= self.clock_ms {
+                return;
+            }
+            let dt = now_ms - self.clock_ms;
+            self.clock_ms = now_ms;
+            for t in self.tracks.values_mut() {
+                if t.playback == Playback::Playing {
+                    let next = t.pos_ms.saturating_add(dt);
+                    if !t.looping && next >= t.dur_ms {
+                        t.playback = Playback::Stopped;
+                        t.pos_ms = 0;
+                    } else if t.looping && t.dur_ms > 0 {
+                        t.pos_ms = next % t.dur_ms;
+                    } else {
+                        t.pos_ms = next;
+                    }
+                }
+            }
+        }
+        fn sync_clock_ms(&mut self, now_ms: u64) {
+            self.clock_ms = now_ms;
+        }
+        fn duration_ms(&self, id: SoundId) -> u64 {
+            self.tracks.get(&id).map_or(0, |t| t.dur_ms)
+        }
+        fn position_ms(&self, id: SoundId) -> u64 {
+            self.tracks.get(&id).map_or(0, |t| t.pos_ms)
+        }
+        fn is_playing(&self, id: SoundId) -> bool {
+            self.tracks
+                .get(&id)
+                .is_some_and(|t| t.playback == Playback::Playing)
+        }
+        fn pause_if_playing(&mut self, id: SoundId) -> bool {
+            if let Some(t) = self.tracks.get_mut(&id) {
+                if t.playback == Playback::Playing {
+                    t.playback = Playback::Paused;
+                    return true;
+                }
+            }
+            false
+        }
+        fn tracks_playback(&self) -> bool {
+            true
+        }
+        fn track_count(&self) -> usize {
+            self.tracks.len()
+        }
+    }
+
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("clip.nut"),
+        include_bytes!("../../fixtures/movie_timestamps.nut"),
+    )?;
+    let vfs = Vfs::mount(dir.path())?;
+
+    // --- Case 1: Shorter audio (a_dur = 190 ms < v_dur = 200 ms) ---
+    let mut s = Scene::new(Arc::clone(&vfs));
+    let mut audio = MockTimedAudio::new(190);
+    command_in(
+        &mut s,
+        SceneScope::ROOT,
+        b"CreateMovie",
+        &[b"mv", b"1", b"0", b"0", b"true", b"false", b"clip.nut"],
+        &mut audio,
+    )?;
+    let sid = s.movie(b"mv").unwrap().sound_id();
+
+    // Advance into silent tail (190 <= 192 < 200 ms): audio naturally stops at EOF.
+    for tick in [32u64, 64, 96, 128, 160] {
+        s.advance_to_with(tick, &mut audio)?;
+        assert!(audio.is_playing(sid));
+        assert_eq!(audio.position_ms(sid), tick);
+    }
+    s.advance_to_with(192, &mut audio)?;
+    assert!(
+        !audio.is_playing(sid),
+        "audio must stop at EOF in silent tail"
+    );
+
+    // Overlay suspend/resume during silent tail must NOT resurrect audio from 0 ms!
+    s.suspend_for_overlay(&mut audio);
+    s.resume_from_overlay(&mut audio);
+    assert!(
+        !audio.is_playing(sid),
+        "overlay resume in silent tail must not resurrect finished audio"
+    );
+
+    // Pause + Resume during silent tail must NOT resurrect audio from 0 ms!
+    s.request(SceneScope::ROOT, b"mv", Some(b"Pause"), &mut audio)?;
+    s.request(SceneScope::ROOT, b"mv", Some(b"Resume"), &mut audio)?;
+    assert!(
+        !audio.is_playing(sid),
+        "Pause+Resume in silent tail must not resurrect finished audio"
+    );
+
+    // Next video wrap at t=224 (dt=32 ms): audio MUST land at exact wrapped 23 ms, NOT 23+32=55 ms!
+    s.advance_to_with(224, &mut audio)?;
+    assert!(audio.is_playing(sid));
+    assert_eq!(
+        audio.position_ms(sid),
+        23,
+        "loop wrap must not double-advance audio by +dt on the wrap tick"
+    );
+
+    // Large step (dt=232 ms, t=224 -> 456 ms) crossing loop 2: audio MUST land at exact 55 ms!
+    s.advance_to_with(456, &mut audio)?;
+    assert!(audio.is_playing(sid));
+    assert_eq!(
+        audio.position_ms(sid),
+        55,
+        "large dt step across loop boundary must land at exact wrapped video time"
+    );
+
+    // Enter silent tail again (t=592 -> wrapped 191 ms >= 190 ms), then SetStream("mv", 50) while Playing!
+    s.advance_to_with(592, &mut audio)?;
+    assert!(!audio.is_playing(sid));
+    s.set_stream(SceneScope::ROOT, b"mv", 50, &mut audio)?;
+    assert!(
+        audio.is_playing(sid),
+        "SetStream back below a_dur on a playing movie must restart audio"
+    );
+    assert_eq!(audio.position_ms(sid), 50);
+
+    // Enter silent tail again, Pause, SetStream(60) while Paused, then Resume -> plays from 60 ms!
+    s.advance_to_with(734, &mut audio)?; // 50 + 142 = 192 ms -> silent tail
+    assert!(!audio.is_playing(sid));
+    s.request(SceneScope::ROOT, b"mv", Some(b"Pause"), &mut audio)?;
+    s.set_stream(SceneScope::ROOT, b"mv", 60, &mut audio)?;
+    assert!(!audio.is_playing(sid));
+    s.request(SceneScope::ROOT, b"mv", Some(b"Resume"), &mut audio)?;
+    assert!(
+        audio.is_playing(sid),
+        "Resume after Paused SetStream below a_dur must play audio"
+    );
+    assert_eq!(audio.position_ms(sid), 60);
+
+    // Paused SetStream into silent tail (>= a_dur=190) + Resume -> stays silent until next wrap.
+    s.request(SceneScope::ROOT, b"mv", Some(b"Pause"), &mut audio)?;
+    s.set_stream(SceneScope::ROOT, b"mv", 195, &mut audio)?;
+    // Verify sync_all_audio on a Paused silent-tail movie also keeps audio Stopped on Resume!
+    let mut restored_audio = MockTimedAudio::new(190);
+    s.sync_all_audio(734, &mut restored_audio)?;
+    s.request(
+        SceneScope::ROOT,
+        b"mv",
+        Some(b"Resume"),
+        &mut restored_audio,
+    )?;
+    assert!(
+        !restored_audio.is_playing(sid),
+        "sync_all_audio + Resume of Paused silent-tail movie must not resurrect audio"
+    );
+
+    // --- Case 2: Longer audio (a_dur = 260 ms > v_dur = 200 ms) ---
+    let mut s_long = Scene::new(Arc::clone(&vfs));
+    let mut audio_long = MockTimedAudio::new(260);
+    command_in(
+        &mut s_long,
+        SceneScope::ROOT,
+        b"CreateMovie",
+        &[b"mv", b"1", b"0", b"0", b"true", b"false", b"clip.nut"],
+        &mut audio_long,
+    )?;
+    let sid_long = s_long.movie(b"mv").unwrap().sound_id();
+    for step in 1..=10 {
+        s_long.advance_to_with(step * 32, &mut audio_long)?;
+    }
+    // t=320 -> wrapped at t=224 to 23 ms, then advanced 96 ms (320-224) -> 119 ms (within 1 ms of v_pos=119).
+    let expected_pos = s_long.movie(b"mv").unwrap().position_ms(320);
+    assert!(audio_long.is_playing(sid_long));
+    assert!(
+        (audio_long.position_ms(sid_long) as i64 - expected_pos as i64).abs() <= 1,
+        "longer-audio looping movie must wrap with video (a_pos={}, v_pos={})",
+        audio_long.position_ms(sid_long),
+        expected_pos
+    );
+    Ok(())
+}

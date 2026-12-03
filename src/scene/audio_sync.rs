@@ -305,18 +305,39 @@ impl Scene {
                 Object::Movie(movie) => {
                     let id = movie.sound_id();
                     movie.menu_suspended = false;
+                    movie.audio_menu_suspended = false;
+                    movie.audio_paused = false;
                     movie.has_audio = created.contains(&id);
                     movie.sync_audio_loop_cursor(now);
                     if movie.has_audio {
                         audio.set_loop(id, false);
                         let pos = movie.position_ms(now);
-                        if pos > 0 {
-                            audio.seek_ms(id, pos);
-                        }
+                        let dur = audio.duration_ms(id);
                         match movie.clock {
-                            MovieClock::Playing { .. } => audio.set_playback(id, Playback::Playing),
-                            MovieClock::Paused { .. } => audio.set_playback(id, Playback::Paused),
-                            MovieClock::Stopped => audio.set_playback(id, Playback::Stopped),
+                            MovieClock::Playing { .. } => {
+                                if pos > 0 {
+                                    audio.seek_ms(id, pos);
+                                }
+                                audio.set_playback(id, Playback::Playing);
+                            }
+                            MovieClock::Paused { .. } => {
+                                if dur > 0 && pos >= dur {
+                                    audio.set_playback(id, Playback::Stopped);
+                                    movie.audio_paused = false;
+                                } else {
+                                    if pos > 0 {
+                                        audio.seek_ms(id, pos);
+                                    }
+                                    audio.set_playback(id, Playback::Paused);
+                                    movie.audio_paused = true;
+                                }
+                            }
+                            MovieClock::Stopped => {
+                                if pos > 0 && (dur == 0 || pos < dur) {
+                                    audio.seek_ms(id, pos);
+                                }
+                                audio.set_playback(id, Playback::Stopped);
+                            }
                         }
                     }
                 }
@@ -326,6 +347,7 @@ impl Scene {
         if let Some(fg) = &mut self.foreground_movie {
             let id = fg.sound_id();
             fg.menu_suspended = false;
+            fg.audio_menu_suspended = false;
             let has_audio = created.contains(&id);
             fg.set_has_audio(has_audio);
             if has_audio && !fg.is_finished() {

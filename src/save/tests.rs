@@ -94,5 +94,19 @@ fn restore_rejects_oversized_backlog_without_mutating_vm() -> Result<()> {
     let err = vm.restore_snapshot(&snap).unwrap_err().to_string();
     assert!(err.contains("code units"), "{err}");
     assert!(vm.backlog.is_empty());
+
+    // Also reject a single BacklogEntry whose byte payload exceeds the backlog byte cap.
+    let mut entry_snap = vm.save_snapshot()?;
+    entry_snap
+        .backlog
+        .entries
+        .push(super::schema::SavedBacklogEntry {
+            text: GuestBytes(vec![b'x'; MAX_BACKLOG_CODE_UNITS * 4 + 1]),
+            voice_path: None,
+            voice_class: None,
+        });
+    let err = vm.restore_snapshot(&entry_snap).unwrap_err().to_string();
+    assert!(err.contains("entries exceed"), "{err}");
+    assert!(vm.backlog.is_empty());
     Ok(())
 }

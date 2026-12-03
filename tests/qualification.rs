@@ -2029,7 +2029,23 @@ fn benchmark_scene_compose(
         }
     }
 
+    let (_, _, layers_p50_ns, _, _, _) = layers_stats.summary();
+    let layers_p50_us = layers_p50_ns / 1_000.0;
+    assert!(
+        layers_p50_us < 2_000.0,
+        "[compose:{label}] Scene::layers p50 regressed to {layers_p50_us:.1}us"
+    );
     let vk_line = if let Some(g) = gpu.as_ref() {
+        let (_, _, vk_p50_ns, _, _, _) = vk_stats.summary();
+        let vk_p50_us = vk_p50_ns / 1_000.0;
+        let dev_lower = g.device_name().to_ascii_lowercase();
+        let is_sw_vk = dev_lower.contains("llvmpipe") || dev_lower.contains("swiftshader");
+        let budget_us = if is_sw_vk { 100_000.0 } else { 16_667.0 };
+        assert!(
+            vk_p50_us < budget_us,
+            "[compose:{label}] Vulkan warm compose p50 {vk_p50_us:.1}us exceeded {budget_us:.0}us budget on {}",
+            g.device_name()
+        );
         let us = g.upload_stats();
         format!(
             "vk_cold={cold_vk_us:.1}us | vk_warm({}) | pool={}/{}B (res={}, up={}, ev={}, eph={}) | cube_faces={}",
@@ -2463,6 +2479,100 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
         );
     }
 
+    // Assert every required VM/helper/overlay bucket was profiled and meets frame-time budgets.
+    for required in [
+        "gameplay",
+        "overlay",
+        "function_chat",
+        "function_board",
+        "function_select",
+        "function_karte",
+        "function_mmo",
+        "function_stand",
+    ] {
+        let b = buckets
+            .get(required)
+            .unwrap_or_else(|| panic!("missing profiled VM bucket {required}"));
+        assert!(
+            b.steps > 0 && b.pure_vm_steps > 0,
+            "VM bucket {required} had no profiled steps"
+        );
+        let pure_mean_us = (b.pure_vm_ns as f64 / b.pure_vm_steps as f64) / 1_000.0;
+        let (_, _, adv_p50_ns, _, _, _) = b.frame_advance_us.summary();
+        let (_, _, total_p50_ns, _, _, _) = b.frame_total_us.summary();
+        let adv_p50_us = adv_p50_ns / 1_000.0;
+        let total_p50_us = total_p50_ns / 1_000.0;
+        assert!(
+            pure_mean_us < 100.0,
+            "VM bucket {required} pure-step mean regressed to {pure_mean_us:.2}us/step"
+        );
+        assert!(
+            adv_p50_us < 2_000.0,
+            "VM bucket {required} frame advance p50 regressed to {adv_p50_us:.1}us"
+        );
+        assert!(
+            total_p50_us < 16_667.0,
+            "VM bucket {required} frame total p50 {total_p50_us:.1}us exceeded 16.67ms 60 FPS budget"
+        );
+    }
+
+    // Assert memory/cache stability across all chapter transitions observed in Chapters 1-3.
+    assert!(
+        ch_transition_stats.len() >= 25,
+        "expected >= 25 chapter transition snapshots, got {}",
+        ch_transition_stats.len()
+    );
+    let mut max_ch1_locals = 0usize;
+    let mut ch2_entry_locals = None;
+    let mut max_ch2_locals = 0usize;
+    let mut ch3_entry_locals = None;
+    for (ch, st) in &ch_transition_stats {
+        assert!(
+            st.gameplay_scene.managers <= 4,
+            "chapter {ch} leaked scene managers ({})",
+            st.gameplay_scene.managers
+        );
+        assert_eq!(
+            st.extra_slot_chapters, 0,
+            "chapter {ch} leaked extra_slot_chapters ({})",
+            st.extra_slot_chapters
+        );
+        assert!(
+            st.gameplay_scene.objects <= 200,
+            "chapter {ch} had excessive scene objects ({})",
+            st.gameplay_scene.objects
+        );
+        assert!(
+            st.audio_tracks <= 80,
+            "chapter {ch} had excessive audio tracks ({})",
+            st.audio_tracks
+        );
+        assert!(
+            st.font_cache.loaded_faces <= 4,
+            "chapter {ch} loaded too many font faces ({})",
+            st.font_cache.loaded_faces
+        );
+        assert!(st.font_cache.cached_glyphs <= st.font_cache.max_glyphs);
+        assert!(st.font_cache.cached_bytes <= st.font_cache.max_bytes);
+        assert!(st.backlog_code_units <= MAX_BACKLOG_CODE_UNITS);
+        if ch.starts_with("ch01_") {
+            max_ch1_locals = max_ch1_locals.max(st.gameplay_locals);
+        } else if ch.starts_with("ch02_") {
+            ch2_entry_locals.get_or_insert(st.gameplay_locals);
+            max_ch2_locals = max_ch2_locals.max(st.gameplay_locals);
+        } else if ch.starts_with("ch03_") {
+            ch3_entry_locals.get_or_insert(st.gameplay_locals);
+        }
+    }
+    assert!(
+        max_ch1_locals >= 40 && ch2_entry_locals.is_some_and(|n| n <= 25),
+        "Ch1->Ch2 transition must reclaim chapter locals (ch1_peak={max_ch1_locals}, ch2_entry={ch2_entry_locals:?})"
+    );
+    assert!(
+        max_ch2_locals >= 50 && ch3_entry_locals.is_some_and(|n| n <= 25),
+        "Ch2->Ch3 transition must reclaim chapter locals (ch2_peak={max_ch2_locals}, ch3_entry={ch3_entry_locals:?})"
+    );
+
     // =========================================================================
     // PART 3: SoftwareAudio vs Guest-Clock Drift (Long Scenes, Loops, Movies)
     // =========================================================================
@@ -2727,7 +2837,8 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
             let mut max_mid_loop_delta = 0i64;
             while mt < 60_000 {
                 mt += 16;
-                mixer.advance_to(mt);
+                // Drive audio solely through `Scene::advance_to_with` (no manual pre-advance) so
+                // loop-wrap re-sync ordering matches live gameplay execution.
                 scene.advance_to_with(mt, &mut mixer)?;
                 let mv = scene.movie(b"loop_mv").unwrap();
                 let v_pts = mv.frame_pts_us() / 1000;
@@ -2873,7 +2984,7 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
             "suspended SE drifted across 20 overlays: {se_drift}ms"
         );
         assert!(
-            mv_drift <= 45,
+            mv_drift <= 10,
             "suspended looping Movie drifted across 20 overlays: {mv_drift}ms"
         );
     }
@@ -2895,7 +3006,9 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
     );
 
     let mut sl_cycle_5: Option<(VmMemoryStats, u64)> = None;
-    for cycle in 1..=25 {
+    let mut sl_steady_rss = 0u64;
+    let mut sl_last_rss = 0u64;
+    for cycle in 1..=35 {
         let parsed = Snapshot::from_json_bytes(&base_snap_json)?;
         vm.restore_snapshot(&parsed)?;
         let target_t = vm.guest_time_ms().saturating_add(200);
@@ -2913,36 +3026,47 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
         }
         // Every 5th cycle, also open & close sys_menu overlay!
         if cycle % 5 == 0 {
-            if vm.open_overlay(b"nss/sys_menu.nss", true)? {
-                for _ in 0..30 {
-                    let t = vm.guest_time_ms().saturating_add(16);
-                    vm.advance_to(t)?;
-                    while vm.step()?.is_some() {}
-                    if vm.waiting_for_choice() {
-                        break;
-                    }
-                }
-                if let Some(g) = gpu.as_mut() {
-                    if let Some(scene) = vm.active_scene() {
-                        let layers = scene.layers();
-                        let _ = g.compose(FRAME_CLEAR, &layers)?;
-                    }
-                }
-                vm.right_click()?;
-                for _ in 0..60 {
-                    let t = vm.guest_time_ms().saturating_add(16);
-                    vm.advance_to(t)?;
-                    while vm.step()?.is_some() {}
-                    if !vm.is_overlay_active() {
-                        break;
-                    }
+            assert!(
+                vm.open_overlay(b"nss/sys_menu.nss", true)?,
+                "sys_menu overlay failed to open on Save/Load cycle {cycle}"
+            );
+            for _ in 0..30 {
+                let t = vm.guest_time_ms().saturating_add(16);
+                vm.advance_to(t)?;
+                while vm.step()?.is_some() {}
+                if vm.waiting_for_choice() {
+                    break;
                 }
             }
+            if let Some(g) = gpu.as_mut() {
+                if let Some(scene) = vm.active_scene() {
+                    let layers = scene.layers();
+                    let _ = g.compose(FRAME_CLEAR, &layers)?;
+                }
+            }
+            vm.right_click()?;
+            for _ in 0..60 {
+                let t = vm.guest_time_ms().saturating_add(16);
+                vm.advance_to(t)?;
+                while vm.step()?.is_some() {}
+                if !vm.is_overlay_active() {
+                    break;
+                }
+            }
+            assert!(
+                !vm.is_overlay_active(),
+                "sys_menu overlay failed to close on Save/Load cycle {cycle}"
+            );
             let st = vm.memory_stats();
             let vk_cap = gpu.as_ref().map_or(0, Vulkan::surface_pool_capacity_bytes);
+            let rss = current_rss_kib().unwrap_or(0);
             log_mem_stats(&format!("save_load_cycle_{cycle}"), &st, gpu.as_ref());
             if cycle == 5 {
                 sl_cycle_5 = Some((st, vk_cap));
+            } else if cycle == 20 {
+                sl_steady_rss = rss;
+            } else if cycle == 35 {
+                sl_last_rss = rss;
             }
         }
     }
@@ -2963,6 +3087,13 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
     if let Some(g) = gpu.as_ref() {
         assert!(g.surface_pool_capacity_bytes() <= g.surface_pool_max_bytes());
         assert!(g.cube_cached_faces() <= 18);
+    }
+    if sl_steady_rss > 0 && sl_last_rss > 0 {
+        let sl_rss_growth_kib = sl_last_rss.saturating_sub(sl_steady_rss);
+        assert!(
+            sl_rss_growth_kib <= 8 * 1024,
+            "RSS grew by {sl_rss_growth_kib} KiB across steady-state Save/Load cycles 20..35"
+        );
     }
 
     eprintln!("=== Memory & Cache Soak: Reset() Cycles ===");
@@ -2986,6 +3117,7 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
         vm.click(Some(start_pt));
         // Advance into ch01_002 (cube + 18 Russian texts) and render a frame with Vulkan!
         let ch01_002 = encode_cp932("ch01_002_西條拓巳");
+        let mut reached_cube = false;
         for _ in 0..80_000 {
             if !vm.waiting_for_choice() && !vm.waiting_for_movie() {
                 vm.set_skip(true);
@@ -3016,6 +3148,7 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
                         assert_eq!(g.cube_cached_faces(), 6);
                     }
                 }
+                reached_cube = true;
                 break;
             }
             if vm.waiting_for_text_input() {
@@ -3029,6 +3162,10 @@ fn installed_phase6b_profiling_and_memory_soak() -> Result<()> {
                 vm.advance_to(vm.guest_time_ms().saturating_add(16))?;
             }
         }
+        assert!(
+            reached_cube,
+            "Reset cycle {reset_cycle} did not reach ch01_002 3D cube"
+        );
         let st = vm.memory_stats();
         let vk_cap = gpu.as_ref().map_or(0, Vulkan::surface_pool_capacity_bytes);
         let rss = current_rss_kib().unwrap_or(0);

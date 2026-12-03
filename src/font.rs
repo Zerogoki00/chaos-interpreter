@@ -1941,19 +1941,22 @@ mod tests {
         let vfs = Vfs::mount(dir.path())?;
         let mut engine = FontEngine::new(vfs);
 
-        // Request > MAX_FACE_ALIASES distinct unknown face names; all fall back to the same
-        // single resolved font, sharing both the single LoadedFont and cached glyphs!
-        for i in 0..(MAX_FACE_ALIASES + 40) {
-            let name = format!("UnknownFaceAlias_{i}");
-            let style = test_style(name.as_bytes(), 20);
-            let _ = engine.rasterize(&style, b'Z' as u16);
+        // Request > MAX_FACE_ALIASES distinct unknown face names across two full passes; all
+        // fall back to the same single resolved font, sharing one LoadedFont and cached glyph
+        // even after the alias map clears at MAX_FACE_ALIASES.
+        for _pass in 0..2 {
+            for i in 0..(MAX_FACE_ALIASES + 40) {
+                let name = format!("UnknownFaceAlias_{i}");
+                let style = test_style(name.as_bytes(), 20);
+                let _ = engine.rasterize(&style, b'Z' as u16);
+            }
         }
         let stats = engine.cache_stats();
         assert_eq!(stats.loaded_faces, 1);
         assert!(stats.face_aliases <= MAX_FACE_ALIASES);
         // Only the very first alias should miss; all subsequent aliases share the same face_idx.
         assert_eq!(stats.misses, 1);
-        assert_eq!(stats.hits, (MAX_FACE_ALIASES + 39) as u64);
+        assert_eq!(stats.hits, (2 * (MAX_FACE_ALIASES + 40) - 1) as u64);
         assert_eq!(stats.cached_glyphs, 1);
         Ok(())
     }

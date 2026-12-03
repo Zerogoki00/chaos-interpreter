@@ -19,6 +19,7 @@ pub struct ForegroundMovie {
     last_copy: u64,
     has_audio: bool,
     pub(crate) menu_suspended: bool,
+    pub(crate) audio_menu_suspended: bool,
 }
 
 impl ForegroundMovie {
@@ -51,6 +52,7 @@ impl ForegroundMovie {
             last_copy: now,
             has_audio,
             menu_suspended: false,
+            audio_menu_suspended: false,
         }))
     }
 
@@ -124,6 +126,7 @@ impl ForegroundMovie {
             last_copy,
             has_audio: false,
             menu_suspended: false,
+            audio_menu_suspended: false,
         })
     }
 
@@ -176,16 +179,15 @@ impl ForegroundMovie {
     pub(crate) fn suspend_for_overlay(&mut self, audio: &mut dyn AudioBackend) {
         if !self.decoder.finished() && !self.menu_suspended {
             self.menu_suspended = true;
-            if self.has_audio {
-                audio.set_playback(self.sound_id, Playback::Paused);
-            }
+            self.audio_menu_suspended = self.has_audio && audio.pause_if_playing(self.sound_id);
         }
     }
 
     pub(crate) fn resume_from_overlay(&mut self, audio: &mut dyn AudioBackend) {
         if self.menu_suspended {
             self.menu_suspended = false;
-            if self.has_audio && !self.decoder.finished() {
+            let resume_audio = std::mem::take(&mut self.audio_menu_suspended);
+            if self.has_audio && resume_audio && !self.decoder.finished() {
                 audio.set_playback(self.sound_id, Playback::Playing);
             }
         }
@@ -213,6 +215,8 @@ pub struct Movie {
     pub(crate) last_audio_loop: u64,
     pub(crate) has_audio: bool,
     pub(crate) menu_suspended: bool,
+    pub(crate) audio_menu_suspended: bool,
+    pub(crate) audio_paused: bool,
     pub(crate) filtered_surface: Option<Rc<ImageSurface>>,
     pub(crate) filter: SurfaceFilter,
 }
@@ -315,6 +319,11 @@ impl Movie {
                 self.seek_offset_ms
             }
         };
+        if self.looping {
+            if let Some((_, wrapped_ms)) = self.decoder.loop_position(raw) {
+                return wrapped_ms;
+            }
+        }
         match self.duration_ms() {
             Some(dur) if dur > 0 && self.looping => raw % dur,
             Some(dur) => raw.min(dur),
@@ -403,6 +412,8 @@ impl Movie {
             last_audio_loop,
             has_audio: false,
             menu_suspended: false,
+            audio_menu_suspended: false,
+            audio_paused: false,
             filtered_surface: None,
             filter: SurfaceFilter::default(),
         })
@@ -411,16 +422,15 @@ impl Movie {
     pub(super) fn suspend_for_overlay(&mut self, audio: &mut dyn AudioBackend) {
         if matches!(self.clock, MovieClock::Playing { .. }) && !self.menu_suspended {
             self.menu_suspended = true;
-            if self.has_audio {
-                audio.set_playback(self.sound_id(), Playback::Paused);
-            }
+            self.audio_menu_suspended = self.has_audio && audio.pause_if_playing(self.sound_id());
         }
     }
 
     pub(super) fn resume_from_overlay(&mut self, audio: &mut dyn AudioBackend) {
         if self.menu_suspended {
             self.menu_suspended = false;
-            if self.has_audio && matches!(self.clock, MovieClock::Playing { .. }) {
+            let resume_audio = std::mem::take(&mut self.audio_menu_suspended);
+            if self.has_audio && resume_audio && matches!(self.clock, MovieClock::Playing { .. }) {
                 audio.set_playback(self.sound_id(), Playback::Playing);
             }
         }
@@ -492,29 +502,62 @@ impl Movie {
         } else {
             0
         };
-        if self.has_audio {
-            audio.seek_ms(self.sound_id(), ms);
-        }
         match self.clock {
             MovieClock::Playing { .. } => {
                 if self.decoder.finished() {
                     self.clock = MovieClock::Stopped;
                     self.seek_offset_ms = 0;
                     self.last_audio_loop = 0;
+                    self.audio_menu_suspended = false;
+                    self.audio_paused = false;
                     if self.has_audio {
                         audio.set_playback(self.sound_id(), Playback::Stopped);
                     }
                 } else {
                     self.clock = MovieClock::Playing { started_at: now };
                     self.seek_offset_ms = ms;
+                    if self.has_audio {
+                        let id = self.sound_id();
+                        audio.seek_ms(id, ms);
+                        if self.menu_suspended {
+                            let dur = audio.duration_ms(id);
+                            if dur == 0 || ms < dur {
+                                audio.set_playback(id, Playback::Paused);
+                                self.audio_menu_suspended = true;
+                            } else {
+                                audio.set_playback(id, Playback::Stopped);
+                                self.audio_menu_suspended = false;
+                            }
+                        } else {
+                            // Restart audio if it had reached EOF in a shorter-audio tail before
+                            // seeking back to `ms < a_dur` (and cleanly stop if `ms >= a_dur`).
+                            audio.set_playback(id, Playback::Playing);
+                        }
+                    }
                 }
             }
             MovieClock::Paused { .. } => {
                 self.clock = MovieClock::Paused { elapsed: ms };
                 self.seek_offset_ms = 0;
+                if self.has_audio {
+                    let id = self.sound_id();
+                    audio.seek_ms(id, ms);
+                    let dur = audio.duration_ms(id);
+                    if dur == 0 || ms < dur {
+                        audio.set_playback(id, Playback::Paused);
+                        self.audio_paused = true;
+                    } else {
+                        audio.set_playback(id, Playback::Stopped);
+                        self.audio_paused = false;
+                    }
+                }
             }
             MovieClock::Stopped => {
                 self.seek_offset_ms = ms;
+                self.audio_paused = false;
+                if self.has_audio {
+                    audio.seek_ms(self.sound_id(), ms);
+                }
             }
         }
         Ok(())
@@ -536,6 +579,8 @@ impl Movie {
                 self.last_copy = now;
                 self.seek_offset_ms = 0;
                 self.last_audio_loop = 0;
+                self.audio_menu_suspended = false;
+                self.audio_paused = false;
                 self.clock = if word == b"Play" && !self.decoder.finished() {
                     if self.has_audio {
                         audio.seek_ms(self.sound_id(), 0);
@@ -556,9 +601,7 @@ impl Movie {
                         .saturating_add(self.seek_offset_ms),
                 };
                 self.seek_offset_ms = 0;
-                if self.has_audio {
-                    audio.set_playback(self.sound_id(), Playback::Paused);
-                }
+                self.audio_paused = self.has_audio && audio.pause_if_playing(self.sound_id());
             }
             (b"Resume", MovieClock::Paused { elapsed }) => {
                 self.seek_offset_ms = *elapsed;
@@ -570,7 +613,8 @@ impl Movie {
                     0
                 };
                 self.clock = MovieClock::Playing { started_at: now };
-                if self.has_audio {
+                let resume_audio = std::mem::take(&mut self.audio_paused);
+                if self.has_audio && resume_audio {
                     audio.set_playback(self.sound_id(), Playback::Playing);
                 }
             }
@@ -660,6 +704,8 @@ impl Scene {
                         last_audio_loop: 0,
                         has_audio,
                         menu_suspended: false,
+                        audio_menu_suspended: false,
+                        audio_paused: false,
                         filtered_surface: None,
                         filter: SurfaceFilter::default(),
                     }))

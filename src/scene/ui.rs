@@ -970,6 +970,13 @@ impl Scene {
                 }
                 if close_backlog {
                     backlog.set_lines(cur);
+                    if cur != start_lines {
+                        backlog.dirty = true;
+                        if let Some(Object::Backlog(bv)) = self.objects.get_mut(&bv_id) {
+                            bv.hovered_row = None;
+                            bv.pressed_row = None;
+                        }
+                    }
                     backlog.set_enabled(false);
                     return UiInteraction {
                         woke_scrollbar: None,

@@ -314,19 +314,16 @@ impl Vm {
                     })
                 });
                 let target_frame = active_match.or_else(|| {
-                    self.sources
-                        .chapter_slots(chapter)
-                        .into_iter()
-                        .find_map(|slot| {
-                            self.sources.files[slot].frames.iter().enumerate().find_map(
-                                |(frame_idx, f)| {
-                                    (f.name == frame_name).then_some(FrameId {
-                                        slot,
-                                        frame: frame_idx,
-                                    })
-                                },
-                            )
-                        })
+                    self.sources.iter_chapter_slots(chapter).find_map(|slot| {
+                        self.sources.files[slot].frames.iter().enumerate().find_map(
+                            |(frame_idx, f)| {
+                                (f.name == frame_name).then_some(FrameId {
+                                    slot,
+                                    frame: frame_idx,
+                                })
+                            },
+                        )
+                    })
                 });
                 if let Some(fid) = target_frame {
                     let file = Arc::clone(&self.sources.files[fid.slot]);
