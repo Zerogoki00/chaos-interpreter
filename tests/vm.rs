@@ -5418,6 +5418,7 @@ function ReEntrant($x) {
     if ($first == 0) {
         $first = 1;
         ReEntrant($busy_arg += 7);
+        ReEntrant(Center, NULL);
     }
 }
 "#,
@@ -5428,16 +5429,23 @@ function ReEntrant($x) {
 #include "missing_intermission.nss"
 #include "present.nss"
 chapter main {
-    // 1. Stray unrecognized token (`>` in ch01_006:47330)
+    // 1. Stray unrecognized token (`>` in ch01_006:47330) and `< 3`-byte expression starters (`0x42D25B`).
     >
+    +
+    -
+    $
+    #
+    ()
     $after_stray = 1;
 
     // 2. Suffix function call (`ch10_215_...()` -> `215_...()`), zero-arg missing call,
-    //    typo calls (`Wai(100)`, `CraeteBG(100, 500, "x")`), and busy re-entrant call.
+    //    typo calls (`Wai(100)`, `CraeteBG(100, 500, "x")`, bare-arg `TypoBare(Center, @bg)`),
+    //    and busy re-entrant calls (both expression side-effect and bare-arg fallback).
     ch10_215_GoodEnd();
     MissingZeroArg();
     Wai(100);
     CraeteBG(100, 500, "x");
+    TypoBare(Center, @bg, NULL);
     ReEntrant(0);
 
     // 3. Empty RHS assignment split at newline (`ch08_156:28174` `{#TIPS = \ntrue;}`).
@@ -5497,14 +5505,29 @@ fn set_volume_and_set_loop_point_skip_non_digit_args_per_0x412060() -> Result<()
         br#"
 chapter main {
     CreateSound("bgm", BGM, "bgm");
+    Request("bgm", Play);
     SetVolume("bgm", 0, 800, null);
+    SetPan("bgm", 0, -250, null);
+    SetFrequency("bgm", 0, 1200, null);
     SetLoopPoint("bgm", 100, 400);
-    // Translation typo arguments (`ch08_166:1011` `200&`, `0&`) must be silently skipped.
+    // Translation typo arguments (`ch08_166:1011` `200&`, `0&`) must be silently skipped
+    // across all four `0x412060`-validated audio commands (`SetVolume`, `SetPan`, `SetFrequency`, `SetLoopPoint`).
     SetVolume("bgm", 200&, 0&, false);
+    SetPan("bgm", 200&, 500, null);
+    SetFrequency("bgm", 200&, 800, null);
     SetLoopPoint("bgm", 10&, 300);
     SetLoopPoint("bgm", 50, 300&);
     // Valid arg 2 with atoi-parsed arg 3 still applies (native `0x40ED30`).
     SetVolume("bgm", 0, 650&, null);
+    // Native `0x460A80` relative `@<n>` / `@$var` volume (and missing `@$undef` no-op).
+    SetVolume("bgm", 0, @-150, null);
+    $dv = 75;
+    SetVolume("bgm", 0, @$dv, null);
+    SetVolume("bgm", 0, @$undef_delta, null);
+    // Omitted arg 3 parses as `""` -> `0`, stopping playback on a separate track (`0x460C11`).
+    CreateSound("bgm2", BGM, "bgm");
+    Request("bgm2", Play);
+    SetVolume("bgm2", 0);
 }
 "#,
     )?;
@@ -5514,8 +5537,14 @@ chapter main {
     while vm.step()?.is_some() {}
     assert!(vm.position().is_none(), "VM stalled at {:?}", vm.position());
     let bgm = vm.scene().unwrap().sounds().get(b"bgm").unwrap();
-    assert_eq!(bgm.volume, 650);
+    assert_eq!(bgm.volume, 575);
+    assert_eq!(bgm.pan, -250);
+    assert_eq!(bgm.frequency, 1200);
     assert_eq!(bgm.loop_points_ms, Some((100, 400)));
+    assert_eq!(bgm.playback, nss_emulator::sound::Playback::Playing);
+    let bgm2 = vm.scene().unwrap().sounds().get(b"bgm2").unwrap();
+    assert_eq!(bgm2.volume, 0);
+    assert_eq!(bgm2.playback, nss_emulator::sound::Playback::Stopped);
     Ok(())
 }
 

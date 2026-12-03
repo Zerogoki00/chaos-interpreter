@@ -152,7 +152,8 @@ impl Vm {
         // Native `0x45C410` triggers the expression/assignment evaluator on `$`, `#`, `(`, `+`, `-`.
         if matches!(s.get(pc), Some(b'$' | b'#' | b'(' | b'+' | b'-')) {
             let (stmt, next) = statement(s, pc);
-            let (result, system_writes) = {
+            let has_scene = self.active_ctx().scene.is_some();
+            let eval = {
                 let ctx_state = self.overlay.as_ref().unwrap_or(&self.gameplay);
                 let top = ctx_state.processes[ctx_state.running].stack.last().unwrap();
                 let ctx = VmEvalContext {
@@ -162,7 +163,15 @@ impl Vm {
                     scope: SceneScope::new(top.chapter.instance, top.prefix.as_deref()),
                     file_path: &self.sources.files[id.slot].path,
                 };
-                evaluate_statement(&stmt, &mut self.variables, &ctx)?
+                evaluate_statement(&stmt, &mut self.variables, &ctx)
+            };
+            let (result, system_writes) = match eval {
+                Ok(pair) => pair,
+                // Native `sub_42D1F0` -> `sub_42E900` evaluates non-expression bare tokens inside
+                // a parenthesized fallback (e.g., busy or typo calls like `BusyFn(Center, 100)`
+                // or `TypoFn(@bg, 500)`) to `0.0` without aborting.
+                Err(_) if has_scene && s[pc] == b'(' => (None, Vec::new()),
+                Err(err) => return Err(err),
             };
             self.apply_system_hooks(&system_writes);
             let ctx_state = self.active_ctx_mut();
@@ -450,9 +459,9 @@ impl Vm {
         s: &[u8],
         open: usize,
     ) -> Result<Action> {
-        let (mut args, end) = arguments(s, open)?;
-        let resume = end + usize::from(s.get(end) == Some(&b';'));
         if let Some(spec) = super::lookup_command(name) {
+            let (mut args, end) = arguments(s, open)?;
+            let resume = end + usize::from(s.get(end) == Some(&b';'));
             ensure!(
                 spec.status == CommandStatus::Implemented,
                 "native handler {} is pending",
@@ -545,6 +554,9 @@ impl Vm {
                     None => bail!("unresolved or busy function {:?}", display_bytes(name)),
                 }
             };
+
+        let (mut args, end) = arguments(s, open)?;
+        let resume = end + usize::from(s.get(end) == Some(&b';'));
 
         let callee_formals = self.sources.files[target.slot].frames[target.frame]
             .formals

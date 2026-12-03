@@ -871,22 +871,23 @@ pub(super) fn build_action(spec: &CommandSpec, args: &BoundArgs) -> Result<Actio
         },
         CommandId::SetVolume => {
             // Native `0x40ED30`: validates arg 2 via `0x412060` (`native_digits_int`) and silently
-            // skips the command if invalid (e.g. `"200&"` in `ch08_166_妄想トリガー３８■.nss:1011`),
-            // then parses arg 3 via `atoi` (`decimal`).
-            if let (Some(target), Some(duration_ms), Some(raw_vol)) =
-                (args.get(0), args.native_digits_int(1), args.get(2))
-            {
-                Action::SetVolume {
-                    target: target.to_vec(),
-                    duration_ms,
-                    volume: crate::scene::decimal(raw_vol),
-                    ease: args.get(3).map(Vec::from),
+            // skips the command if invalid (e.g. `"200&"` in `ch08_166_妄想トリガー３８■.nss:1011`).
+            // Omitted arg 3 evaluates as `""` (`0`), while relative `@...` volume operands
+            // (`0x460A80`) fall through to `Action::Command` for live resolution in `commands.rs`.
+            let raw_vol = args.get_or_empty(2);
+            if let (Some(target), Some(duration_ms)) = (args.get(0), args.native_digits_int(1)) {
+                if !raw_vol.starts_with(b"@") {
+                    return Ok(Action::SetVolume {
+                        target: target.to_vec(),
+                        duration_ms,
+                        volume: crate::scene::decimal(raw_vol),
+                        ease: args.get(3).map(Vec::from),
+                    });
                 }
-            } else {
-                Action::Command {
-                    name: name.to_vec(),
-                    args: args.to_vec_bytes(),
-                }
+            }
+            Action::Command {
+                name: name.to_vec(),
+                args: args.to_vec_bytes(),
             }
         }
         CommandId::SetAlias => Action::SetAlias {

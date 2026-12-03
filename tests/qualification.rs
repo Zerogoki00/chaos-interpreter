@@ -3,8 +3,9 @@ use nss_emulator::host::HeadlessHost;
 use nss_emulator::movie::{MovieAudioDecoder, MovieDecoder};
 use nss_emulator::render::{compose_cpu, Surface, Vulkan, FRAME_BYTES, FRAME_CLEAR};
 use nss_emulator::save::Snapshot;
+use nss_emulator::scene::ScrollbarStep;
 use nss_emulator::script::vm::{Action, Value, Vm};
-use nss_emulator::script::ScriptContext;
+use nss_emulator::script::{FrameId, ScriptContext};
 use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -56,6 +57,7 @@ fn installed_sweep_all_51_dx_movies() -> Result<()> {
     );
 
     let mut video_ok = 0usize;
+    let mut full_eof_ok = 0usize;
     let mut packed_alpha_ok = 0usize;
     let mut audio_ok = 0usize;
 
@@ -64,8 +66,13 @@ fn installed_sweep_all_51_dx_movies() -> Result<()> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("<non-utf8>");
+        let file_bytes = fs::metadata(path)
+            .with_context(|| format!("stat {name}"))?
+            .len();
 
-        // 1. Video decode: open at t=0, sample mid-stream and near-end, test seek & rewind/loop.
+        // 1. Video decode: open at t=0, sample mid-stream (and all the way to EOF for every clip
+        //    <= 15 MB — 45 of 51 movies — plus multi-second decode on the 6 large cutscenes),
+        //    verify non-empty pixels, rewind/loop, and validate `seek_within_duration`.
         let mut dec = MovieDecoder::open(path, false)?
             .with_context(|| format!("MovieDecoder::open({name}, false) returned None"))?;
         let w = dec.surface().width;
@@ -77,9 +84,8 @@ fn installed_sweep_all_51_dx_movies() -> Result<()> {
             "{name}: pixel buffer mismatch"
         );
         let first_rev = dec.surface().revision;
-        let dur_ms = dec.duration_ms().unwrap_or(1000).max(100);
-        // Sample at 250 ms (or half duration for short clips) and near end.
-        let probe_ms = 250u64.min(dur_ms / 2).max(34);
+        let probed_dur_ms = dec.duration_ms().unwrap_or(1000).max(100);
+        let probe_ms = 250u64.min(probed_dur_ms / 2).max(34);
         dec.sample(probe_ms, false)
             .with_context(|| format!("{name}: sampling video at {probe_ms} ms"))?;
         let mid_rev = dec.surface().revision;
@@ -87,13 +93,71 @@ fn installed_sweep_all_51_dx_movies() -> Result<()> {
             mid_rev >= first_rev,
             "{name}: revision regressed ({first_rev} -> {mid_rev})"
         );
-        // Rewind via looping sample back to 0 ms.
-        dec.sample(0, true)
-            .with_context(|| format!("{name}: rewinding video to 0 ms"))?;
-        // Sample past end on a short pass or verify seek_within_duration.
-        let _ = dec
-            .seek_within_duration(probe_ms, false)
-            .with_context(|| format!("{name}: seek_within_duration({probe_ms})"))?;
+        let mut saw_nonzero_pixel = dec.surface().pixels.iter().any(|&b| b != 0);
+
+        if file_bytes <= 15 * 1024 * 1024 {
+            // Decode every frame to EOF on all 45 scene/effect/eyecatch movies.
+            dec.sample(u64::MAX, false)
+                .with_context(|| format!("{name}: decoding video to EOF"))?;
+            assert!(
+                dec.finished(),
+                "{name}: non-looping decode past EOF must set finished()"
+            );
+            saw_nonzero_pixel |= dec.surface().pixels.iter().any(|&b| b != 0);
+            let exact_dur = dec
+                .duration_ms()
+                .with_context(|| format!("{name}: duration_ms missing after EOF"))?;
+            assert!(exact_dur > 0, "{name}: exact EOF duration must be positive");
+            // Rewind via looping sample back to 0 ms and verify in-range & out-of-range seeks.
+            dec.sample(0, true)
+                .with_context(|| format!("{name}: rewinding video to 0 ms"))?;
+            assert!(
+                !dec.finished(),
+                "{name}: looping rewind must clear finished()"
+            );
+            let mid_target = (exact_dur / 2).min(exact_dur.saturating_sub(1));
+            if exact_dur > 100 {
+                assert!(
+                    dec.seek_within_duration(mid_target, false)
+                        .with_context(|| format!("{name}: seek_within_duration({mid_target})"))?,
+                    "{name}: in-range seek at {mid_target} ms (dur={exact_dur} ms) must succeed"
+                );
+                saw_nonzero_pixel |= dec.surface().pixels.iter().any(|&b| b != 0);
+            }
+            assert!(
+                !dec.seek_within_duration(exact_dur, false)
+                    .with_context(|| format!("{name}: seek_within_duration(EOF={exact_dur})"))?,
+                "{name}: seek at exact EOF ({exact_dur} ms) must return false"
+            );
+            full_eof_ok += 1;
+        } else {
+            // Large multi-minute cutscenes (> 15 MB): decode through 2000 ms (60+ frames) and
+            // verify revision advances, rewind works, and boundary seeks behave accurately.
+            let multi_sec_ms = 2000u64.min(probed_dur_ms.saturating_sub(100)).max(probe_ms);
+            dec.sample(multi_sec_ms, false)
+                .with_context(|| format!("{name}: sampling video at {multi_sec_ms} ms"))?;
+            assert!(
+                dec.surface().revision > first_rev,
+                "{name}: expected revision to advance across {multi_sec_ms} ms"
+            );
+            saw_nonzero_pixel |= dec.surface().pixels.iter().any(|&b| b != 0);
+            dec.sample(0, true)
+                .with_context(|| format!("{name}: rewinding video to 0 ms"))?;
+            assert!(
+                dec.seek_within_duration(probe_ms, false)
+                    .with_context(|| format!("{name}: seek_within_duration({probe_ms})"))?,
+                "{name}: in-range seek at {probe_ms} ms must succeed"
+            );
+            assert!(
+                !dec.seek_within_duration(probed_dur_ms, false)
+                    .with_context(|| format!("{name}: seek_within_duration({probed_dur_ms})"))?,
+                "{name}: seek at declared duration ({probed_dur_ms} ms) must return false"
+            );
+        }
+        assert!(
+            saw_nonzero_pixel,
+            "{name}: decoded video pixels were entirely zero"
+        );
         video_ok += 1;
 
         // 2. Packed-alpha verification for all 13 packed-alpha movies in the game.
@@ -117,6 +181,10 @@ fn installed_sweep_all_51_dx_movies() -> Result<()> {
             alpha_dec
                 .sample(probe_ms, false)
                 .with_context(|| format!("{name}: packed-alpha sample at {probe_ms} ms"))?;
+            let mid_alpha_ms = (probed_dur_ms / 2).max(probe_ms);
+            alpha_dec
+                .sample(mid_alpha_ms, false)
+                .with_context(|| format!("{name}: packed-alpha sample at {mid_alpha_ms} ms"))?;
             packed_alpha_ok += 1;
         }
 
@@ -135,8 +203,9 @@ fn installed_sweep_all_51_dx_movies() -> Result<()> {
                 .read_frames(&mut buf)
                 .with_context(|| format!("{name}: reading initial audio frames"))?;
             assert!(n0 > 0, "{name}: audio stream decoded 0 initial frames");
-            // Seek to ~0.25 s (or mid-stream) and back to 0.
-            let target_frame = u64::from(adec.sample_rate() / 4);
+            // Seek to mid-stream (at least 0.25 s) and verify decode, then rewind to 0.
+            let mid_ms = (probed_dur_ms / 2).max(250);
+            let target_frame = (u64::from(adec.sample_rate()) * mid_ms) / 1000;
             adec.seek_frame(target_frame)
                 .with_context(|| format!("{name}: seeking audio to frame {target_frame}"))?;
             let _ = adec
@@ -157,6 +226,10 @@ fn installed_sweep_all_51_dx_movies() -> Result<()> {
 
     assert_eq!(video_ok, 51, "all 51 dx/ movies must decode video");
     assert_eq!(
+        full_eof_ok, 45,
+        "all 45 <=15 MB dx/ movies must decode cleanly to EOF"
+    );
+    assert_eq!(
         packed_alpha_ok,
         PACKED_ALPHA_MOVIES.len(),
         "all packed-alpha movies must decode"
@@ -166,7 +239,7 @@ fn installed_sweep_all_51_dx_movies() -> Result<()> {
         "all 51 dx/ movies in this installation embed decodable audio streams"
     );
     eprintln!(
-        "dx/ movie sweep OK: {video_ok}/51 video, {packed_alpha_ok} packed-alpha, {audio_ok} audio streams"
+        "dx/ movie sweep OK: {video_ok}/51 video ({full_eof_ok} full-EOF), {packed_alpha_ok} packed-alpha, {audio_ok} audio streams"
     );
     Ok(())
 }
@@ -178,8 +251,8 @@ struct RoutePlan {
     underwear_patch: bool,
     /// For each Delusion Trigger number (1..=44): 0 = Neutral (timeout), 1 = Negative, 2 = Positive.
     trigger_choice: [u8; 45],
-    /// Choice for `ch01_003` Yes/No questions: true = YES (`@選択肢１`), false = NO (`@選択肢２`).
-    ch01_yes_no: bool,
+    /// Choice sequence for `ch01_003` Yes/No questions: true = YES (`@選択肢１`), false = NO (`@選択肢２`).
+    ch01_yes_no_seq: [bool; 3],
     /// Checkboxes (1..=25) to click in `SetKarte()`, plus an extra toggle-off check.
     karte_checks: Vec<usize>,
     /// Choice sequence for `ch06_127` Yes/No survival puzzle:
@@ -190,6 +263,8 @@ struct RoutePlan {
     ch10_212_all_correct: bool,
     /// Whether to run mid-chapter Snapshot round-trips & CPU==Vulkan spot-checks during this pass.
     verify_snapshots_and_gpu: bool,
+    /// Whether to run the mid-Delusion Trigger Snapshot/Neutral-branch and `ch06_127` Bad End forks.
+    verify_trigger_and_bad_end_forks: bool,
 }
 
 #[derive(Default)]
@@ -202,6 +277,11 @@ struct PassStats {
     karte_point: Option<i32>,
     snapshot_roundtrips: usize,
     gpu_parity_checks: usize,
+    cube_gpu_checks: usize,
+    trigger_snapshot_fork_verified: bool,
+    ch06_bad_end_verified: bool,
+    ch10_212_bat: Option<i32>,
+    ex_npa_textures_loaded: usize,
     steps: u64,
 }
 
@@ -218,6 +298,16 @@ fn choice_raw_y(vm: &Vm, choice_suffix: &[u8]) -> Option<i32> {
                 .any(|w| w[0] == b'/' && &w[1..] == needle.as_slice());
         if matched {
             return Some(tex.y + tex.surface.height / 2);
+        }
+    }
+    for rect in scene.rectangles() {
+        let matched = rect.name.starts_with(&needle)
+            || rect
+                .name
+                .windows(needle.len() + 1)
+                .any(|w| w[0] == b'/' && &w[1..] == needle.as_slice());
+        if matched {
+            return Some(rect.y + rect.surface.height / 2);
         }
     }
     None
@@ -321,21 +411,25 @@ fn parse_fullwidth_number(bytes: &[u8]) -> Option<usize> {
     ascii.parse().ok()
 }
 
-fn active_trigger_number(vm: &Vm) -> Option<usize> {
-    let Value::Text(t) = vm.variables.get(&encode_cp932("$妄想トリガー名"))? else {
+fn active_trigger_number_keyed(vm: &Vm, key: &[u8]) -> Option<usize> {
+    let Value::Text(t) = vm.variables.get(key)? else {
         return None;
     };
     parse_fullwidth_number(t)
 }
 
-fn var_as_i32(vm: &Vm, name: &str) -> Option<i32> {
-    match vm.variables.get(&encode_cp932(name))? {
+fn var_as_i32_keyed(vm: &Vm, key: &[u8]) -> Option<i32> {
+    match vm.variables.get(key)? {
         Value::Number(n) => Some(*n as i32),
         Value::Text(t) => std::str::from_utf8(t).ok()?.parse().ok(),
     }
 }
 
-fn verify_gpu_parity(vm: &Vm, gpu: &mut Vulkan, label: &str) -> Result<()> {
+fn var_as_i32(vm: &Vm, name: &str) -> Option<i32> {
+    var_as_i32_keyed(vm, &encode_cp932(name))
+}
+
+fn verify_gpu_parity(vm: &Vm, gpu: &mut Vulkan, label: &str) -> Result<bool> {
     let layers = vm.active_scene().unwrap().layers();
     let mut cpu = vec![0u8; FRAME_BYTES];
     compose_cpu(FRAME_CLEAR, &layers, &mut cpu)?;
@@ -368,10 +462,10 @@ fn verify_gpu_parity(vm: &Vm, gpu: &mut Vulkan, label: &str) -> Result<()> {
             "CPU vs Vulkan non-cube divergence at {label}: {diffs} differing bytes, max_diff={max_diff}"
         );
     }
-    Ok(())
+    Ok(has_cube)
 }
 
-fn verify_snapshot_roundtrip(vm: &mut Vm, label: &str) -> Result<()> {
+fn verify_snapshot_roundtrip(vm: &mut Vm, label: &str) -> Result<Snapshot> {
     let before_pos = vm.position();
     let before_time = vm.guest_time_ms();
     let before_layers = vm.active_scene().unwrap().layers();
@@ -409,6 +503,182 @@ fn verify_snapshot_roundtrip(vm: &mut Vm, label: &str) -> Result<()> {
             .count();
         bail!("Snapshot round-trip pixel mismatch at {label}: {diffs} bytes differ");
     }
+    Ok(decoded)
+}
+
+/// Restore a snapshot captured mid-Delusion Trigger #1 (`ProcessTrigger` in `Wait::Choice` +
+/// `ProcessPosi` + `ProcessNega` + active `<PRE>` dialogue) onto a fresh `Vm`, do NOT click
+/// either trigger side, and verify Neutral timeout cleanly completes `EndTrigger()` and enters
+/// `ch01_006_妄想トリガー１■` with `$妄想トリガー１ == 0`.
+fn verify_mid_trigger_neutral_fork(vfs: &Arc<Vfs>, snap: &Snapshot) -> Result<()> {
+    let ctx = ScriptContext::load(vfs, b"nss/boot.nss", b"main")?;
+    let mut fork = Vm::with_host(
+        &ctx,
+        Arc::clone(vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    fork.restore_snapshot(snap)
+        .context("fresh-VM restore mid-ProcessTrigger failed")?;
+    let trig1_choice = encode_cp932("トリガープロセス１/選択肢１");
+    assert!(
+        fork.waiting_for_choice() && find_opaque_choice_point(&fork, &trig1_choice).is_some(),
+        "restored mid-trigger VM must preserve active ProcessTrigger Wait::Choice"
+    );
+    fork.variables
+        .set(b"$SYSTEM_skip_absolute", Value::Number(1.0))?;
+    let ch01_006_frame = encode_cp932("ch01_006_妄想トリガー１■");
+    let mut entered_ch01_006 = false;
+    for _ in 0..100_000usize {
+        if !fork.waiting_for_movie() {
+            fork.set_skip(true);
+        }
+        for _ in 0..50_000 {
+            let Some(step) = fork.step()? else { break };
+            if fork.frame(step.frame).name == ch01_006_frame {
+                entered_ch01_006 = true;
+                break;
+            }
+        }
+        if entered_ch01_006 {
+            break;
+        }
+        if fork.waiting_for_text_input() {
+            fork.key_pressed();
+            continue;
+        }
+        if let Some(d) = fork.next_deadline() {
+            fork.advance_to(d.max(fork.guest_time_ms().saturating_add(1)))?;
+        } else {
+            fork.key_pressed();
+            fork.advance_to(fork.guest_time_ms().saturating_add(16))?;
+        }
+    }
+    assert!(
+        entered_ch01_006,
+        "mid-trigger Neutral fork did not enter ch01_006 (stuck at {})",
+        current_position_string(&fork)
+    );
+    assert_eq!(
+        var_as_i32(&fork, "$妄想トリガー１").unwrap_or(0),
+        0,
+        "mid-trigger Neutral fork must take $妄想トリガー１ == 0"
+    );
+    assert!(
+        find_opaque_choice_point(&fork, &trig1_choice).is_none(),
+        "EndTrigger() must retire trigger choice hitboxes before ch01_006"
+    );
+    Ok(())
+}
+
+/// Restore a snapshot captured at the `ch06_127` survival choice onto a fresh `Vm`, deliberately
+/// fail (`YES -> YES -> YES`, reaching `$６章選択肢 == 0`), play through the entire instant Bad End
+/// (`[text024]`, `[text025]`, `dx/mvやられ02.ngs`, `ClearAll(5000)`, `$GameName = "ゲームオーバー"`),
+/// and verify clean return to `boot.nss` `TitleSelect` with `$GameName == 0`.
+fn verify_ch06_127_bad_end_fork(
+    vfs: &Arc<Vfs>,
+    snap: &Snapshot,
+    gpu: &mut Option<Vulkan>,
+) -> Result<()> {
+    let ctx = ScriptContext::load(vfs, b"nss/boot.nss", b"main")?;
+    let mut fork = Vm::with_host(
+        &ctx,
+        Arc::clone(vfs),
+        Box::new(HeadlessHost::with_software_audio()),
+    );
+    fork.restore_snapshot(snap)
+        .context("fresh-VM restore at ch06_127 survival choice failed")?;
+    fork.variables
+        .set(b"$SYSTEM_skip_absolute", Value::Number(1.0))?;
+
+    let title_select_frame = encode_cp932("TitleSelect");
+    let ch06_127_frame = encode_cp932("ch06_127_妄想トリガー２８■");
+    let choice_yes = encode_cp932("選択肢１");
+    let game_over_val = encode_cp932("ゲームオーバー");
+    let mut saw_game_over_flag = false;
+    let mut saw_bad_end_movie = false;
+    let mut returned_to_title = false;
+
+    for _ in 0..200_000usize {
+        if !fork.waiting_for_choice() && !fork.waiting_for_movie() {
+            fork.set_skip(true);
+        }
+        for _ in 0..50_000 {
+            let Some(step) = fork.step()? else { break };
+            if !saw_bad_end_movie {
+                if let Action::Command { ref name, ref args } = step.action {
+                    if name == b"CreateMovie"
+                        && args.iter().any(|a| display_bytes(a).contains("mvやられ02"))
+                    {
+                        saw_bad_end_movie = true;
+                        verify_snapshot_roundtrip(&mut fork, "ch06_127_BadEnd::mvやられ02")?;
+                        if let Some(g) = gpu.as_mut() {
+                            verify_gpu_parity(&fork, g, "ch06_127_BadEnd::mvやられ02")?;
+                        }
+                    }
+                }
+            }
+            if !saw_game_over_flag
+                && matches!(
+                    fork.variables.get(b"$GameName"),
+                    Some(Value::Text(t)) if t.as_slice() == game_over_val.as_slice()
+                )
+            {
+                saw_game_over_flag = true;
+            }
+            if matches!(step.action, Action::Select) {
+                break;
+            }
+        }
+        if fork.waiting_for_choice() {
+            let fg_name = fork.position().map(|(f, _)| fork.frame(f).name.as_slice());
+            if fg_name == Some(title_select_frame.as_slice()) {
+                returned_to_title = true;
+                break;
+            }
+            if fg_name == Some(ch06_127_frame.as_slice()) {
+                // Fatal path: state 0 -> YES(2) -> YES(7) -> YES(0 = instant Bad End!).
+                let pt = find_opaque_choice_point(&fork, &choice_yes)
+                    .context("missing YES choice in ch06_127 Bad End fork")?;
+                fork.click(Some(pt));
+                continue;
+            }
+        }
+        if fork.waiting_for_movie() {
+            if let Some(d) = fork.next_deadline() {
+                fork.advance_to(d.max(fork.guest_time_ms().saturating_add(1)))?;
+            }
+            fork.confirm();
+            continue;
+        }
+        if fork.waiting_for_text_input() {
+            fork.key_pressed();
+            continue;
+        }
+        if let Some(d) = fork.next_deadline() {
+            fork.advance_to(d.max(fork.guest_time_ms().saturating_add(1)))?;
+        } else {
+            fork.key_pressed();
+            fork.advance_to(fork.guest_time_ms().saturating_add(16))?;
+        }
+    }
+    assert!(
+        saw_bad_end_movie,
+        "ch06_127 Bad End fork did not play dx/mvやられ02.ngs"
+    );
+    assert!(
+        saw_game_over_flag,
+        "ch06_127 Bad End fork did not set $GameName = ゲームオーバー"
+    );
+    assert!(
+        returned_to_title,
+        "ch06_127 Bad End fork did not return to boot.nss TitleSelect (at {})",
+        current_position_string(&fork)
+    );
+    assert_eq!(
+        var_as_i32(&fork, "$GameName"),
+        Some(0),
+        "boot.nss must reset $GameName = 0 upon returning to TitleSelect after Game Over"
+    );
     Ok(())
 }
 
@@ -449,7 +719,12 @@ fn run_until_title_select(vm: &mut Vm) -> Result<()> {
     )
 }
 
-fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Result<PassStats> {
+fn run_full_pass(
+    vfs: &Arc<Vfs>,
+    vm: &mut Vm,
+    gpu: &mut Option<Vulkan>,
+    plan: &RoutePlan,
+) -> Result<PassStats> {
     let mut stats = PassStats::default();
     vm.variables.set(
         &encode_cp932("#下着パッチ"),
@@ -473,6 +748,23 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
     let ch10_212_frame = encode_cp932("ch10_212_Ａ僕は");
     let ch01_003_frame = encode_cp932("ch01_003_チャット■");
     let ch06_127_frame = encode_cp932("ch06_127_妄想トリガー２８■");
+    let chapter_name_key = encode_cp932("$ChapterName");
+    let trigger_name_key = encode_cp932("$妄想トリガー名");
+    let trigger_c1_key = encode_cp932("トリガープロセス１/選択肢１");
+    let trigger_c2_key = encode_cp932("トリガープロセス１/選択肢２");
+    let choice1_key = encode_cp932("選択肢１");
+    let choice2_key = encode_cp932("選択肢２");
+    let ch06_choice_key = encode_cp932("$６章選択肢");
+    let bat_key = encode_cp932("$バット");
+    let trigger_var_keys: Vec<Vec<u8>> = (0..=44)
+        .map(|n| {
+            if n == 0 {
+                Vec::new()
+            } else {
+                encode_cp932(&format!("$妄想トリガー{}", to_fullwidth(n)))
+            }
+        })
+        .collect();
 
     // 15 answers in ch10_212_Ａ僕は: true = YES (@選択肢１), false = NO (@選択肢２)
     // Q1,Q2=YES; Q3,Q4,Q5=NO; Q6..Q15=YES -> all 15 correct ($バット == 0 -> Route AA).
@@ -480,6 +772,7 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
         true, true, false, false, false, true, true, true, true, true, true, true, true, true, true,
     ];
     let mut ch10_212_q_idx = 0usize;
+    let mut ch01_003_q_idx = 0usize;
     let mut handled_triggers = BTreeSet::<usize>::new();
     let mut entered_boot_start = false;
     let mut spot_checked_chapters = BTreeSet::<String>::new();
@@ -506,21 +799,20 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
     let mut frozen_clock_iters = 0usize;
     let mut last_pos = vm.position();
     let mut last_time = vm.guest_time_ms();
+    let mut cached_frame: Option<(FrameId, String, String, bool)> = None;
 
     let trigger_needs_click = |vm: &Vm| -> bool {
-        if find_opaque_choice_point(vm, &encode_cp932("トリガープロセス１/選択肢１")).is_none()
-        {
+        if find_opaque_choice_point(vm, &trigger_c1_key).is_none() {
             return false;
         }
-        let Some(tnum) = active_trigger_number(vm) else {
+        let Some(tnum) = active_trigger_number_keyed(vm, &trigger_name_key) else {
             return false;
         };
         let wanted = plan.trigger_choice[tnum];
         if wanted == 0 {
             return false;
         }
-        var_as_i32(vm, &format!("$妄想トリガー{}", to_fullwidth(tnum))).unwrap_or(0)
-            != i32::from(wanted)
+        var_as_i32_keyed(vm, &trigger_var_keys[tnum]).unwrap_or(0) != i32::from(wanted)
     };
 
     for iter in 0..4_000_000usize {
@@ -544,38 +836,26 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
             };
             stats.steps += 1;
 
-            let file_path = display_bytes(&vm.file(step.frame).path).into_owned();
-            let frame_name = display_bytes(&vm.frame(step.frame).name).into_owned();
-
-            // Release fast-skip as soon as SetTrigger / ProcessTrigger starts for a non-neutral
-            // trigger so foreground skip does not race ahead into EndTrigger() before ProcessTrigger
-            // walks its 44-branch `else if` chain and sets `$妄想トリガーN`.
-            if frame_name == "SetTrigger" || frame_name == "ProcessTrigger" {
-                if let Some(tnum) = active_trigger_number(vm) {
-                    let wanted = plan.trigger_choice[tnum];
-                    if wanted != 0
-                        && var_as_i32(vm, &format!("$妄想トリガー{}", to_fullwidth(tnum)))
-                            .unwrap_or(0)
-                            != i32::from(wanted)
-                    {
-                        vm.set_skip(false);
-                    }
+            let frame_changed = cached_frame
+                .as_ref()
+                .is_none_or(|(fid, _, _, _)| *fid != step.frame);
+            if frame_changed {
+                let file_path = display_bytes(&vm.file(step.frame).path).into_owned();
+                let frame_name = display_bytes(&vm.frame(step.frame).name).into_owned();
+                let is_trigger_frame = frame_name == "SetTrigger" || frame_name == "ProcessTrigger";
+                if file_path.contains("boot_開始スクリプト") {
+                    entered_boot_start = true;
                 }
-            }
-
-            if file_path.contains("boot_開始スクリプト") {
-                entered_boot_start = true;
-            }
-            if (frame_name.starts_with("ch") || frame_name.starts_with("215_"))
-                && stats.chapters_entered.insert(frame_name.clone())
-            {
-                if frame_name.contains("妄想トリガー") {
-                    if let Some(tnum) = active_trigger_number(vm) {
-                        let val = var_as_i32(vm, &format!("$妄想トリガー{}", to_fullwidth(tnum)))
-                            .unwrap_or(0);
-                        stats.trigger_outcomes.entry(tnum).or_insert(val);
-                        if val != i32::from(plan.trigger_choice[tnum]) {
-                            eprintln!(
+                if (frame_name.starts_with("ch") || frame_name.starts_with("215_"))
+                    && stats.chapters_entered.insert(frame_name.clone())
+                {
+                    if frame_name.contains("妄想トリガー") {
+                        if let Some(tnum) = active_trigger_number_keyed(vm, &trigger_name_key) {
+                            let val = var_as_i32_keyed(vm, &trigger_var_keys[tnum]).unwrap_or(0);
+                            stats.trigger_outcomes.entry(tnum).or_insert(val);
+                            assert_eq!(
+                                val,
+                                i32::from(plan.trigger_choice[tnum]),
                                 "[{}] TRIGGER MISMATCH #{tnum} in {frame_name}: got={val}, expected={} (handled={})",
                                 plan.name,
                                 plan.trigger_choice[tnum],
@@ -583,57 +863,86 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
                             );
                         }
                     }
+                    if frame_name == "ch10_205_Ａインターミッション５２ａ"
+                        || frame_name == "ch10_216_Ｂインターミッション５２ｂ"
+                    {
+                        eprintln!(
+                            "[{}] route branch {frame_name}: $TrueEndCount={:?}, #ClearA={:?}, #ClearB={:?}",
+                            plan.name,
+                            var_as_i32(vm, "$TrueEndCount"),
+                            var_as_i32(vm, "#ClearA"),
+                            var_as_i32(vm, "#ClearB"),
+                        );
+                    }
+                    if frame_name == "ch10_214_Ａ鈍色の空の下" {
+                        stats.ch10_212_bat = var_as_i32_keyed(vm, &bat_key);
+                    }
                 }
-                if frame_name == "ch10_205_Ａインターミッション５２ａ"
-                    || frame_name == "ch10_216_Ｂインターミッション５２ｂ"
-                {
-                    eprintln!(
-                        "[{}] route branch {frame_name}: $TrueEndCount={:?}, #ClearA={:?}, #ClearB={:?}",
-                        plan.name,
-                        var_as_i32(vm, "$TrueEndCount"),
-                        var_as_i32(vm, "#ClearA"),
-                        var_as_i32(vm, "#ClearB"),
-                    );
+                for helper in [
+                    "function_select.nss",
+                    "function_karte.nss",
+                    "function_chat.nss",
+                    "function_board.nss",
+                    "function_mmo.nss",
+                    "function_stand.nss",
+                ] {
+                    if file_path.ends_with(helper) {
+                        stats.helpers_called.insert(helper.to_string());
+                    }
                 }
+                cached_frame = Some((step.frame, file_path, frame_name, is_trigger_frame));
             }
-            for helper in [
-                "function_select.nss",
-                "function_karte.nss",
-                "function_chat.nss",
-                "function_board.nss",
-                "function_mmo.nss",
-                "function_stand.nss",
-            ] {
-                if file_path.ends_with(helper) {
-                    stats.helpers_called.insert(helper.to_string());
+            let (_, _, ref frame_name, is_trigger_frame) = *cached_frame.as_ref().unwrap();
+
+            // Release fast-skip as soon as SetTrigger / ProcessTrigger starts for a non-neutral
+            // trigger so foreground skip does not race ahead into EndTrigger() before ProcessTrigger
+            // walks its 44-branch `else if` chain and sets `$妄想トリガーN`.
+            if is_trigger_frame {
+                if let Some(tnum) = active_trigger_number_keyed(vm, &trigger_name_key) {
+                    let wanted = plan.trigger_choice[tnum];
+                    if wanted != 0
+                        && var_as_i32_keyed(vm, &trigger_var_keys[tnum]).unwrap_or(0)
+                            != i32::from(wanted)
+                    {
+                        vm.set_skip(false);
+                    }
                 }
             }
 
+            if let Action::CreateTexture(ref args) = step.action {
+                if args.source.starts_with(b"ex/") || args.source.starts_with(b"ex\\") {
+                    stats.ex_npa_textures_loaded += 1;
+                }
+            }
             // Periodic mid-chapter Snapshot round-trip & CPU==Vulkan spot check at safe statements.
-            let fg_chapter = vm
-                .variables
-                .get(&encode_cp932("$ChapterName"))
-                .and_then(|v| match v {
-                    Value::Text(t) => Some(display_bytes(t).into_owned()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| frame_name.clone());
             if plan.verify_snapshots_and_gpu
                 && matches!(step.action, Action::Command { ref name, .. } if name == b"LoadText" || name == b"CreateProcess")
-                && (spot_check_targets.contains(fg_chapter.as_str())
-                    || spot_check_targets.contains(frame_name.as_str()))
-                && !spot_checked_chapters.contains(&fg_chapter)
                 && !vm.waiting_for_choice()
                 && !vm.waiting_for_movie()
                 && vm.position().is_some()
             {
-                spot_checked_chapters.insert(fg_chapter.clone());
-                let label = format!("{}::{fg_chapter}", plan.name);
-                verify_snapshot_roundtrip(vm, &label)?;
-                stats.snapshot_roundtrips += 1;
-                if let Some(g) = gpu.as_mut() {
-                    verify_gpu_parity(vm, g, &label)?;
-                    stats.gpu_parity_checks += 1;
+                let fg_chapter = vm
+                    .variables
+                    .get(&chapter_name_key)
+                    .and_then(|v| match v {
+                        Value::Text(t) => Some(display_bytes(t).into_owned()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| frame_name.clone());
+                if (spot_check_targets.contains(fg_chapter.as_str())
+                    || spot_check_targets.contains(frame_name.as_str()))
+                    && !spot_checked_chapters.contains(&fg_chapter)
+                {
+                    spot_checked_chapters.insert(fg_chapter.clone());
+                    let label = format!("{}::{fg_chapter}", plan.name);
+                    verify_snapshot_roundtrip(vm, &label)?;
+                    stats.snapshot_roundtrips += 1;
+                    if let Some(g) = gpu.as_mut() {
+                        if verify_gpu_parity(vm, g, &label)? {
+                            stats.cube_gpu_checks += 1;
+                        }
+                        stats.gpu_parity_checks += 1;
+                    }
                 }
             }
             if matches!(step.action, Action::Select) {
@@ -717,27 +1026,38 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
 
         // Check for active Delusion Trigger worker (`ProcessTrigger`)!
         // Note: ProcessTrigger runs as a worker in `Wait::Choice` concurrently with foreground dialogue!
-        let trigger_choice_active =
-            find_opaque_choice_point(vm, &encode_cp932("トリガープロセス１/選択肢１")).is_some();
+        let trigger_choice_active = find_opaque_choice_point(vm, &trigger_c1_key).is_some();
         if trigger_choice_active && vm.waiting_for_choice() {
-            if let Some(tnum) = active_trigger_number(vm) {
+            if let Some(tnum) = active_trigger_number_keyed(vm, &trigger_name_key) {
                 if !handled_triggers.contains(&tnum) {
                     handled_triggers.insert(tnum);
+                    if plan.verify_trigger_and_bad_end_forks
+                        && tnum == 1
+                        && !stats.trigger_snapshot_fork_verified
+                    {
+                        let label = format!("{}::MidTrigger#1", plan.name);
+                        let snap = verify_snapshot_roundtrip(vm, &label)?;
+                        stats.snapshot_roundtrips += 1;
+                        if let Some(g) = gpu.as_mut() {
+                            verify_gpu_parity(vm, g, &label)?;
+                            stats.gpu_parity_checks += 1;
+                        }
+                        verify_mid_trigger_neutral_fork(vfs, &snap)?;
+                        stats.trigger_snapshot_fork_verified = true;
+                    }
                     let wanted = plan.trigger_choice[tnum];
                     if wanted == 2 {
-                        let pt = find_opaque_choice_point(
-                            vm,
-                            &encode_cp932("トリガープロセス１/選択肢１"),
-                        )
-                        .with_context(|| format!("missing positive trigger hitbox for #{tnum}"))?;
+                        let pt =
+                            find_opaque_choice_point(vm, &trigger_c1_key).with_context(|| {
+                                format!("missing positive trigger hitbox for #{tnum}")
+                            })?;
                         vm.click(Some(pt));
                         continue;
                     } else if wanted == 1 {
-                        let pt = find_opaque_choice_point(
-                            vm,
-                            &encode_cp932("トリガープロセス１/選択肢２"),
-                        )
-                        .with_context(|| format!("missing negative trigger hitbox for #{tnum}"))?;
+                        let pt =
+                            find_opaque_choice_point(vm, &trigger_c2_key).with_context(|| {
+                                format!("missing negative trigger hitbox for #{tnum}")
+                            })?;
                         vm.click(Some(pt));
                         continue;
                     }
@@ -830,22 +1150,16 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
                     !CH10_212_CORRECT[ch10_212_q_idx.min(14)]
                 };
                 ch10_212_q_idx += 1;
-                let choice = if want_yes {
-                    "選択肢１"
-                } else {
-                    "選択肢２"
-                };
-                let pt = find_opaque_choice_point(vm, &encode_cp932(choice))
-                    .with_context(|| format!("missing {choice} in ch10_212"))?;
+                let choice_key = if want_yes { &choice1_key } else { &choice2_key };
+                let pt = find_opaque_choice_point(vm, choice_key)
+                    .context("missing Yes/No choice in ch10_212")?;
                 vm.click(Some(pt));
                 continue;
             } else if fg_frame_name == Some(ch01_003_frame.as_slice()) {
-                let choice = if plan.ch01_yes_no {
-                    "選択肢１"
-                } else {
-                    "選択肢２"
-                };
-                if let Some(pt) = find_opaque_choice_point(vm, &encode_cp932(choice)) {
+                let want_yes = plan.ch01_yes_no_seq[ch01_003_q_idx.min(2)];
+                ch01_003_q_idx += 1;
+                let choice_key = if want_yes { &choice1_key } else { &choice2_key };
+                if let Some(pt) = find_opaque_choice_point(vm, choice_key) {
                     vm.click(Some(pt));
                     continue;
                 }
@@ -853,7 +1167,16 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
                 // Survival puzzle in ch06_127 (`$６章選択肢` state machine -> 1 = survive, 0 = instant Bad End):
                 // - Path A: initial -> YES(2) -> NO(3) -> YES(4) -> NO(5) -> YES(1)
                 // - Path B: initial -> NO(6) -> YES(7) -> NO(4) -> NO(5) -> YES(1)
-                let state = var_as_i32(vm, "$６章選択肢").unwrap_or(0);
+                let state = var_as_i32_keyed(vm, &ch06_choice_key).unwrap_or(0);
+                if plan.verify_trigger_and_bad_end_forks
+                    && state == 0
+                    && !stats.ch06_bad_end_verified
+                {
+                    let snap = Snapshot::capture(vm, None)
+                        .context("Snapshot::capture at ch06_127 survival choice failed")?;
+                    verify_ch06_127_bad_end_fork(vfs, &snap, gpu)?;
+                    stats.ch06_bad_end_verified = true;
+                }
                 let want_yes = match state {
                     0 => !plan.ch06_alt_path,
                     2 => false, // -> 3
@@ -865,16 +1188,12 @@ fn run_full_pass(vm: &mut Vm, gpu: &mut Option<Vulkan>, plan: &RoutePlan) -> Res
                     8 => true,  // -> 4
                     _ => true,
                 };
-                let choice = if want_yes {
-                    "選択肢１"
-                } else {
-                    "選択肢２"
-                };
-                if let Some(pt) = find_opaque_choice_point(vm, &encode_cp932(choice)) {
+                let choice_key = if want_yes { &choice1_key } else { &choice2_key };
+                if let Some(pt) = find_opaque_choice_point(vm, choice_key) {
                     vm.click(Some(pt));
                     continue;
                 }
-            } else if let Some(pt) = find_opaque_choice_point(vm, &encode_cp932("選択肢１")) {
+            } else if let Some(pt) = find_opaque_choice_point(vm, &choice1_key) {
                 // Only click if foreground is actually blocked on a non-trigger choice (no deadline).
                 if vm.next_deadline().is_none() {
                     vm.click(Some(pt));
@@ -958,31 +1277,34 @@ fn installed_full_game_route_matrix() -> Result<()> {
             name: "Pass1_RouteAA",
             underwear_patch: false,
             trigger_choice: pass1_triggers,
-            ch01_yes_no: true,
+            ch01_yes_no_seq: [true, true, true],
             karte_checks: vec![1, 3, 5, 10, 15],
             ch06_alt_path: false,
             ch10_212_all_correct: true,
             verify_snapshots_and_gpu: true,
+            verify_trigger_and_bad_end_forks: true,
         },
         RoutePlan {
             name: "Pass2_RouteB_Underwear",
             underwear_patch: true,
             trigger_choice: pass2_triggers,
-            ch01_yes_no: false,
+            ch01_yes_no_seq: [false, false, false],
             karte_checks: vec![2, 4, 6, 18],
             ch06_alt_path: true,
             ch10_212_all_correct: false,
             verify_snapshots_and_gpu: true,
+            verify_trigger_and_bad_end_forks: false,
         },
         RoutePlan {
             name: "Pass3_RouteA_Normal",
             underwear_patch: false,
             trigger_choice: pass3_triggers,
-            ch01_yes_no: true,
+            ch01_yes_no_seq: [true, false, true],
             karte_checks: vec![1, 2],
             ch06_alt_path: false,
             ch10_212_all_correct: false,
             verify_snapshots_and_gpu: false,
+            verify_trigger_and_bad_end_forks: false,
         },
     ];
 
@@ -990,17 +1312,67 @@ fn installed_full_game_route_matrix() -> Result<()> {
     let mut all_helpers = BTreeSet::<String>::new();
     let mut trigger_matrix: BTreeMap<usize, BTreeSet<i32>> = BTreeMap::new();
 
-    for plan in &plans {
-        let stats = run_full_pass(&mut vm, &mut gpu, plan)?;
+    for (idx, plan) in plans.iter().enumerate() {
+        let stats = run_full_pass(&vfs, &mut vm, &mut gpu, plan)?;
         eprintln!(
-            "{}: {} chapters, {} steps, {} snapshots, {} gpu checks, karte={:?}",
+            "{}: {} chapters, {} steps, {} snapshots, {} gpu checks ({} cube), ex_npa={}, karte={:?}",
             plan.name,
             stats.chapters_entered.len(),
             stats.steps,
             stats.snapshot_roundtrips,
             stats.gpu_parity_checks,
+            stats.cube_gpu_checks,
+            stats.ex_npa_textures_loaded,
             stats.karte_point
         );
+        if idx == 0 {
+            assert!(
+                stats
+                    .chapters_entered
+                    .contains("215_ＡＡルートグッドエンド"),
+                "Pass 1 (Route AA) must execute ch10_215"
+            );
+            assert_eq!(
+                stats.ch10_212_bat.unwrap_or(0),
+                0,
+                "Pass 1 (all 15 correct in ch10_212) must leave $バット == 0"
+            );
+            assert!(
+                stats.trigger_snapshot_fork_verified,
+                "Pass 1 must verify mid-Delusion Trigger Snapshot + Neutral fork"
+            );
+            assert!(
+                stats.ch06_bad_end_verified,
+                "Pass 1 must verify ch06_127 instant Bad End fork"
+            );
+            assert_eq!(
+                stats.ex_npa_textures_loaded, 0,
+                "Pass 1 (#下着パッチ=false) must not load ex.npa textures"
+            );
+        } else if idx == 1 {
+            assert!(
+                stats.ex_npa_textures_loaded >= 50,
+                "Pass 2 (#下着パッチ=true) must load ex.npa underwear-patch textures (got {})",
+                stats.ex_npa_textures_loaded
+            );
+        } else if idx == 2 {
+            assert_eq!(
+                stats.ch10_212_bat,
+                Some(1),
+                "Pass 3 (wrong answer in ch10_212) must set $バット == 1"
+            );
+            assert_eq!(
+                stats.ex_npa_textures_loaded, 0,
+                "Pass 3 (#下着パッチ=false) must not load ex.npa textures"
+            );
+            assert!(
+                stats.chapters_entered.contains("ch10_214_Ａ鈍色の空の下")
+                    && !stats
+                        .chapters_entered
+                        .contains("215_ＡＡルートグッドエンド"),
+                "Pass 3 (Route A Normal) must end at ch10_214 without entering ch10_215"
+            );
+        }
         all_chapters.extend(stats.chapters_entered);
         all_helpers.extend(stats.helpers_called);
         for (t, v) in stats.trigger_outcomes {
@@ -1030,6 +1402,11 @@ fn installed_full_game_route_matrix() -> Result<()> {
                     "{}: expected >= 10 CPU==Vulkan parity spot-checks, got {}",
                     plan.name,
                     stats.gpu_parity_checks
+                );
+                assert!(
+                    stats.cube_gpu_checks >= 1,
+                    "{}: expected >= 1 3D Cube CPU==Vulkan parity check",
+                    plan.name
                 );
             }
         }
@@ -1205,7 +1582,8 @@ fn verify_extra_menus(
     vm.click(Some(sl_exit));
     wait_until_choice_in_file(vm, "extra_menu")?;
 
-    // 4. Enter TIPS (`extra_tips.nss`), check `#KartePoint` / `$KarteResult`, Snapshot/GPU, exit.
+    // 4. Enter TIPS (`extra_tips.nss`), check `#KartePoint`, scroll to post-clear TIPS #97
+    //    (`@tps_ITEM97`), verify `$KarteResult` rendering + Snapshot/GPU, then exit.
     let tips_pt = find_opaque_choice_point(vm, b"ext_TIPS").context("missing ext_TIPS")?;
     vm.click(Some(tips_pt));
     wait_until_choice_in_file(vm, "extra_tips")?;
@@ -1214,9 +1592,35 @@ fn verify_extra_menus(
         Some(expected_karte_point),
         "extra_tips must preserve #KartePoint"
     );
-    verify_snapshot_roundtrip(vm, "Extra::extra_tips")?;
+    // Scroll `tps_TITLE_BAR` to the bottom so post-clear Karte Result TIPS #97 is inside `WND_title`.
+    vm.page_key(ScrollbarStep::End)?;
+    wait_until_choice_in_file(vm, "extra_tips")?;
+    for _ in 0..80 {
+        let Some(raw_y) = choice_raw_y(vm, b"tps_ITEM97") else {
+            break;
+        };
+        if (55..=460).contains(&raw_y) {
+            break;
+        }
+        if raw_y > 460 {
+            let _ = vm.mouse_wheel(-1);
+        } else {
+            let _ = vm.mouse_wheel(1);
+        }
+        wait_until_choice_in_file(vm, "extra_tips")?;
+    }
+    let item97_pt = find_opaque_choice_point(vm, b"tps_ITEM97")
+        .context("post-clear Karte Result TIPS #97 (tps_ITEM97) must be unlocked in extra_tips")?;
+    vm.click(Some(item97_pt));
+    wait_until_choice_in_file(vm, "extra_tips")?;
+    assert_eq!(
+        var_as_i32(vm, "$KarteResult"),
+        Some(expected_karte_point * 4),
+        "selecting TIPS #97 must compute $KarteResult == #KartePoint * 4"
+    );
+    verify_snapshot_roundtrip(vm, "Extra::extra_tips_karte97")?;
     if let Some(g) = gpu.as_mut() {
-        verify_gpu_parity(vm, g, "Extra::extra_tips")?;
+        verify_gpu_parity(vm, g, "Extra::extra_tips_karte97")?;
     }
     let tips_exit = find_opaque_choice_point(vm, b"tps_EXIT").context("missing tps_EXIT")?;
     vm.click(Some(tips_exit));

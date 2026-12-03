@@ -296,10 +296,11 @@ pub(super) fn evaluate_statement(
     vars: &mut Variables,
     ctx: &dyn EvalContext,
 ) -> Result<EvaluatedStatement> {
-    // Native `sub_42D1F0` (`0x42D25B`): expression statements shorter than 3 bytes starting with
-    // `(`, `+`, `-`, `$`, `#` (such as `()` after an unresolved zero-arg call like
-    // `ch02_047_インターミッション０７();`) return immediately without evaluating.
-    if bytes.starts_with(b"(") && bytes.len() < 3 {
+    // Native `sub_42D1F0` (`0x42D229..0x42D25E`): expression statements shorter than 3 bytes
+    // starting with `$`, `#`, `(`, `+`, or `-` (such as `()` after an unresolved zero-arg call
+    // like `ch02_047_インターミッション０７();`, or stray `+`/`-`/`$`/`#`) return immediately
+    // without evaluating.
+    if bytes.len() < 3 {
         return Ok((None, Vec::new()));
     }
     let (name, op) = split_token(bytes);

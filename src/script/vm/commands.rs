@@ -466,32 +466,37 @@ impl Vm {
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetVolume => {
-                if let Action::SetVolume {
-                    target,
-                    duration_ms,
-                    volume,
-                    ease,
-                } = action
-                {
-                    let (scene, host) = self.active_scene_and_host_mut();
-                    scene.unwrap().set_volume(
-                        scope,
-                        target,
-                        *duration_ms,
-                        *volume,
-                        ease.as_deref(),
-                        host.audio_mut(),
-                    );
+                // Native `0x40ED30` -> `0x460A80`: validates duration via `0x412060` and supports
+                // absolute `<n>` as well as relative `@<n>` / `@$var` / `@#var` volume operands.
+                if let Some(duration_ms) = bound.native_digits_int(1) {
+                    if let Some(value) = parse_relative_int(bound.get_or_empty(2), &self.variables)
+                    {
+                        let target = bound.get_or_empty(0);
+                        let ease = bound.get(3);
+                        let (scene, host) = self.active_scene_and_host_mut();
+                        scene.unwrap().set_volume_relative(
+                            scope,
+                            target,
+                            duration_ms,
+                            value,
+                            ease,
+                            host.audio_mut(),
+                        );
+                    }
                 }
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetPan => {
-                if let Some(value) = parse_relative_int(bound.get_or_empty(2), &self.variables) {
+                // Native `0x40EE10` (`0x40EE91`) validates duration via `0x412060` before dispatching.
+                if let (Some(duration_ms), Some(value)) = (
+                    bound.native_digits_int(1),
+                    parse_relative_int(bound.get_or_empty(2), &self.variables),
+                ) {
                     let (scene, host) = self.active_scene_and_host_mut();
                     scene.unwrap().set_pan(
                         scope,
                         bound.get_or_empty(0),
-                        decimal(bound.get_or_empty(1)),
+                        duration_ms,
                         value,
                         bound.get(3),
                         host.audio_mut(),
@@ -500,12 +505,16 @@ impl Vm {
                 Ok(CommandOutcome::Continue)
             }
             CommandId::SetFrequency => {
-                if let Some(value) = parse_relative_int(bound.get_or_empty(2), &self.variables) {
+                // Native `0x40EEF0` (`0x40EF71`) validates duration via `0x412060` before dispatching.
+                if let (Some(duration_ms), Some(value)) = (
+                    bound.native_digits_int(1),
+                    parse_relative_int(bound.get_or_empty(2), &self.variables),
+                ) {
                     let (scene, host) = self.active_scene_and_host_mut();
                     scene.unwrap().set_frequency(
                         scope,
                         bound.get_or_empty(0),
-                        decimal(bound.get_or_empty(1)),
+                        duration_ms,
                         value,
                         bound.get(3),
                         host.audio_mut(),

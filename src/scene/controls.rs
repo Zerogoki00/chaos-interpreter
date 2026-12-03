@@ -286,6 +286,7 @@ impl Scene {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn set_volume(
         &mut self,
         scope: SceneScope<'_>,
@@ -295,11 +296,34 @@ impl Scene {
         ease: Option<&[u8]>,
         audio: &mut dyn AudioBackend,
     ) {
+        self.set_volume_relative(
+            scope,
+            target,
+            duration,
+            RelativeInt::Absolute(volume),
+            ease,
+            audio,
+        );
+    }
+
+    pub(crate) fn set_volume_relative(
+        &mut self,
+        scope: SceneScope<'_>,
+        target: &[u8],
+        duration: i32,
+        value: RelativeInt,
+        ease: Option<&[u8]>,
+        audio: &mut dyn AudioBackend,
+    ) {
         let ids = self.selected(scope.manager, target);
         let ease = Ease::parse(ease.unwrap_or_default());
         let now = self.action_now;
         for id in ids {
             if let Some(Object::Sound(sound)) = self.objects.get_mut(&id) {
+                let volume = match value {
+                    RelativeInt::Absolute(v) => v,
+                    RelativeInt::Relative(delta) => sound.volume.saturating_add(delta),
+                };
                 if sound.set_volume(now, duration, volume, ease) {
                     audio.set_volume(sound.sound_id(), sound.volume);
                     // Native `0x460C11`: setting volume to 0 stops any Playing or Paused sound
