@@ -1,5 +1,7 @@
 use anyhow::{bail, Result};
-use nss_emulator::host::{DiskSaveStore, HeadlessHost, Host, HostRequest, WallDateTime};
+use nss_emulator::host::{
+    DiskSaveStore, DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime,
+};
 use nss_emulator::image::{decode_npsi, encode_npsi, ImageSurface, SurfaceId};
 use nss_emulator::render::{compose_cpu, Vulkan, FRAME_BYTES, FRAME_CLEAR};
 use nss_emulator::save::Snapshot;
@@ -126,10 +128,19 @@ struct DiskTestHost {
     guest_ms: u64,
     audio: SoftwareAudio,
     requests: Rc<RefCell<Vec<HostRequest>>>,
+    display_profile: DisplayProfile,
 }
 
 impl DiskTestHost {
     fn new(root: &Path, requests: Rc<RefCell<Vec<HostRequest>>>) -> Self {
+        Self::with_display_profile(root, requests, DisplayProfile::default())
+    }
+
+    fn with_display_profile(
+        root: &Path,
+        requests: Rc<RefCell<Vec<HostRequest>>>,
+        display_profile: DisplayProfile,
+    ) -> Self {
         Self {
             saves: DiskSaveStore::new(root.to_path_buf()),
             wall: WallDateTime {
@@ -144,6 +155,7 @@ impl DiskTestHost {
             guest_ms: 0,
             audio: SoftwareAudio::new(),
             requests,
+            display_profile,
         }
     }
 }
@@ -193,6 +205,9 @@ impl Host for DiskTestHost {
     }
     fn supports_user_files(&self) -> bool {
         true
+    }
+    fn display_profile(&self) -> DisplayProfile {
+        self.display_profile
     }
     fn on_request(&mut self, request: HostRequest) {
         self.requests.borrow_mut().push(request);
@@ -3035,5 +3050,201 @@ fn installed_phase5_extra_gallery_sound_and_tips() -> Result<()> {
     let menu_exit_pt = choice_center(&vm, b"ext_EXIT")?;
     vm.click(Some(menu_exit_pt));
     advance_until_choice(&mut vm, 50, 300)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the analyzed game installation"]
+fn installed_config_tab3_and_menu_display_settings_round_trip() -> Result<()> {
+    let vfs = Vfs::mount(installed_game_root())?;
+    let save_dir = tempdir()?;
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let (_ctx, mut vm) = boot_to_title(&vfs, save_dir.path(), &requests, false)?;
+
+    // Verify `[ウィンドウ] title` from the installed `system/system.ini` is loaded.
+    assert!(
+        !vm.config().window_title.is_empty(),
+        "installed system.ini should populate [ウィンドウ] title"
+    );
+
+    // Open `sys_config.nss` and switch to Tab 3 ("Настройки экрана").
+    assert!(vm.open_overlay(b"nss/sys_config.nss", true)?);
+    advance_until_choice(&mut vm, 50, 200)?;
+    let tab3_pt = choice_center(&vm, b"TAB3_select_tab")?;
+    vm.click(Some(tab3_pt));
+    advance_until_choice(&mut vm, 50, 100)?;
+    requests.borrow_mut().clear();
+
+    // 1. Click `Исходное` (`TAB3_select_FixedAspectON`): with HAL enabled and no prior
+    //    `#old_video_aspect_fixed`, selects mode 1 (Hardware interpolation).
+    let aspect_on = choice_center(&vm, b"TAB3_select_FixedAspectON")?;
+    vm.click(Some(aspect_on));
+    advance_until_choice(&mut vm, 50, 100)?;
+    assert_eq!(vm.system().video_aspect_fixed, 1);
+    assert_eq!(
+        vm.variables.get(b"#SYSTEM_video_aspect_fixed"),
+        Some(&Value::Number(1.0))
+    );
+    assert!(requests
+        .borrow()
+        .contains(&HostRequest::SetVideoAspectMode(1)));
+    requests.borrow_mut().clear();
+
+    // 2. Click `По соседним пикселям` (`TAB3_select_FixedAspect2`) -> mode 2 (Nearest).
+    let aspect_2 = choice_center(&vm, b"TAB3_select_FixedAspect2")?;
+    vm.click(Some(aspect_2));
+    advance_until_choice(&mut vm, 50, 100)?;
+    assert_eq!(vm.system().video_aspect_fixed, 2);
+    assert!(requests
+        .borrow()
+        .contains(&HostRequest::SetVideoAspectMode(2)));
+    requests.borrow_mut().clear();
+
+    // 3. Click `Билинейная интерполяция` (`TAB3_select_FixedAspect3`) -> mode 3 (Bilinear).
+    let aspect_3 = choice_center(&vm, b"TAB3_select_FixedAspect3")?;
+    vm.click(Some(aspect_3));
+    advance_until_choice(&mut vm, 50, 100)?;
+    assert_eq!(vm.system().video_aspect_fixed, 3);
+    assert!(requests
+        .borrow()
+        .contains(&HostRequest::SetVideoAspectMode(3)));
+    requests.borrow_mut().clear();
+
+    // 4. Enter fullscreen via shortcut (`F` / `Alt+Enter`), then click `По размеру экрана`
+    //    (`TAB3_select_FixedAspectOFF`): saves `#old_video_aspect_fixed = 3`, sets mode 0,
+    //    waits 1000ms (because `#SYSTEM_window_full == true`), and emits SetVideoAspectMode(0).
+    vm.toggle_fullscreen();
+    assert!(vm.system().window_full);
+    assert_eq!(
+        vm.variables.get(b"#SYSTEM_window_full"),
+        Some(&Value::Number(1.0))
+    );
+    assert!(requests
+        .borrow()
+        .contains(&HostRequest::SetFullscreen(true)));
+    requests.borrow_mut().clear();
+
+    let aspect_off = choice_center(&vm, b"TAB3_select_FixedAspectOFF")?;
+    vm.click(Some(aspect_off));
+    advance_until_choice(&mut vm, 50, 100)?;
+    assert_eq!(vm.system().video_aspect_fixed, 0);
+    assert_eq!(
+        vm.variables.get(b"#old_video_aspect_fixed"),
+        Some(&Value::Number(3.0))
+    );
+    assert!(requests
+        .borrow()
+        .contains(&HostRequest::SetVideoAspectMode(0)));
+    requests.borrow_mut().clear();
+
+    // 5. Clicking `Исходное` again restores `#old_video_aspect_fixed` (mode 3).
+    let aspect_on = choice_center(&vm, b"TAB3_select_FixedAspectON")?;
+    vm.click(Some(aspect_on));
+    advance_until_choice(&mut vm, 50, 100)?;
+    assert_eq!(vm.system().video_aspect_fixed, 3);
+    assert!(requests
+        .borrow()
+        .contains(&HostRequest::SetVideoAspectMode(3)));
+    requests.borrow_mut().clear();
+
+    // 6. Clicking `TAB3_select_url` while fullscreen exits fullscreen and emits OpenExternal.
+    let url_pt = choice_center(&vm, b"TAB3_select_url")?;
+    vm.click(Some(url_pt));
+    advance_until_choice(&mut vm, 50, 100)?;
+    assert!(!vm.system().window_full);
+    assert!(requests
+        .borrow()
+        .contains(&HostRequest::SetFullscreen(false)));
+    assert!(requests.borrow().iter().any(|r| matches!(
+        r,
+        HostRequest::OpenExternal(url) if url.starts_with(b"https://www.nitroplus.co.jp/")
+    )));
+    requests.borrow_mut().clear();
+
+    // 7. Select mode 2, close Config (calls `Save(0)` -> writes `common.json`), and verify
+    //    `sys_menu.nss` `mnuFULL` stays in lockstep with `vm.toggle_fullscreen()`.
+    let aspect_2 = choice_center(&vm, b"TAB3_select_FixedAspect2")?;
+    vm.click(Some(aspect_2));
+    advance_until_choice(&mut vm, 50, 100)?;
+    let exit_pt = choice_center(&vm, b"EXIT")?;
+    vm.click(Some(exit_pt));
+    for _ in 0..80 {
+        run_until_pause(&mut vm, 50_000)?;
+        if !vm.is_overlay_active() {
+            break;
+        }
+        let next = vm
+            .next_deadline()
+            .unwrap_or_else(|| vm.guest_time_ms() + 50);
+        vm.advance_to(next.max(vm.guest_time_ms() + 1))?;
+    }
+    assert!(!vm.is_overlay_active());
+
+    assert!(vm.open_overlay(b"nss/sys_menu.nss", true)?);
+    advance_until_choice(&mut vm, 50, 200)?;
+    requests.borrow_mut().clear();
+    vm.toggle_fullscreen();
+    assert!(vm.system().window_full);
+    let mnu_full = choice_center(&vm, b"mnuFULL")?;
+    vm.click(Some(mnu_full));
+    advance_until_choice(&mut vm, 50, 100)?;
+    assert!(!vm.system().window_full);
+    assert_eq!(
+        *requests.borrow(),
+        vec![
+            HostRequest::SetFullscreen(true),
+            HostRequest::SetFullscreen(false)
+        ]
+    );
+
+    // 8. Reload `common.json` into a fresh VM (matching `PlayerSession::build`) ->
+    //    `#SYSTEM_video_aspect_fixed == 2` is restored and emitted to the host.
+    let fresh_requests = Rc::new(RefCell::new(Vec::new()));
+    let fresh_ctx = ScriptContext::load(&vfs, b"nss/boot.nss", b"main")?;
+    let mut fresh_vm = Vm::with_host(
+        &fresh_ctx,
+        Arc::clone(&vfs),
+        Box::new(DiskTestHost::with_display_profile(
+            save_dir.path(),
+            Rc::clone(&fresh_requests),
+            DisplayProfile {
+                direct3d_hal: false,
+                ..DisplayProfile::default()
+            },
+        )),
+    );
+    assert!(fresh_vm.load_common()?);
+    assert_eq!(fresh_vm.system().video_aspect_fixed, 2);
+    assert_eq!(
+        fresh_vm.variables.get(b"#SYSTEM_video_aspect_fixed"),
+        Some(&Value::Number(2.0))
+    );
+    assert!(fresh_requests
+        .borrow()
+        .contains(&HostRequest::SetVideoAspectMode(2)));
+
+    // 9. With `direct3d_hal: false`, clicking `TAB3_select_FixedAspect1` in real `sys_config.nss`
+    //    rejects hardware interpolation (`EnableDirect3DHAL() == 0`) and restores mode 2.
+    fresh_vm.variables.set(b"$Logo", Value::Number(1.0))?;
+    advance_until_choice(&mut fresh_vm, 50, 300)?;
+    assert!(fresh_vm.open_overlay(b"nss/sys_config.nss", true)?);
+    advance_until_choice(&mut fresh_vm, 50, 200)?;
+    let tab3_pt = choice_center(&fresh_vm, b"TAB3_select_tab")?;
+    fresh_vm.click(Some(tab3_pt));
+    advance_until_choice(&mut fresh_vm, 50, 100)?;
+    fresh_requests.borrow_mut().clear();
+
+    let aspect_1 = choice_center(&fresh_vm, b"TAB3_select_FixedAspect1")?;
+    fresh_vm.click(Some(aspect_1));
+    advance_until_choice(&mut fresh_vm, 50, 100)?;
+    assert_eq!(
+        fresh_vm.system().video_aspect_fixed,
+        2,
+        "TAB3_select_FixedAspect1 with direct3d_hal=false must restore prior mode 2"
+    );
+    assert_eq!(
+        fresh_vm.variables.get(b"#SYSTEM_video_aspect_fixed"),
+        Some(&Value::Number(2.0))
+    );
     Ok(())
 }

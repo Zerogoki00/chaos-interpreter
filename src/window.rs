@@ -11,7 +11,7 @@ use anyhow::{ensure, Context, Result};
 use ash::vk::{self, Handle};
 use sdl3::{
     event::{Event, WindowEvent},
-    keyboard::Keycode,
+    keyboard::{Keycode, Mod},
     mouse::MouseButton,
     properties::Properties,
     render::WindowCanvas,
@@ -20,6 +20,7 @@ use sdl3::{
     EventPump,
 };
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString},
     ptr::{self, NonNull},
     sync::Arc,
@@ -58,10 +59,117 @@ pub enum InputEvent {
     KeyPressed(WindowKey),
     /// Hold/release fast-skip (Ctrl).
     SkipHold(bool),
+    /// Toggle fullscreen mode (`F`, native `RES 132` `0x8010`, or `Alt+Enter`).
+    ToggleFullscreen,
+    /// External window-manager fullscreen state change (`EnterFullscreen` / `LeaveFullscreen`).
+    FullscreenChanged(bool),
     /// Window close request (`WM_CLOSE` / `Escape`, native `0x459A00` / `0x459000`).
     CloseRequested,
     /// Immediate process quit (`SDL_EVENT_QUIT`).
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresentationConfig {
+    logical_presentation: render::SDL_RendererLogicalPresentation,
+    scale_mode: surface::SDL_ScaleMode,
+}
+
+fn normalize_video_aspect_mode(mode: i32) -> i32 {
+    if matches!(mode, 1..=3) {
+        mode
+    } else {
+        0
+    }
+}
+
+/// Compute effective SDL3 logical presentation and texture scale mode from `(fullscreen, mode)`.
+///
+/// Matches native `ChäoS; HEAd.exe` (`0x468CB6`, `0x468D26`, `0x472460`, `0x4727A0`, `0x472B00`,
+/// `0x472F70`):
+/// - Windowed mode ignores `#SYSTEM_video_aspect_fixed`; resized desktop windows always keep
+///   4:3 letterboxing with smooth linear scaling (pixel-exact at native 800 × 600).
+/// - Fullscreen mode applies `#SYSTEM_video_aspect_fixed`:
+///   - `0` ("По размеру экрана"): stretched across the fullscreen output with linear filtering.
+///   - `1` ("Аппаратная интерполяция", D3D9 HAL `D3DTEXF_LINEAR`): 4:3 letterbox + linear.
+///   - `2` ("По соседним пикселям", nearest-neighbor): 4:3 letterbox + nearest.
+///   - `3` ("Билинейная интерполяция", MMX 4-tap bilinear): 4:3 letterbox + linear.
+fn presentation_config(fullscreen: bool, video_aspect_mode: i32) -> PresentationConfig {
+    if !fullscreen {
+        return PresentationConfig {
+            logical_presentation: render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
+            scale_mode: surface::SDL_SCALEMODE_LINEAR,
+        };
+    }
+    match normalize_video_aspect_mode(video_aspect_mode) {
+        0 => PresentationConfig {
+            logical_presentation: render::SDL_LOGICAL_PRESENTATION_STRETCH,
+            scale_mode: surface::SDL_SCALEMODE_LINEAR,
+        },
+        2 => PresentationConfig {
+            logical_presentation: render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
+            scale_mode: surface::SDL_SCALEMODE_NEAREST,
+        },
+        1 | 3 => PresentationConfig {
+            logical_presentation: render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
+            scale_mode: surface::SDL_SCALEMODE_LINEAR,
+        },
+        _ => unreachable!(),
+    }
+}
+
+fn classify_key_down(keycode: Option<Keycode>, keymod: Mod) -> Option<InputEvent> {
+    const ALT: Mod = Mod::LALTMOD.union(Mod::RALTMOD);
+    const CTRL: Mod = Mod::LCTRLMOD.union(Mod::RCTRLMOD);
+    const SHIFT: Mod = Mod::LSHIFTMOD.union(Mod::RSHIFTMOD);
+    const GUI: Mod = Mod::LGUIMOD.union(Mod::RGUIMOD);
+    let mods = keymod & (ALT | CTRL | SHIFT | GUI);
+
+    match keycode {
+        Some(Keycode::Escape) if !mods.intersects(ALT | GUI) => Some(InputEvent::CloseRequested),
+        Some(Keycode::LCtrl | Keycode::RCtrl) if !mods.intersects(ALT | GUI) => {
+            Some(InputEvent::SkipHold(true))
+        }
+        // Ignore standalone modifier/lock presses so holding `Alt` for `Alt+Enter` (or `AltGr`)
+        // does not fall through to `WindowKey::Other` and advance dialogue or wake `WaitKey`.
+        Some(
+            Keycode::LAlt
+            | Keycode::RAlt
+            | Keycode::Mode
+            | Keycode::LShift
+            | Keycode::RShift
+            | Keycode::LGui
+            | Keycode::RGui
+            | Keycode::CapsLock
+            | Keycode::NumLockClear
+            | Keycode::ScrollLock,
+        ) => None,
+        // Standard `Alt+Enter` fullscreen toggle (must precede `WindowKey::Confirm`).
+        Some(Keycode::Return | Keycode::KpEnter)
+            if mods.intersects(ALT) && !mods.intersects(CTRL | SHIFT | GUI) =>
+        {
+            Some(InputEvent::ToggleFullscreen)
+        }
+        // Native `ChäoS; HEAd.exe` `RES 132` accelerator (`VK_F`, no modifiers -> `WM_COMMAND 0x8010`).
+        Some(Keycode::F) if mods.is_empty() => Some(InputEvent::ToggleFullscreen),
+        // Ignore OS/window-manager Alt/Super chords (`Alt+Tab`, `Alt+F4`, `Super+*`).
+        _ if mods.intersects(ALT | GUI) => None,
+        other => Some(InputEvent::KeyPressed(match other {
+            Some(Keycode::Up) => WindowKey::Up,
+            Some(Keycode::Down) => WindowKey::Down,
+            Some(Keycode::Left) => WindowKey::Left,
+            Some(Keycode::Right) => WindowKey::Right,
+            Some(Keycode::PageUp) => WindowKey::PageUp,
+            Some(Keycode::PageDown) => WindowKey::PageDown,
+            Some(Keycode::Home) => WindowKey::Home,
+            Some(Keycode::End) => WindowKey::End,
+            Some(Keycode::Tab) => WindowKey::Tab,
+            Some(Keycode::Return | Keycode::KpEnter) => WindowKey::Confirm,
+            Some(Keycode::A) => WindowKey::Auto,
+            Some(Keycode::H | Keycode::Space) => WindowKey::TextErase,
+            _ => WindowKey::Other,
+        })),
+    }
 }
 
 pub struct WindowInput {
@@ -84,6 +192,93 @@ impl Drop for FrameTexture {
     }
 }
 
+/// Grace period for an asynchronous window manager (X11/Wayland) to confirm a programmatic
+/// `SDL_SetWindowFullscreen` request before reconciling against `SDL_GetWindowFlags`.
+const PENDING_FULLSCREEN_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Default)]
+struct FullscreenTracker {
+    active: bool,
+    pending: VecDeque<(bool, Instant)>,
+}
+
+impl FullscreenTracker {
+    fn active(&self) -> bool {
+        self.active
+    }
+
+    fn record_request(&mut self, target: bool, now: Instant) {
+        if self.active != target {
+            self.active = target;
+            self.pending.push_back((target, now));
+        }
+    }
+
+    /// Process a compositor `EnterFullscreen` (`true`) or `LeaveFullscreen` (`false`) event.
+    ///
+    /// - If it matches an in-flight programmatic request, acknowledge that request (and any
+    ///   earlier skipped requests) without bouncing `active` or presentation while newer requests
+    ///   remain pending.
+    /// - Otherwise (external WM toggle or explicit compositor reversal), apply the new state via
+    ///   `apply` before committing `active`, returning `Some(entered)` on state change.
+    fn on_wm_event(
+        &mut self,
+        entered: bool,
+        apply: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<Option<bool>> {
+        if let Some(idx) = self
+            .pending
+            .iter()
+            .position(|&(target, _)| target == entered)
+        {
+            self.pending.drain(..=idx);
+            return Ok(None);
+        }
+        if self.active == entered {
+            self.pending.clear();
+            return Ok(None);
+        }
+        apply(entered)?;
+        self.pending.clear();
+        self.active = entered;
+        Ok(Some(entered))
+    }
+
+    /// Prune expired programmatic requests; when all pending requests have expired without
+    /// compositor acknowledgement and the actual SDL window flag disagrees with `active`
+    /// (e.g. compositor denied fullscreen), reconcile `active` and presentation to `actual`.
+    fn reconcile_timeouts(
+        &mut self,
+        now: Instant,
+        actual_window_fullscreen: bool,
+        apply: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<Option<bool>> {
+        if self.pending.is_empty() {
+            return Ok(None);
+        }
+        let expired = self
+            .pending
+            .iter()
+            .take_while(|&&(_, ts)| now.saturating_duration_since(ts) >= PENDING_FULLSCREEN_TIMEOUT)
+            .count();
+        if expired == 0 {
+            return Ok(None);
+        }
+        if expired < self.pending.len() {
+            self.pending.drain(..expired);
+            return Ok(None);
+        }
+        if actual_window_fullscreen != self.active {
+            apply(actual_window_fullscreen)?;
+            self.pending.clear();
+            self.active = actual_window_fullscreen;
+            return Ok(Some(actual_window_fullscreen));
+        }
+        self.pending.clear();
+        Ok(None)
+    }
+}
+
 pub struct GameWindow {
     // Drop the texture and swapchain before the surface and instance.
     // The SDL window keeps its Vulkan
@@ -96,6 +291,8 @@ pub struct GameWindow {
     events: EventPump,
     device_name: String,
     started: Instant,
+    fullscreen: FullscreenTracker,
+    video_aspect_mode: i32,
 }
 
 impl GameWindow {
@@ -134,14 +331,9 @@ impl GameWindow {
         let entry = unsafe { ash::Entry::from_static_fn(functions) };
         let instance = VulkanInstance::new(entry, &extensions)?;
         let surface = Surface::new(&window, &instance)?;
-        let mut canvas =
+        let canvas =
             create_canvas(window, &instance, &surface).context("creating the Vulkan renderer")?;
         let device_name = device_name(&canvas, &instance)?;
-        canvas.set_logical_size(
-            FRAME_WIDTH,
-            FRAME_HEIGHT,
-            render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
-        )?;
 
         let frame = unsafe {
             let frame = FrameTexture(
@@ -158,14 +350,10 @@ impl GameWindow {
                 frame.as_ptr(),
                 blendmode::SDL_BLENDMODE_NONE,
             ))?;
-            checked(render::SDL_SetTextureScaleMode(
-                frame.as_ptr(),
-                surface::SDL_SCALEMODE_NEAREST,
-            ))?;
             checked(render::SDL_SetRenderDrawColor(canvas.raw(), 0, 0, 0, 255))?;
             frame
         };
-        Ok(Self {
+        let mut game_window = Self {
             frame,
             canvas,
             _surface: surface,
@@ -174,7 +362,11 @@ impl GameWindow {
             events,
             device_name,
             started: Instant::now(),
-        })
+            fullscreen: FullscreenTracker::default(),
+            video_aspect_mode: 0,
+        };
+        game_window.apply_presentation()?;
+        Ok(game_window)
     }
 
     pub fn device_name(&self) -> &str {
@@ -182,12 +374,16 @@ impl GameWindow {
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
+        let now = Instant::now();
         unsafe {
             checked(sdl3::sys::video::SDL_SetWindowFullscreen(
                 self.canvas.window().raw(),
                 fullscreen,
-            ))
+            ))?;
         }
+        self.apply_presentation_for(fullscreen, self.video_aspect_mode)?;
+        self.fullscreen.record_request(fullscreen, now);
+        Ok(())
     }
 
     pub fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
@@ -201,14 +397,96 @@ impl GameWindow {
     }
 
     pub fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
-        let presentation = if mode == 0 {
-            render::SDL_LOGICAL_PRESENTATION_STRETCH
-        } else {
-            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
-        };
-        self.canvas
-            .set_logical_size(FRAME_WIDTH, FRAME_HEIGHT, presentation)
-            .map_err(Into::into)
+        let normalized = normalize_video_aspect_mode(mode);
+        self.apply_presentation_for(self.fullscreen.active(), normalized)?;
+        self.video_aspect_mode = normalized;
+        Ok(())
+    }
+
+    fn apply_presentation(&mut self) -> Result<()> {
+        self.apply_presentation_for(self.fullscreen.active(), self.video_aspect_mode)
+    }
+
+    fn apply_presentation_for(&mut self, fullscreen: bool, video_aspect_mode: i32) -> Result<()> {
+        let prev = presentation_config(self.fullscreen.active(), self.video_aspect_mode);
+        let next = presentation_config(fullscreen, video_aspect_mode);
+        apply_presentation_config(&mut self.canvas, &self.frame, prev, next)
+    }
+
+    fn on_window_fullscreen_event(&mut self, entered: bool) -> Result<Option<InputEvent>> {
+        let prev = presentation_config(self.fullscreen.active(), self.video_aspect_mode);
+        let aspect = self.video_aspect_mode;
+        let canvas = &mut self.canvas;
+        let frame = &self.frame;
+        Ok(self
+            .fullscreen
+            .on_wm_event(entered, |next_full| {
+                apply_presentation_config(
+                    canvas,
+                    frame,
+                    prev,
+                    presentation_config(next_full, aspect),
+                )
+            })?
+            .map(InputEvent::FullscreenChanged))
+    }
+
+    fn window_fullscreen_flag(&self) -> bool {
+        unsafe {
+            (sdl3::sys::video::SDL_GetWindowFlags(self.canvas.window().raw())
+                & sdl3::sys::video::SDL_WINDOW_FULLSCREEN)
+                .0
+                != 0
+        }
+    }
+
+    fn reconcile_expired_fullscreen(
+        &mut self,
+        now: Instant,
+        actual_window_fullscreen: bool,
+    ) -> Result<Option<InputEvent>> {
+        let prev = presentation_config(self.fullscreen.active(), self.video_aspect_mode);
+        let aspect = self.video_aspect_mode;
+        let canvas = &mut self.canvas;
+        let frame = &self.frame;
+        Ok(self
+            .fullscreen
+            .reconcile_timeouts(now, actual_window_fullscreen, |next_full| {
+                apply_presentation_config(
+                    canvas,
+                    frame,
+                    prev,
+                    presentation_config(next_full, aspect),
+                )
+            })?
+            .map(InputEvent::FullscreenChanged))
+    }
+
+    #[cfg(test)]
+    fn logical_presentation(&self) -> Result<render::SDL_RendererLogicalPresentation> {
+        let (mut w, mut h) = (0, 0);
+        let mut mode = render::SDL_LOGICAL_PRESENTATION_DISABLED;
+        unsafe {
+            checked(render::SDL_GetRenderLogicalPresentation(
+                self.canvas.raw(),
+                &mut w,
+                &mut h,
+                &mut mode,
+            ))?;
+        }
+        Ok(mode)
+    }
+
+    #[cfg(test)]
+    fn texture_scale_mode(&self) -> Result<surface::SDL_ScaleMode> {
+        let mut mode = surface::SDL_SCALEMODE_INVALID;
+        unsafe {
+            checked(render::SDL_GetTextureScaleMode(
+                self.frame.as_ptr(),
+                &mut mode,
+            ))?;
+        }
+        Ok(mode)
     }
 
     /// Present one tightly packed, top-down 800 × 600 BGRA frame.
@@ -249,6 +527,22 @@ impl GameWindow {
                 } if window_id == id => InputEvent::CloseRequested,
                 Event::Window {
                     window_id,
+                    win_event: WindowEvent::EnterFullscreen,
+                    ..
+                } if window_id == id => match self.on_window_fullscreen_event(true)? {
+                    Some(ev) => ev,
+                    None => continue,
+                },
+                Event::Window {
+                    window_id,
+                    win_event: WindowEvent::LeaveFullscreen,
+                    ..
+                } if window_id == id => match self.on_window_fullscreen_event(false)? {
+                    Some(ev) => ev,
+                    None => continue,
+                },
+                Event::Window {
+                    window_id,
                     win_event: WindowEvent::MouseLeave,
                     ..
                 } if window_id == id => InputEvent::PointerMoved(None),
@@ -286,18 +580,6 @@ impl GameWindow {
                 Event::MouseWheel { window_id, y, .. } if window_id == id && y != 0.0 => {
                     InputEvent::MouseWheel(if y > 0.0 { 1 } else { -1 })
                 }
-                Event::KeyDown {
-                    window_id,
-                    keycode: Some(Keycode::Escape),
-                    repeat: false,
-                    ..
-                } if window_id == id => InputEvent::CloseRequested,
-                Event::KeyDown {
-                    window_id,
-                    keycode: Some(Keycode::LCtrl | Keycode::RCtrl),
-                    repeat: false,
-                    ..
-                } if window_id == id => InputEvent::SkipHold(true),
                 Event::KeyUp {
                     window_id,
                     keycode: Some(Keycode::LCtrl | Keycode::RCtrl),
@@ -306,26 +588,20 @@ impl GameWindow {
                 Event::KeyDown {
                     window_id,
                     keycode,
+                    keymod,
                     repeat: false,
                     ..
-                } if window_id == id => InputEvent::KeyPressed(match keycode {
-                    Some(Keycode::Up) => WindowKey::Up,
-                    Some(Keycode::Down) => WindowKey::Down,
-                    Some(Keycode::Left) => WindowKey::Left,
-                    Some(Keycode::Right) => WindowKey::Right,
-                    Some(Keycode::PageUp) => WindowKey::PageUp,
-                    Some(Keycode::PageDown) => WindowKey::PageDown,
-                    Some(Keycode::Home) => WindowKey::Home,
-                    Some(Keycode::End) => WindowKey::End,
-                    Some(Keycode::Tab) => WindowKey::Tab,
-                    Some(Keycode::Return | Keycode::KpEnter) => WindowKey::Confirm,
-                    Some(Keycode::A) => WindowKey::Auto,
-                    Some(Keycode::H | Keycode::Space) => WindowKey::TextErase,
-                    _ => WindowKey::Other,
-                }),
+                } if window_id == id => match classify_key_down(keycode, keymod) {
+                    Some(ev) => ev,
+                    None => continue,
+                },
                 _ => continue,
             };
             events.push(input);
+        }
+        let actual_fullscreen = self.window_fullscreen_flag();
+        if let Some(ev) = self.reconcile_expired_fullscreen(Instant::now(), actual_fullscreen)? {
+            events.push(ev);
         }
         Ok(WindowInput {
             elapsed: self.started.elapsed(),
@@ -335,6 +611,14 @@ impl GameWindow {
 
     /// Move the system pointer to a native game pixel after keyboard focus changes.
     pub fn warp_pointer(&mut self, point: (i32, i32)) -> Result<()> {
+        let (x, y) = self.window_point(point)?;
+        unsafe {
+            sdl3::sys::mouse::SDL_WarpMouseInWindow(self.canvas.window().raw(), x, y);
+        }
+        Ok(())
+    }
+
+    fn window_point(&self, point: (i32, i32)) -> Result<(f32, f32)> {
         ensure!(
             (0..FRAME_WIDTH as i32).contains(&point.0)
                 && (0..FRAME_HEIGHT as i32).contains(&point.1),
@@ -349,9 +633,8 @@ impl GameWindow {
                 &mut x,
                 &mut y,
             ))?;
-            sdl3::sys::mouse::SDL_WarpMouseInWindow(self.canvas.window().raw(), x, y);
         }
-        Ok(())
+        Ok((x, y))
     }
 
     fn native_point(&self, x: f32, y: f32) -> Result<Option<(i32, i32)>> {
@@ -371,6 +654,26 @@ impl GameWindow {
             && (0.0..FRAME_HEIGHT as f32).contains(&native_y))
         .then_some((native_x as i32, native_y as i32)))
     }
+}
+
+fn apply_presentation_config(
+    canvas: &mut WindowCanvas,
+    frame: &FrameTexture,
+    prev: PresentationConfig,
+    next: PresentationConfig,
+) -> Result<()> {
+    canvas.set_logical_size(FRAME_WIDTH, FRAME_HEIGHT, next.logical_presentation)?;
+    let scale_result = unsafe {
+        checked(render::SDL_SetTextureScaleMode(
+            frame.as_ptr(),
+            next.scale_mode,
+        ))
+    };
+    if let Err(err) = scale_result {
+        let _ = canvas.set_logical_size(FRAME_WIDTH, FRAME_HEIGHT, prev.logical_presentation);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn create_canvas(
@@ -530,6 +833,601 @@ mod tests {
             }
             Err(err) => Err(err),
         }
+    }
+
+    #[test]
+    fn presentation_config_scopes_aspect_and_scale_modes_to_fullscreen() {
+        for mode in [-1, 0, 1, 2, 3, 4, 99] {
+            assert_eq!(
+                presentation_config(false, mode),
+                PresentationConfig {
+                    logical_presentation: render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
+                    scale_mode: surface::SDL_SCALEMODE_LINEAR,
+                },
+                "windowed mode must keep letterbox + linear regardless of aspect mode {mode}"
+            );
+        }
+        assert_eq!(
+            presentation_config(true, 0),
+            PresentationConfig {
+                logical_presentation: render::SDL_LOGICAL_PRESENTATION_STRETCH,
+                scale_mode: surface::SDL_SCALEMODE_LINEAR,
+            }
+        );
+        assert_eq!(
+            presentation_config(true, 1),
+            PresentationConfig {
+                logical_presentation: render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
+                scale_mode: surface::SDL_SCALEMODE_LINEAR,
+            }
+        );
+        assert_eq!(
+            presentation_config(true, 2),
+            PresentationConfig {
+                logical_presentation: render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
+                scale_mode: surface::SDL_SCALEMODE_NEAREST,
+            }
+        );
+        assert_eq!(
+            presentation_config(true, 3),
+            PresentationConfig {
+                logical_presentation: render::SDL_LOGICAL_PRESENTATION_LETTERBOX,
+                scale_mode: surface::SDL_SCALEMODE_LINEAR,
+            }
+        );
+        for out_of_range in [-5, 4, 99] {
+            assert_eq!(
+                presentation_config(true, out_of_range),
+                presentation_config(true, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_key_down_handles_fullscreen_shortcuts_and_modifiers() {
+        // Native `F` accelerator (with or without CapsLock/NumLock) toggles fullscreen.
+        assert_eq!(
+            classify_key_down(Some(Keycode::F), Mod::NOMOD),
+            Some(InputEvent::ToggleFullscreen)
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::F), Mod::NUMMOD | Mod::CAPSMOD),
+            Some(InputEvent::ToggleFullscreen)
+        );
+        // Modified `F` does not trigger the plain-F accelerator.
+        assert_eq!(
+            classify_key_down(Some(Keycode::F), Mod::LCTRLMOD),
+            Some(InputEvent::KeyPressed(WindowKey::Other))
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::F), Mod::LSHIFTMOD),
+            Some(InputEvent::KeyPressed(WindowKey::Other))
+        );
+        assert_eq!(classify_key_down(Some(Keycode::F), Mod::LALTMOD), None);
+
+        // `Alt+Return` and `Alt+KpEnter` toggle fullscreen instead of confirming.
+        assert_eq!(
+            classify_key_down(Some(Keycode::Return), Mod::LALTMOD),
+            Some(InputEvent::ToggleFullscreen)
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::Return), Mod::RALTMOD | Mod::NUMMOD),
+            Some(InputEvent::ToggleFullscreen)
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::KpEnter), Mod::LALTMOD),
+            Some(InputEvent::ToggleFullscreen)
+        );
+        // Extra Ctrl/Shift/Gui modifiers on Alt+Enter are ignored.
+        assert_eq!(
+            classify_key_down(Some(Keycode::Return), Mod::LALTMOD | Mod::LCTRLMOD),
+            None
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::Return), Mod::LALTMOD | Mod::LSHIFTMOD),
+            None
+        );
+        // Plain Enter confirms.
+        assert_eq!(
+            classify_key_down(Some(Keycode::Return), Mod::NOMOD),
+            Some(InputEvent::KeyPressed(WindowKey::Confirm))
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::KpEnter), Mod::NUMMOD),
+            Some(InputEvent::KeyPressed(WindowKey::Confirm))
+        );
+
+        // Standalone modifiers/locks and OS Alt/Super chords never emit WindowKey::Other.
+        for key in [
+            Keycode::LAlt,
+            Keycode::RAlt,
+            Keycode::Mode,
+            Keycode::LShift,
+            Keycode::RShift,
+            Keycode::LGui,
+            Keycode::RGui,
+            Keycode::CapsLock,
+            Keycode::NumLockClear,
+            Keycode::ScrollLock,
+        ] {
+            assert_eq!(classify_key_down(Some(key), Mod::NOMOD), None);
+        }
+        assert_eq!(classify_key_down(Some(Keycode::Tab), Mod::LALTMOD), None);
+        assert_eq!(classify_key_down(Some(Keycode::F4), Mod::LALTMOD), None);
+        assert_eq!(classify_key_down(Some(Keycode::Escape), Mod::LALTMOD), None);
+        assert_eq!(
+            classify_key_down(Some(Keycode::LCtrl), Mod::LALTMOD | Mod::LCTRLMOD),
+            None
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::RCtrl), Mod::LGUIMOD | Mod::RCTRLMOD),
+            None
+        );
+        assert_eq!(classify_key_down(Some(Keycode::A), Mod::LGUIMOD), None);
+        assert_eq!(
+            classify_key_down(Some(Keycode::Escape), Mod::NOMOD),
+            Some(InputEvent::CloseRequested)
+        );
+        assert_eq!(
+            classify_key_down(Some(Keycode::LCtrl), Mod::LCTRLMOD),
+            Some(InputEvent::SkipHold(true))
+        );
+    }
+
+    #[test]
+    fn fullscreen_tracker_handles_rapid_toggles_denials_and_errors() -> Result<()> {
+        let t0 = Instant::now();
+        let mut tracker = FullscreenTracker::default();
+        assert!(!tracker.active());
+
+        // No-op request does not queue pending work.
+        tracker.record_request(false, t0);
+        assert!(tracker.pending.is_empty());
+
+        // Rapid double toggle (true -> false) before compositor answers: stale EnterFullscreen
+        // from the first request must NOT bounce `active` back to true or emit a WM change.
+        tracker.record_request(true, t0);
+        tracker.record_request(false, t0 + Duration::from_millis(16));
+        assert!(!tracker.active());
+        assert_eq!(
+            tracker.on_wm_event(true, |_| unreachable!("stale enter must not apply"))?,
+            None
+        );
+        assert!(!tracker.active());
+        assert_eq!(
+            tracker.on_wm_event(false, |_| unreachable!("matching leave must not apply"))?,
+            None
+        );
+        assert!(tracker.pending.is_empty());
+        assert!(!tracker.active());
+
+        // Rapid double toggle where compositor coalesces the intermediate EnterFullscreen and only
+        // emits LeaveFullscreen clears the queue immediately.
+        tracker.record_request(true, t0);
+        tracker.record_request(false, t0 + Duration::from_millis(10));
+        assert_eq!(
+            tracker.on_wm_event(false, |_| unreachable!("coalesced leave"))?,
+            None
+        );
+        assert!(tracker.pending.is_empty());
+
+        // Compositor silently denies fullscreen: before timeout nothing changes; after timeout
+        // `reconcile_timeouts` detects actual==false != active==true, invokes apply(false), and
+        // reports Some(false).
+        tracker.record_request(true, t0);
+        assert_eq!(
+            tracker.reconcile_timeouts(
+                t0 + PENDING_FULLSCREEN_TIMEOUT - Duration::from_millis(1),
+                false,
+                |_| unreachable!("not expired yet"),
+            )?,
+            None
+        );
+        assert!(tracker.active());
+        // Failed apply leaves tracker state untouched so a retry can succeed.
+        assert!(tracker
+            .reconcile_timeouts(t0 + PENDING_FULLSCREEN_TIMEOUT, false, |_| anyhow::bail!(
+                "simulated apply failure"
+            ))
+            .is_err());
+        assert!(tracker.active());
+        assert!(!tracker.pending.is_empty());
+
+        let mut applied = Vec::new();
+        assert_eq!(
+            tracker.reconcile_timeouts(t0 + PENDING_FULLSCREEN_TIMEOUT, false, |full| {
+                applied.push(full);
+                Ok(())
+            })?,
+            Some(false)
+        );
+        assert_eq!(applied, vec![false]);
+        assert!(!tracker.active());
+        assert!(tracker.pending.is_empty());
+
+        // Explicit compositor reversal (LeaveFullscreen while EnterFullscreen is pending) rolls back.
+        tracker.record_request(true, t0);
+        assert_eq!(
+            tracker.on_wm_event(false, |full| {
+                applied.push(full);
+                Ok(())
+            })?,
+            Some(false)
+        );
+        assert_eq!(applied, vec![false, false]);
+        assert!(!tracker.active());
+        assert!(tracker.pending.is_empty());
+
+        // External WM toggle when no programmatic request is pending applies and reports change,
+        // preserving state if `apply` fails.
+        assert!(tracker
+            .on_wm_event(true, |_| anyhow::bail!("apply failed"))
+            .is_err());
+        assert!(!tracker.active());
+        assert_eq!(
+            tracker.on_wm_event(true, |full| {
+                applied.push(full);
+                Ok(())
+            })?,
+            Some(true)
+        );
+        assert!(tracker.active());
+        assert_eq!(
+            tracker.on_wm_event(true, |_| unreachable!("duplicate enter"))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 presentation device"]
+    fn display_settings_apply_sdl_state_and_produce_distinct_rendered_pixels() -> Result<()> {
+        let _guard = SDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut window = open_test_window()?;
+
+        // Startup defaults: windowed (false) + aspect mode 0 -> LETTERBOX + LINEAR.
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+
+        // Changing aspect mode while windowed updates stored mode without stretching or
+        // switching windowed scaling to nearest.
+        for mode in [0, 1, 2, 3, 99, 0] {
+            window.set_video_aspect_mode(mode)?;
+            assert_eq!(
+                window.logical_presentation()?,
+                render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+            );
+            assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        }
+
+        // Resize the test window to 16:9 (1600x900) so letterbox (1200x900 centered at x=200)
+        // vs stretch (1600x900 at x=0) and 1.5x nearest vs bilinear scaling produce verifiable
+        // viewport rects and pixel differences in readback.
+        unsafe {
+            checked(sdl3::sys::video::SDL_SetWindowSize(
+                window.canvas.window().raw(),
+                1600,
+                900,
+            ))?;
+        }
+        let _ = window.poll_input()?;
+
+        // Build an 800x600 BGRA test frame with alternating 1px white/black vertical stripes.
+        let mut stripes = vec![0u8; FRAME_BYTES];
+        for y in 0..FRAME_HEIGHT as usize {
+            for x in 0..FRAME_WIDTH as usize {
+                let c = if x % 2 == 0 { 255u8 } else { 0u8 };
+                let off = (y * FRAME_WIDTH as usize + x) * 4;
+                stripes[off..off + 4].copy_from_slice(&[c, c, c, 255]);
+            }
+        }
+
+        let render_and_inspect =
+            |win: &mut GameWindow| -> Result<(sdl3::sys::rect::SDL_FRect, i32, bool)> {
+                unsafe {
+                    checked(render::SDL_UpdateTexture(
+                        win.frame.as_ptr(),
+                        ptr::null(),
+                        stripes.as_ptr().cast(),
+                        (FRAME_WIDTH * 4) as i32,
+                    ))?;
+                    checked(render::SDL_RenderClear(win.canvas.raw()))?;
+                    checked(render::SDL_RenderTexture(
+                        win.canvas.raw(),
+                        win.frame.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                    ))?;
+                    let mut rect = sdl3::sys::rect::SDL_FRect::default();
+                    checked(render::SDL_GetRenderLogicalPresentationRect(
+                        win.canvas.raw(),
+                        &mut rect,
+                    ))?;
+                    let surf = render::SDL_RenderReadPixels(win.canvas.raw(), ptr::null());
+                    ensure!(
+                        !surf.is_null(),
+                        "SDL_RenderReadPixels failed: {}",
+                        sdl3::get_error()
+                    );
+                    let converted =
+                        surface::SDL_ConvertSurface(surf, pixels::SDL_PIXELFORMAT_RGBA32);
+                    surface::SDL_DestroySurface(surf);
+                    ensure!(
+                        !converted.is_null(),
+                        "SDL_ConvertSurface failed: {}",
+                        sdl3::get_error()
+                    );
+                    let s = &*converted;
+                    let w = s.w as usize;
+                    let h = s.h as usize;
+                    let pitch = s.pitch as usize;
+                    let row = std::slice::from_raw_parts(
+                        (s.pixels as *const u8).add((h / 2) * pitch),
+                        w * 4,
+                    );
+                    // Check whether any pixel across the middle span has an interpolated gray value
+                    // strictly between pure black (0) and pure white (255).
+                    let has_interpolated = (w / 4..3 * w / 4).any(|x| {
+                        let r = row[x * 4];
+                        r > 5 && r < 250
+                    });
+                    let read_w = s.w;
+                    surface::SDL_DestroySurface(converted);
+                    checked(win.canvas.present())?;
+                    Ok((rect, read_w, has_interpolated))
+                }
+            };
+
+        let assert_4_3_letterbox = |rect: sdl3::sys::rect::SDL_FRect,
+                                    out_w: i32,
+                                    out_h: i32,
+                                    label: &str| {
+            let ratio = rect.w / rect.h;
+            assert!(
+                (ratio - (4.0 / 3.0)).abs() < 0.02,
+                "{label}: expected 4:3 letterbox rect, got {rect:?}"
+            );
+            let out_ratio = out_w as f32 / out_h as f32;
+            if (out_ratio - (4.0 / 3.0)).abs() > 0.05 {
+                assert!(
+                        rect.x > 0.5 || rect.y > 0.5,
+                        "{label}: expected pillarbox/letterbox offset on non-4:3 ({out_w}x{out_h}) output, got {rect:?}"
+                    );
+            }
+        };
+
+        let output_size = |win: &GameWindow| -> Result<(i32, i32)> {
+            let (mut out_w, mut out_h) = (0, 0);
+            unsafe {
+                checked(render::SDL_GetRenderOutputSize(
+                    win.canvas.raw(),
+                    &mut out_w,
+                    &mut out_h,
+                ))?;
+            }
+            Ok((out_w, out_h))
+        };
+
+        // 1. Windowed 16:9 (1600x900) with mode 0: stays 4:3 letterboxed (x=200, w=1200), linear.
+        let (win_rect, win_w, win_interp) = render_and_inspect(&mut window)?;
+        assert_4_3_letterbox(win_rect, 1600, 900, "windowed mode 0");
+        assert_eq!(win_w, 1200);
+        assert!(win_interp, "windowed scaling should use linear filtering");
+        assert_eq!(
+            window.native_point(50.0, 450.0)?,
+            None,
+            "left pillarbox bar in 16:9 windowed letterbox must map outside the 800x600 canvas"
+        );
+
+        // 2. Simulate WM fullscreen on the 16:9 1600x900 surface so we can verify exact
+        //    1600x900 stretch vs 1200x900 letterbox AND 1.5x nearest vs linear pixel readback
+        //    even when the offscreen virtual monitor's native fullscreen mode is 4:3 (1024x768).
+        unsafe {
+            let mut enter_fs = sdl3::sys::events::SDL_Event {
+                window: sdl3::sys::events::SDL_WindowEvent {
+                    r#type: sdl3::sys::events::SDL_EventType::WINDOW_ENTER_FULLSCREEN,
+                    windowID: sdl3::sys::video::SDL_WindowID(window.canvas.window().id()),
+                    ..Default::default()
+                },
+            };
+            assert!(sdl3::sys::events::SDL_PushEvent(&mut enter_fs));
+        }
+        assert_eq!(
+            window.poll_input()?.events,
+            vec![InputEvent::FullscreenChanged(true)]
+        );
+        // Default mode 0 -> STRETCH + LINEAR fills the full 1600x900 16:9 surface!
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_STRETCH
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        let (stretch_rect, stretch_w, _) = render_and_inspect(&mut window)?;
+        assert!(
+            stretch_rect.x.abs() < 0.5 && stretch_rect.y.abs() < 0.5,
+            "fullscreen mode 0 must stretch edge-to-edge, got {stretch_rect:?}"
+        );
+        assert_eq!(stretch_w, 1600);
+        assert!((stretch_rect.w - 1600.0).abs() < 1.0 && (stretch_rect.h - 900.0).abs() < 1.0);
+        assert_eq!(
+            window.native_point(50.0, 450.0)?,
+            Some((25, 300)),
+            "16:9 stretched fullscreen must map x=50/1600 -> native x=25"
+        );
+        // Verify warp_pointer / window_point round-trip in 16:9 STRETCH fullscreen.
+        for target in [(0, 0), (400, 300), (799, 599)] {
+            let (wx, wy) = window.window_point(target)?;
+            assert_eq!(window.native_point(wx, wy)?, Some(target));
+            window.warp_pointer(target)?;
+        }
+        let (stretch_origin_x, _) = window.window_point((0, 0))?;
+        assert!(
+            stretch_origin_x < 2.0,
+            "16:9 stretched native x=0 must map near left edge x=0, got {stretch_origin_x}"
+        );
+
+        // Mode 1 (Hardware interpolation): 4:3 LETTERBOX (1200x900 at x=200) + LINEAR.
+        window.set_video_aspect_mode(1)?;
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        let (m1_rect, m1_w, m1_interp) = render_and_inspect(&mut window)?;
+        assert_4_3_letterbox(m1_rect, 1600, 900, "fullscreen 16:9 mode 1");
+        assert_eq!(m1_w, 1200);
+        assert!(
+            m1_interp,
+            "mode 1 (hardware linear) must interpolate scaled stripes"
+        );
+        // Verify warp_pointer / window_point round-trip in 16:9 LETTERBOX fullscreen (x offset = 200).
+        for target in [(0, 0), (400, 300), (799, 599)] {
+            let (wx, wy) = window.window_point(target)?;
+            assert_eq!(window.native_point(wx, wy)?, Some(target));
+            window.warp_pointer(target)?;
+        }
+        let (letterbox_origin_x, _) = window.window_point((0, 0))?;
+        assert!(
+            (letterbox_origin_x - 200.75).abs() < 2.0,
+            "16:9 letterboxed native x=0 must map near pillarbox edge x=200, got {letterbox_origin_x}"
+        );
+
+        // Switching from STRETCH (full-width bright white frame) to LETTERBOX must clear both
+        // pillarbox bars (x < 200 and x >= 1400) to pure black instead of retaining stale pixels.
+        window.set_video_aspect_mode(0)?;
+        let white_frame = vec![255u8; FRAME_BYTES];
+        window.present(&white_frame)?;
+        window.set_video_aspect_mode(2)?;
+        unsafe {
+            checked(render::SDL_UpdateTexture(
+                window.frame.as_ptr(),
+                ptr::null(),
+                white_frame.as_ptr().cast(),
+                (FRAME_WIDTH * 4) as i32,
+            ))?;
+            checked(render::SDL_RenderClear(window.canvas.raw()))?;
+            checked(render::SDL_RenderTexture(
+                window.canvas.raw(),
+                window.frame.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+            ))?;
+            // Temporarily disable logical presentation so SDL_RenderReadPixels reads the full
+            // 1600x900 backbuffer including both pillarbox margins.
+            window.canvas.set_logical_size(
+                FRAME_WIDTH,
+                FRAME_HEIGHT,
+                render::SDL_LOGICAL_PRESENTATION_DISABLED,
+            )?;
+            let full_surf = render::SDL_RenderReadPixels(window.canvas.raw(), ptr::null());
+            ensure!(
+                !full_surf.is_null(),
+                "full-surface SDL_RenderReadPixels failed: {}",
+                sdl3::get_error()
+            );
+            let converted = surface::SDL_ConvertSurface(full_surf, pixels::SDL_PIXELFORMAT_RGBA32);
+            surface::SDL_DestroySurface(full_surf);
+            ensure!(
+                !converted.is_null(),
+                "SDL_ConvertSurface failed: {}",
+                sdl3::get_error()
+            );
+            let s = &*converted;
+            assert_eq!((s.w, s.h), (1600, 900));
+            let mid_row = std::slice::from_raw_parts(
+                (s.pixels as *const u8).add((s.h as usize / 2) * s.pitch as usize),
+                s.w as usize * 4,
+            );
+            assert_eq!(
+                &mid_row[10 * 4..10 * 4 + 4],
+                &[0, 0, 0, 255],
+                "left pillarbox bar must be cleared black after STRETCH -> LETTERBOX"
+            );
+            assert_eq!(
+                &mid_row[800 * 4..800 * 4 + 4],
+                &[255, 255, 255, 255],
+                "center 4:3 content must remain white"
+            );
+            assert_eq!(
+                &mid_row[1590 * 4..1590 * 4 + 4],
+                &[0, 0, 0, 255],
+                "right pillarbox bar must be cleared black after STRETCH -> LETTERBOX"
+            );
+            surface::SDL_DestroySurface(converted);
+            checked(window.canvas.present())?;
+        }
+        window.apply_presentation()?;
+
+        // Mode 2 (Nearest-neighbor): 4:3 LETTERBOX (1200x900 at x=200) + NEAREST (zero grays!).
+        window.set_video_aspect_mode(2)?;
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_NEAREST);
+        let (m2_rect, m2_w, m2_interp) = render_and_inspect(&mut window)?;
+        assert_4_3_letterbox(m2_rect, 1600, 900, "fullscreen 16:9 mode 2");
+        assert_eq!(m2_w, 1200);
+        assert!(
+            !m2_interp,
+            "mode 2 (nearest-neighbor) must not produce interpolated gray pixels"
+        );
+
+        // Mode 3 (Bilinear): 4:3 LETTERBOX (1200x900 at x=200) + LINEAR (interpolated grays).
+        window.set_video_aspect_mode(3)?;
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        let (m3_rect, m3_w, m3_interp) = render_and_inspect(&mut window)?;
+        assert_4_3_letterbox(m3_rect, 1600, 900, "fullscreen 16:9 mode 3");
+        assert_eq!(m3_w, 1200);
+        assert!(
+            m3_interp,
+            "mode 3 (bilinear) must interpolate scaled stripes"
+        );
+
+        // 3. Exercise real `SDL_SetWindowFullscreen` transitions (including mode persistence
+        //    across windowed -> fullscreen and pixel-level nearest vs linear verification).
+        window.set_video_aspect_mode(2)?;
+        window.set_fullscreen(false)?;
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+
+        window.set_fullscreen(true)?;
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_NEAREST);
+        let (out_w, out_h) = output_size(&window)?;
+        let (fs2_rect, _, fs2_interp) = render_and_inspect(&mut window)?;
+        assert_4_3_letterbox(fs2_rect, out_w, out_h, "real fullscreen mode 2");
+        assert!(
+            !fs2_interp,
+            "real fullscreen mode 2 must keep nearest-neighbor sampling"
+        );
+
+        window.set_video_aspect_mode(0)?;
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_STRETCH
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        window.set_fullscreen(false)?;
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        Ok(())
     }
 
     #[test]
@@ -743,6 +1641,195 @@ mod tests {
                 InputEvent::Quit,
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 presentation device"]
+    fn poll_input_maps_fullscreen_shortcuts_and_wm_fullscreen_events() -> Result<()> {
+        use sdl3::sys::events::{
+            SDL_Event, SDL_EventType, SDL_KeyboardEvent, SDL_PushEvent, SDL_WindowEvent,
+        };
+        use sdl3::sys::keycode::{
+            SDLK_F, SDLK_F4, SDLK_KP_ENTER, SDLK_LALT, SDLK_RETURN, SDL_KMOD_CAPS, SDL_KMOD_LALT,
+            SDL_KMOD_LCTRL, SDL_KMOD_NUM,
+        };
+        use sdl3::sys::scancode::SDL_Scancode;
+
+        let _guard = SDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut window = open_test_window()?;
+        window.set_video_aspect_mode(2)?;
+        let _ = window.poll_input()?;
+        let win_id = window.canvas.window().id();
+
+        unsafe {
+            let push_key = |scancode, key, r#mod| {
+                let mut ev = SDL_Event {
+                    key: SDL_KeyboardEvent {
+                        r#type: SDL_EventType::KEY_DOWN,
+                        windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                        scancode,
+                        key,
+                        r#mod,
+                        down: true,
+                        repeat: false,
+                        ..Default::default()
+                    },
+                };
+                assert!(SDL_PushEvent(&mut ev));
+            };
+
+            // Standalone Alt and Alt+F4 are ignored.
+            push_key(SDL_Scancode::LALT, SDLK_LALT, SDL_KMOD_LALT);
+            push_key(SDL_Scancode::F4, SDLK_F4, SDL_KMOD_LALT);
+            // Alt+Return and Alt+KpEnter trigger ToggleFullscreen (not Confirm).
+            push_key(SDL_Scancode::RETURN, SDLK_RETURN, SDL_KMOD_LALT);
+            push_key(
+                SDL_Scancode::KP_ENTER,
+                SDLK_KP_ENTER,
+                SDL_KMOD_LALT | SDL_KMOD_NUM,
+            );
+            // Plain F (even with CapsLock) triggers ToggleFullscreen; Ctrl+F does not.
+            push_key(SDL_Scancode::F, SDLK_F, SDL_KMOD_CAPS);
+            push_key(SDL_Scancode::F, SDLK_F, SDL_KMOD_LCTRL);
+
+            // External WM EnterFullscreen updates presentation to stored mode 2 (NEAREST) and emits FullscreenChanged(true).
+            let mut enter_fs = SDL_Event {
+                window: SDL_WindowEvent {
+                    r#type: SDL_EventType::WINDOW_ENTER_FULLSCREEN,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut enter_fs));
+            // Duplicate EnterFullscreen is deduplicated.
+            assert!(SDL_PushEvent(&mut enter_fs));
+        }
+
+        let polled = window.poll_input()?;
+        assert_eq!(
+            polled.events,
+            vec![
+                InputEvent::ToggleFullscreen,
+                InputEvent::ToggleFullscreen,
+                InputEvent::ToggleFullscreen,
+                InputEvent::KeyPressed(WindowKey::Other),
+                InputEvent::FullscreenChanged(true),
+            ]
+        );
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_NEAREST);
+
+        unsafe {
+            let mut leave_fs = SDL_Event {
+                window: SDL_WindowEvent {
+                    r#type: SDL_EventType::WINDOW_LEAVE_FULLSCREEN,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut leave_fs));
+            assert!(SDL_PushEvent(&mut leave_fs));
+        }
+
+        let polled = window.poll_input()?;
+        assert_eq!(polled.events, vec![InputEvent::FullscreenChanged(false)]);
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 presentation device"]
+    fn rapid_fullscreen_toggle_and_compositor_denial_reconcile_cleanly() -> Result<()> {
+        use sdl3::sys::events::{SDL_Event, SDL_EventType, SDL_PushEvent, SDL_WindowEvent};
+
+        let _guard = SDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut window = open_test_window()?;
+        window.set_video_aspect_mode(2)?;
+        let _ = window.poll_input()?;
+        let win_id = window.canvas.window().id();
+
+        // 1. Rapid double toggle (`set_fullscreen(true)` then `set_fullscreen(false)` before
+        //    `poll_input` drains the first `EnterFullscreen`): must NOT emit spurious
+        //    `FullscreenChanged(true)` / `FullscreenChanged(false)` or corrupt windowed mode.
+        window.set_fullscreen(true)?;
+        window.set_fullscreen(false)?;
+        let polled = window.poll_input()?;
+        assert!(
+            !polled
+                .events
+                .iter()
+                .any(|e| matches!(e, InputEvent::FullscreenChanged(_))),
+            "rapid double toggle must not emit spurious FullscreenChanged events: {:?}",
+            polled.events
+        );
+        assert!(!window.fullscreen.active());
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+
+        // 2. Async stale `EnterFullscreen` arriving one frame after a double toggle is suppressed.
+        let now = Instant::now();
+        window.fullscreen.record_request(true, now);
+        window
+            .fullscreen
+            .record_request(false, now + Duration::from_millis(16));
+        unsafe {
+            let mut stale_enter = SDL_Event {
+                window: SDL_WindowEvent {
+                    r#type: SDL_EventType::WINDOW_ENTER_FULLSCREEN,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut stale_enter));
+        }
+        assert!(window.poll_input()?.events.is_empty());
+        assert!(!window.fullscreen.active());
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
+        unsafe {
+            let mut matching_leave = SDL_Event {
+                window: SDL_WindowEvent {
+                    r#type: SDL_EventType::WINDOW_LEAVE_FULLSCREEN,
+                    windowID: sdl3::sys::video::SDL_WindowID(win_id),
+                    ..Default::default()
+                },
+            };
+            assert!(SDL_PushEvent(&mut matching_leave));
+        }
+        assert!(window.poll_input()?.events.is_empty());
+
+        // 3. Compositor fullscreen denial: programmatic fullscreen request times out while
+        //    SDL_GetWindowFlags still reports windowed -> rolls back presentation to windowed
+        //    LETTERBOX + LINEAR and emits FullscreenChanged(false).
+        window.set_video_aspect_mode(0)?;
+        let req_time = Instant::now();
+        window.apply_presentation_for(true, 0)?;
+        window.fullscreen.record_request(true, req_time);
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_STRETCH
+        );
+        let reconciled = window.reconcile_expired_fullscreen(
+            req_time + PENDING_FULLSCREEN_TIMEOUT,
+            window.window_fullscreen_flag(),
+        )?;
+        assert_eq!(reconciled, Some(InputEvent::FullscreenChanged(false)));
+        assert!(!window.fullscreen.active());
+        assert_eq!(
+            window.logical_presentation()?,
+            render::SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+        assert_eq!(window.texture_scale_mode()?, surface::SDL_SCALEMODE_LINEAR);
         Ok(())
     }
 }

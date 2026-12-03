@@ -281,32 +281,37 @@ pub fn run(context: &ScriptContext, vfs: Arc<Vfs>, limit: usize, trace: bool) ->
 }
 
 #[cfg(target_os = "linux")]
-fn deliver_frame_input(
+fn deliver_frame_input_step(
     vm: &mut Vm,
     elapsed_ms: u64,
     events: &[nss_emulator::window::InputEvent],
     mut budget: usize,
     trace: bool,
-    mut warp: impl FnMut((i32, i32)) -> Result<()>,
-) -> Result<bool> {
+    mut on_step: impl FnMut(Option<(i32, i32)>) -> Result<HostAction>,
+) -> Result<HostAction> {
     use nss_emulator::window::{InputEvent, WindowKey};
 
     if events.contains(&InputEvent::Quit) {
         let _ = vm.save_common();
-        return Ok(false);
+        return Ok(HostAction::Exit);
     }
     vm.advance_to(elapsed_ms)?;
     budget -= execute_ready(vm, budget, trace)?;
+    match on_step(None)? {
+        HostAction::Continue => {}
+        action => return Ok(action),
+    }
     for &event in events {
+        let mut warp_target = None;
         match event {
             InputEvent::Quit => {
                 let _ = vm.save_common();
-                return Ok(false);
+                return Ok(HostAction::Exit);
             }
             InputEvent::CloseRequested => {
                 if !vm.close_requested()? {
                     let _ = vm.save_common();
-                    return Ok(false);
+                    return Ok(HostAction::Exit);
                 }
             }
             InputEvent::PointerMoved(point) => vm.pointer(point),
@@ -327,9 +332,7 @@ fn deliver_frame_input(
                         WindowKey::Tab => b"TAB",
                         _ => b"RIGHT",
                     };
-                    if let Some(point) = vm.navigate(direction) {
-                        warp(point)?;
-                    }
+                    warp_target = vm.navigate(direction);
                 }
                 WindowKey::PageUp => vm.page_key(nss_emulator::scene::ScrollbarStep::Prev)?,
                 WindowKey::PageDown => vm.page_key(nss_emulator::scene::ScrollbarStep::Next)?,
@@ -341,12 +344,42 @@ fn deliver_frame_input(
                 WindowKey::Other => vm.key_pressed(),
             },
             InputEvent::SkipHold(active) => vm.set_skip(active),
+            InputEvent::ToggleFullscreen => vm.toggle_fullscreen(),
+            InputEvent::FullscreenChanged(full) => vm.sync_fullscreen_state(full),
+        }
+        if let Some(point) = warp_target {
+            match on_step(Some(point))? {
+                HostAction::Continue => {}
+                action => return Ok(action),
+            }
         }
         if budget > 0 {
             budget -= execute_ready(vm, budget, trace)?;
         }
+        match on_step(None)? {
+            HostAction::Continue => {}
+            action => return Ok(action),
+        }
     }
-    Ok(true)
+    Ok(HostAction::Continue)
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn deliver_frame_input(
+    vm: &mut Vm,
+    elapsed_ms: u64,
+    events: &[nss_emulator::window::InputEvent],
+    budget: usize,
+    trace: bool,
+    mut warp: impl FnMut((i32, i32)) -> Result<()>,
+) -> Result<bool> {
+    let action = deliver_frame_input_step(vm, elapsed_ms, events, budget, trace, |point| {
+        if let Some(point) = point {
+            warp(point)?;
+        }
+        Ok(HostAction::Continue)
+    })?;
+    Ok(action == HostAction::Continue)
 }
 
 #[cfg(target_os = "linux")]
@@ -508,14 +541,14 @@ impl<'a> PlayerSession<'a> {
         // Drop queued startup requests and apply exact window diffs against pre-Reset state.
         self.requests.borrow_mut().clear();
         let next = self.vm().system();
+        if next.video_aspect_fixed != prev_aspect {
+            window.set_video_aspect_mode(next.video_aspect_fixed)?;
+        }
         if next.window_full != prev_full {
             window.set_fullscreen(next.window_full)?;
         }
         if next.show_cursor != prev_cursor {
             window.set_cursor_visible(next.show_cursor)?;
-        }
-        if next.video_aspect_fixed != prev_aspect {
-            window.set_video_aspect_mode(next.video_aspect_fixed)?;
         }
         Ok(())
     }
@@ -530,13 +563,22 @@ impl<'a> PlayerSession<'a> {
         self.last_elapsed_ms = elapsed_ms;
         let next_guest_ms = self.vm().guest_time_ms().saturating_add(delta_ms);
         let trace = self.trace;
-        // Keep pumping the window even when the guest enters a loop with no waits.
-        if !deliver_frame_input(self.vm_mut(), next_guest_ms, events, 512, trace, |point| {
-            window.warp_pointer(point)
-        })? {
-            return Ok(FrameStatus::Exit);
-        }
-        match handle_host_requests(&self.requests, Some(window), self.trace)? {
+        let requests = Rc::clone(&self.requests);
+        // Keep pumping the window even when the guest enters a loop with no waits, flushing
+        // queued display/window updates after each step so `warp_pointer` always maps against the
+        // latest fullscreen/aspect presentation and post-Reset/Exit events are not delivered.
+        let action =
+            deliver_frame_input_step(self.vm_mut(), next_guest_ms, events, 512, trace, |point| {
+                let action = handle_host_requests(&requests, Some(window), trace)?;
+                if action != HostAction::Continue {
+                    return Ok(action);
+                }
+                if let Some(point) = point {
+                    window.warp_pointer(point)?;
+                }
+                Ok(HostAction::Continue)
+            })?;
+        match action {
             HostAction::Continue => {
                 if self.vm().position().is_none() {
                     Ok(FrameStatus::Exit)
@@ -554,13 +596,23 @@ impl<'a> PlayerSession<'a> {
 }
 
 #[cfg(target_os = "linux")]
+fn window_title_for_vfs(vfs: &Vfs) -> String {
+    nss_emulator::config::SystemConfig::load(vfs)
+        .ok()
+        .map(|cfg| display_bytes(&cfg.window_title).replace('\0', ""))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "NSS emulator".to_string())
+}
+
+#[cfg(target_os = "linux")]
 pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bool) -> Result<()> {
     use nss_emulator::render::{Vulkan, FRAME_CLEAR};
     use nss_emulator::window::GameWindow;
     use std::time::Duration;
 
     let mut gpu = Vulkan::new()?;
-    let mut window = GameWindow::new("NSS emulator")?;
+    let title = window_title_for_vfs(&vfs);
+    let mut window = GameWindow::new(&title)?;
     println!(
         "Vulkan compositor on {}, presenting on {}.",
         gpu.device_name(),
@@ -1347,5 +1399,379 @@ chapter main {
 
         let mut missing_cmd = std::process::Command::new("/nonexistent-nss-open-external-binary");
         assert!(spawn_reaped_child(&mut missing_cmd).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fullscreen_shortcuts_wm_sync_and_window_title_keep_vm_and_window_consistent() -> Result<()> {
+        use nss_emulator::window::InputEvent;
+
+        #[derive(Default)]
+        struct TrackingWindow {
+            fullscreen_calls: Vec<bool>,
+            aspect_calls: Vec<i32>,
+        }
+        impl WindowControl for TrackingWindow {
+            fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
+                self.fullscreen_calls.push(fullscreen);
+                Ok(())
+            }
+            fn set_cursor_visible(&mut self, _visible: bool) -> Result<()> {
+                Ok(())
+            }
+            fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
+                self.aspect_calls.push(mode);
+                Ok(())
+            }
+            fn warp_pointer(&mut self, _point: (i32, i32)) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempdir()?;
+        let save_dir = tempdir()?;
+        fs::create_dir_all(dir.path().join("system"))?;
+        fs::write(
+            dir.path().join("system/system.ini"),
+            nss_emulator::vfs::guest_bytes(
+                "[ウィンドウ]\r\ntitle = Chaos;HEad Title\r\n[スクリプト]\r\nstart = main.nss\r\n",
+            )?,
+        )?;
+        fs::write(
+            dir.path().join("main.nss"),
+            br#"
+chapter main {
+    CreateChoice("toggle");
+    CreateColor("toggle/MouseUsual/hit", 1, 0, 0, 20, 20, WHITE);
+    WaitKey();
+    $woke = 1;
+    select {
+        case toggle: {
+            #SYSTEM_window_full = !#SYSTEM_window_full;
+        }
+    }
+    WaitKey();
+}
+"#,
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        assert_eq!(window_title_for_vfs(&vfs), "Chaos;HEad Title");
+
+        // Missing or empty title falls back to "NSS emulator".
+        let empty_dir = tempdir()?;
+        let empty_vfs = Vfs::mount(empty_dir.path())?;
+        assert_eq!(window_title_for_vfs(&empty_vfs), "NSS emulator");
+
+        let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
+        let mut win = TrackingWindow::default();
+        let mut session = PlayerSession::new(
+            &ctx,
+            Arc::clone(&vfs),
+            save_dir.path().to_path_buf(),
+            false,
+            &mut win,
+        )?;
+        assert_eq!(session.step_frame(0, &[], &mut win)?, FrameStatus::Present);
+        assert_eq!(session.vm().variables.get(b"$woke"), None);
+
+        // ToggleFullscreen (`F` / `Alt+Enter`) enters fullscreen, updates `#SYSTEM_window_full`,
+        // forwards `SetFullscreen(true)`, and does NOT wake `WaitKey()`.
+        assert_eq!(
+            session.step_frame(16, &[InputEvent::ToggleFullscreen], &mut win)?,
+            FrameStatus::Present
+        );
+        assert!(session.vm().system().window_full);
+        assert_eq!(
+            session.vm().variables.get(b"#SYSTEM_window_full"),
+            Some(&Value::Number(1.0))
+        );
+        assert_eq!(win.fullscreen_calls, vec![true]);
+        assert_eq!(session.vm().variables.get(b"$woke"), None);
+
+        // Wake `WaitKey()` with an ordinary key, then click the `mnuFULL`-style choice
+        // (`#SYSTEM_window_full = !#SYSTEM_window_full`): must cleanly toggle back to windowed.
+        assert_eq!(
+            session.step_frame(
+                32,
+                &[
+                    InputEvent::KeyPressed(nss_emulator::window::WindowKey::Other),
+                    InputEvent::PointerPressed(Some((5, 5))),
+                ],
+                &mut win,
+            )?,
+            FrameStatus::Present
+        );
+        assert_eq!(
+            session.vm().variables.get(b"$woke"),
+            Some(&Value::Number(1.0))
+        );
+        assert!(!session.vm().system().window_full);
+        assert_eq!(
+            session.vm().variables.get(b"#SYSTEM_window_full"),
+            Some(&Value::Number(0.0))
+        );
+        assert_eq!(win.fullscreen_calls, vec![true, false]);
+
+        // External WM FullscreenChanged syncs VM & `#SYSTEM_window_full` without echoing
+        // `SetFullscreen` back to the window.
+        assert_eq!(
+            session.step_frame(48, &[InputEvent::FullscreenChanged(true)], &mut win)?,
+            FrameStatus::Present
+        );
+        assert!(session.vm().system().window_full);
+        assert_eq!(
+            session.vm().variables.get(b"#SYSTEM_window_full"),
+            Some(&Value::Number(1.0))
+        );
+        assert_eq!(win.fullscreen_calls, vec![true, false]);
+
+        // Quit in the same frame as ToggleFullscreen exits cleanly without flipping state first.
+        assert_eq!(
+            session.step_frame(
+                64,
+                &[InputEvent::ToggleFullscreen, InputEvent::Quit],
+                &mut win,
+            )?,
+            FrameStatus::Exit
+        );
+        assert!(session.vm().system().window_full);
+        assert_eq!(
+            session.vm().variables.get(b"#SYSTEM_window_full"),
+            Some(&Value::Number(1.0))
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_frame_fullscreen_toggle_updates_window_before_warp_and_stops_on_reset() -> Result<()> {
+        use nss_emulator::window::{InputEvent, WindowKey};
+
+        #[derive(Default)]
+        struct OrderedWindow {
+            ops: Vec<String>,
+        }
+        impl WindowControl for OrderedWindow {
+            fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
+                self.ops.push(format!("fullscreen:{fullscreen}"));
+                Ok(())
+            }
+            fn set_cursor_visible(&mut self, visible: bool) -> Result<()> {
+                self.ops.push(format!("cursor:{visible}"));
+                Ok(())
+            }
+            fn set_video_aspect_mode(&mut self, mode: i32) -> Result<()> {
+                self.ops.push(format!("aspect:{mode}"));
+                Ok(())
+            }
+            fn warp_pointer(&mut self, point: (i32, i32)) -> Result<()> {
+                self.ops.push(format!("warp:{},{}", point.0, point.1));
+                Ok(())
+            }
+        }
+
+        let dir = tempdir()?;
+        let save_dir = tempdir()?;
+        fs::write(
+            dir.path().join("nav_reset.nss"),
+            br#"
+chapter main {
+    if (#done_reset == 1) {
+        WaitKey();
+    }
+    CreateChoice("a");
+    CreateColor("a/MouseUsual/hit", 1, 10, 10, 20, 20, WHITE);
+    CreateChoice("b");
+    CreateColor("b/MouseUsual/hit", 1, 100, 100, 20, 20, WHITE);
+    SetNextFocus("a/MouseUsual/hit", "b/MouseUsual/hit", DOWN);
+    SetNextFocus("b/MouseUsual/hit", "a/MouseUsual/hit", DOWN);
+    select {
+        case a: {
+            #done_reset = 1;
+            $SYSTEM_video_aspect_fixed = 2;
+            Reset();
+        }
+        case b: {
+            #SYSTEM_video_aspect_fixed = 2;
+        }
+    }
+    WaitKey();
+}
+"#,
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"nav_reset.nss", b"main")?;
+        let mut win = OrderedWindow::default();
+        let mut session = PlayerSession::new(
+            &ctx,
+            Arc::clone(&vfs),
+            save_dir.path().to_path_buf(),
+            false,
+            &mut win,
+        )?;
+        assert_eq!(session.step_frame(0, &[], &mut win)?, FrameStatus::Present);
+
+        // 1. Same-frame ToggleFullscreen + Down arrow: `set_fullscreen(true)` must be applied to
+        //    the window BEFORE `warp_pointer` so pointer mapping uses the new fullscreen geometry.
+        assert_eq!(
+            session.step_frame(
+                16,
+                &[
+                    InputEvent::ToggleFullscreen,
+                    InputEvent::KeyPressed(WindowKey::Down),
+                ],
+                &mut win,
+            )?,
+            FrameStatus::Present
+        );
+        assert_eq!(win.ops, vec!["fullscreen:true", "warp:110,110"]);
+        win.ops.clear();
+
+        // 2. Click choice `a` (which sets scenario `$SYSTEM_video_aspect_fixed = 2` and calls
+        //    `Reset()`) with a trailing `ToggleFullscreen` in the SAME frame: the trailing event
+        //    must NOT run on the torn-down VM, fullscreen toggled via `F` persists via `Reset()`'s
+        //    `save_common()`, and scenario-only aspect=2 reverts cleanly to 0.
+        assert_eq!(
+            session.step_frame(
+                32,
+                &[
+                    InputEvent::PointerPressed(Some((20, 20))),
+                    InputEvent::ToggleFullscreen,
+                ],
+                &mut win,
+            )?,
+            FrameStatus::Reset
+        );
+        assert_eq!(win.ops, vec!["aspect:2", "aspect:0"]);
+        assert!(session.vm().system().window_full);
+        assert_eq!(
+            session.vm().variables.get(b"#SYSTEM_window_full"),
+            Some(&Value::Number(1.0))
+        );
+        assert_eq!(session.vm().system().video_aspect_fixed, 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Vulkan 1.1 presentation device"]
+    fn player_session_real_window_fullscreen_startup_and_reset_reconcile() -> Result<()> {
+        use nss_emulator::save::{
+            CommonSnapshot, GuestBytes, SavedValue, SavedVar, SCHEMA_VERSION,
+        };
+        use nss_emulator::window::{GameWindow, InputEvent};
+
+        struct ResetDriverHint;
+        impl Drop for ResetDriverHint {
+            fn drop(&mut self) {
+                unsafe {
+                    sdl3::sys::hints::SDL_ResetHint(sdl3::sys::hints::SDL_HINT_VIDEO_DRIVER);
+                }
+            }
+        }
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("boot.nss"),
+            br#"
+chapter main {
+    if (#did_reset == 0) {
+        WaitKey();
+        #did_reset = 1;
+        $SYSTEM_video_aspect_fixed = 3;
+        Reset();
+    }
+    WaitKey();
+}
+"#,
+        )?;
+        let vfs = Vfs::mount(dir.path())?;
+        let ctx = ScriptContext::load(&vfs, b"boot.nss", b"main")?;
+
+        for aspect_mode in [0, 2] {
+            let _reset_hint = ResetDriverHint;
+            if std::env::var_os("SDL_VIDEODRIVER").is_none()
+                && std::env::var_os("SDL_VIDEO_DRIVER").is_none()
+            {
+                unsafe {
+                    sdl3::sys::hints::SDL_SetHintWithPriority(
+                        sdl3::sys::hints::SDL_HINT_VIDEO_DRIVER,
+                        c"offscreen".as_ptr(),
+                        sdl3::sys::hints::SDL_HINT_OVERRIDE,
+                    );
+                }
+            }
+            let save_dir = tempdir()?;
+            let store = DiskSaveStore::new(save_dir.path().to_path_buf());
+            let seeded = CommonSnapshot {
+                schema_version: SCHEMA_VERSION,
+                common: vec![
+                    SavedVar {
+                        name: GuestBytes(b"#SYSTEM_window_full".to_vec()),
+                        value: SavedValue::Number(1.0),
+                    },
+                    SavedVar {
+                        name: GuestBytes(b"#SYSTEM_video_aspect_fixed".to_vec()),
+                        value: SavedValue::Number(f64::from(aspect_mode)),
+                    },
+                ],
+                read_text: Vec::new(),
+            };
+            store.write_common(&seeded.to_json_bytes()?)?;
+
+            let mut window = GameWindow::new("startup fullscreen test")?;
+            let mut session = PlayerSession::new(
+                &ctx,
+                Arc::clone(&vfs),
+                save_dir.path().to_path_buf(),
+                false,
+                &mut window,
+            )?;
+            assert!(session.vm().system().window_full);
+            assert_eq!(session.vm().system().video_aspect_fixed, aspect_mode);
+
+            // Frame 1: polling the real GameWindow after startup SetFullscreen(true) must NOT
+            // emit a spurious FullscreenChanged event or race with PlayerSession::build.
+            let polled = window.poll_input()?;
+            assert!(
+                !polled
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, InputEvent::FullscreenChanged(_))),
+                "startup fullscreen (aspect={aspect_mode}) emitted spurious FullscreenChanged: {:?}",
+                polled.events
+            );
+            assert_eq!(
+                session.step_frame(16, &polled.events, &mut window)?,
+                FrameStatus::Present
+            );
+            window.present(&vec![0u8; nss_emulator::render::FRAME_BYTES])?;
+
+            // Toggle fullscreen off via shortcut without saving common.json, then trigger Reset():
+            // Reset() persists `#SYSTEM_window_full = 0` and reconciles scenario `$SYSTEM_video_aspect_fixed = 3`
+            // back to the common `aspect_mode` cleanly on the real GameWindow.
+            assert_eq!(
+                session.step_frame(
+                    32,
+                    &[
+                        InputEvent::ToggleFullscreen,
+                        InputEvent::KeyPressed(nss_emulator::window::WindowKey::Other),
+                    ],
+                    &mut window,
+                )?,
+                FrameStatus::Reset
+            );
+            assert!(!session.vm().system().window_full);
+            assert_eq!(session.vm().system().video_aspect_fixed, aspect_mode);
+            let after_reset = window.poll_input()?;
+            assert!(
+                !after_reset
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, InputEvent::FullscreenChanged(_))),
+                "post-Reset poll emitted spurious FullscreenChanged: {:?}",
+                after_reset.events
+            );
+        }
+        Ok(())
     }
 }

@@ -1216,6 +1216,32 @@ impl Vm {
         );
     }
 
+    /// Toggle fullscreen mode (`WM_COMMAND 0x8010` -> `0x458C16` -> `0x4744E0`/`0x4746B0`),
+    /// updating both `SystemState::window_full` and `#SYSTEM_window_full` and emitting
+    /// `HostRequest::SetFullscreen(next)`. Like native `0x4744E0`/`0x4746B0`, this does not
+    /// signal choice/select waits.
+    pub fn toggle_fullscreen(&mut self) {
+        let next = !self.system.window_full;
+        self.system.window_full = next;
+        let _ = self.variables.set(
+            b"#SYSTEM_window_full",
+            Value::Number(if next { 1.0 } else { 0.0 }),
+        );
+        self.host.on_request(HostRequest::SetFullscreen(next));
+    }
+
+    /// Synchronize engine fullscreen state after an external window-manager transition without
+    /// emitting a redundant `HostRequest::SetFullscreen` or disturbing active `select` waits.
+    pub fn sync_fullscreen_state(&mut self, fullscreen: bool) {
+        if self.system.window_full != fullscreen {
+            self.system.window_full = fullscreen;
+            let _ = self.variables.set(
+                b"#SYSTEM_window_full",
+                Value::Number(if fullscreen { 1.0 } else { 0.0 }),
+            );
+        }
+    }
+
     /// Deliver a press to WaitKey calls, active dialogue prompts, or interruptible MoviePlay.
     pub fn key_pressed(&mut self) {
         if self.try_interrupt_foreground_movie() {

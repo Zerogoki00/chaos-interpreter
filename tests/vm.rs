@@ -3705,7 +3705,9 @@ chapter main {
         *reqs.borrow()
     );
 
-    // 2. Restoring a snapshot with NO SYSTEM_* variables resets all three changed window props.
+    // 2. Restoring a snapshot with NO SYSTEM_* variables resets all three changed window props
+    //    (with SetVideoAspectMode emitted before SetFullscreen), and restoring back into fullscreen
+    //    also sets aspect mode before entering fullscreen.
     let empty_ctx = context(b"\nchapter main { $plain = 1; }\n")?;
     let empty_vm = Vm::with_vfs(&empty_ctx, Arc::clone(&vfs));
     let empty_snap = empty_vm.save_snapshot()?;
@@ -3713,9 +3715,19 @@ chapter main {
     assert_eq!(
         *reqs.borrow(),
         vec![
+            HostRequest::SetVideoAspectMode(0),
             HostRequest::SetFullscreen(false),
             HostRequest::SetCursorVisible(true),
-            HostRequest::SetVideoAspectMode(0),
+        ]
+    );
+    reqs.borrow_mut().clear();
+    obs_vm.restore_snapshot(&snap1)?;
+    assert_eq!(
+        *reqs.borrow(),
+        vec![
+            HostRequest::SetVideoAspectMode(2),
+            HostRequest::SetFullscreen(true),
+            HostRequest::SetCursorVisible(false),
         ]
     );
 
@@ -5078,6 +5090,187 @@ chapter main {
             .any(|&(_, tag)| tag == "play"),
         "failed sync_all_audio started playback on sound #1 before sound #2 opened: {:?}",
         &log[new_sync_start..=rollback_remove]
+    );
+    Ok(())
+}
+
+#[test]
+fn toggle_and_sync_fullscreen_update_common_var_and_handle_full_table() -> Result<()> {
+    use nss_emulator::host::{HeadlessHost, Host, HostRequest, WallDateTime};
+    use nss_emulator::sound::AudioBackend;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let dir = tempdir()?;
+    let vfs = Vfs::mount(dir.path())?;
+    let ctx = context(
+        br#"
+chapter main {
+    CreateChoice("ok");
+    CreateColor("ok/MouseUsual/hit", 1, 0, 0, 16, 16, WHITE);
+    WaitKey();
+    select {
+        case ok: { $picked = 1; }
+    }
+    $after_select = 1;
+}
+"#,
+    )?;
+
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    struct RecordHost {
+        inner: HeadlessHost,
+        requests: Rc<RefCell<Vec<HostRequest>>>,
+    }
+    impl Host for RecordHost {
+        fn wall_datetime(&self) -> WallDateTime {
+            self.inner.wall_datetime()
+        }
+        fn unix_time_secs(&self) -> i64 {
+            self.inner.unix_time_secs()
+        }
+        fn milli_time_ms(&self) -> u64 {
+            self.inner.milli_time_ms()
+        }
+        fn set_guest_time_ms(&mut self, ms: u64) {
+            self.inner.set_guest_time_ms(ms);
+        }
+        fn audio(&self) -> &dyn AudioBackend {
+            self.inner.audio()
+        }
+        fn audio_mut(&mut self) -> &mut dyn AudioBackend {
+            self.inner.audio_mut()
+        }
+        fn write_common(&mut self, bytes: &[u8]) -> Result<()> {
+            self.inner.write_common(bytes)
+        }
+        fn read_common(&self) -> Result<Option<Vec<u8>>> {
+            self.inner.read_common()
+        }
+        fn on_request(&mut self, request: HostRequest) {
+            self.requests.borrow_mut().push(request.clone());
+            self.inner.on_request(request);
+        }
+    }
+
+    let mut vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(RecordHost {
+            inner: HeadlessHost::new(),
+            requests: Rc::clone(&requests),
+        }),
+    );
+    while vm.step()?.is_some() {}
+    assert!(!vm.system().window_full);
+
+    // Toggle fullscreen on -> updates SystemState, #SYSTEM_window_full, emits SetFullscreen(true).
+    vm.toggle_fullscreen();
+    assert!(vm.system().window_full);
+    assert_eq!(
+        vm.variables.get(b"#SYSTEM_window_full"),
+        Some(&Value::Number(1.0))
+    );
+    assert_eq!(*requests.borrow(), vec![HostRequest::SetFullscreen(true)]);
+    // Must not wake WaitKey().
+    assert!(vm.step()?.is_none());
+
+    // Advance into `select`: neither `toggle_fullscreen` nor `sync_fullscreen_state` may wake or
+    // dismiss an active `select` choice wait (native `0x4744E0`/`0x4746B0`).
+    vm.key_pressed();
+    while vm.step()?.is_some() {}
+    assert!(vm.waiting_for_choice());
+    vm.toggle_fullscreen();
+    assert!(vm.step()?.is_none());
+    assert!(vm.waiting_for_choice());
+    assert_eq!(vm.variables.get(b"$after_select"), None);
+    vm.toggle_fullscreen();
+    assert!(vm.step()?.is_none());
+    assert!(vm.waiting_for_choice());
+    assert_eq!(vm.variables.get(b"$after_select"), None);
+
+    // sync_fullscreen_state updates both state and variable without emitting SetFullscreen
+    // or waking `select`.
+    vm.sync_fullscreen_state(false);
+    assert!(vm.step()?.is_none());
+    assert!(vm.waiting_for_choice());
+    assert!(!vm.system().window_full);
+    assert_eq!(
+        vm.variables.get(b"#SYSTEM_window_full"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        *requests.borrow(),
+        vec![
+            HostRequest::SetFullscreen(true),
+            HostRequest::SetFullscreen(false),
+            HostRequest::SetFullscreen(true),
+        ]
+    );
+
+    // Redundant sync_fullscreen_state(false) is a no-op.
+    vm.sync_fullscreen_state(false);
+    assert_eq!(
+        *requests.borrow(),
+        vec![
+            HostRequest::SetFullscreen(true),
+            HostRequest::SetFullscreen(false),
+            HostRequest::SetFullscreen(true),
+        ]
+    );
+
+    // Save common and reload into a fresh VM -> fullscreen + aspect state persist across restarts,
+    // emitting SetVideoAspectMode before SetFullscreen so startup never flashes STRETCH.
+    vm.toggle_fullscreen();
+    vm.variables
+        .set(b"#SYSTEM_video_aspect_fixed", Value::Number(2.0))?;
+    vm.save_common()?;
+    let saved_common = vm.host().read_common()?.expect("common saved");
+    let mut fresh_host = HeadlessHost::new();
+    fresh_host.common_data = Some(saved_common);
+    let fresh_requests = Rc::new(RefCell::new(Vec::new()));
+    let mut fresh_vm = Vm::with_host(
+        &ctx,
+        Arc::clone(&vfs),
+        Box::new(RecordHost {
+            inner: fresh_host,
+            requests: Rc::clone(&fresh_requests),
+        }),
+    );
+    assert!(fresh_vm.load_common()?);
+    assert!(fresh_vm.system().window_full);
+    assert_eq!(fresh_vm.system().video_aspect_fixed, 2);
+    assert_eq!(
+        *fresh_requests.borrow(),
+        vec![
+            HostRequest::SetVideoAspectMode(2),
+            HostRequest::SetFullscreen(true),
+        ]
+    );
+
+    // Full common variable table: toggle_fullscreen must still toggle SystemState and emit
+    // HostRequest::SetFullscreen cleanly without panicking (native `0x474695` null-check).
+    let cap_requests = Rc::new(RefCell::new(Vec::new()));
+    let mut cap_vm = Vm::with_host(
+        &ctx,
+        vfs,
+        Box::new(RecordHost {
+            inner: HeadlessHost::new(),
+            requests: Rc::clone(&cap_requests),
+        }),
+    );
+    let remaining = 2048 - cap_vm.variables.common_entries().len();
+    for i in 0..remaining {
+        cap_vm
+            .variables
+            .set(format!("#cap{i}").as_bytes(), Value::Number(0.0))?;
+    }
+    cap_vm.toggle_fullscreen();
+    assert!(cap_vm.system().window_full);
+    assert!(cap_vm.variables.get(b"#SYSTEM_window_full").is_none());
+    assert_eq!(
+        *cap_requests.borrow(),
+        vec![HostRequest::SetFullscreen(true)]
     );
     Ok(())
 }

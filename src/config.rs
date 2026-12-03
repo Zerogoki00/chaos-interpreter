@@ -79,6 +79,8 @@ impl IconSpec {
 pub struct SystemConfig {
     /// True when a `system/System.ini` file was found and parsed from VFS.
     pub loaded_from_ini: bool,
+    // [ウィンドウ]
+    pub window_title: Vec<u8>,
     // [スクリプト]
     pub script_start: Vec<u8>,
     pub script_menu: Vec<u8>,
@@ -122,6 +124,7 @@ impl Default for SystemConfig {
     fn default() -> Self {
         Self {
             loaded_from_ini: false,
+            window_title: Vec::new(),
             script_start: b"nss/boot.nss".to_vec(),
             script_menu: Vec::new(),
             script_save: Vec::new(),
@@ -172,6 +175,7 @@ impl SystemConfig {
             ..Self::default()
         };
 
+        let sec_window = guest_bytes("ウィンドウ").unwrap().into_owned();
         let sec_script = guest_bytes("スクリプト").unwrap().into_owned();
         let sec_font = guest_bytes("フォント").unwrap().into_owned();
         let sec_text = guest_bytes("テキスト").unwrap().into_owned();
@@ -201,7 +205,11 @@ impl SystemConfig {
             let key = line[..eq].trim_ascii();
             let val = trim_ini_value(&line[eq + 1..]);
 
-            if section == sec_script {
+            if section == sec_window {
+                if key.eq_ignore_ascii_case(b"title") {
+                    cfg.window_title = val.to_vec();
+                }
+            } else if section == sec_script {
                 if key.eq_ignore_ascii_case(b"start") && !val.is_empty() {
                     cfg.script_start = val.to_vec();
                 } else if key.eq_ignore_ascii_case(b"menu") {
@@ -397,6 +405,8 @@ mod tests {
     fn parses_all_sections_and_icon_specs() -> Result<()> {
         let ini = guest_bytes(
             "; comment\r\n\
+             [ウィンドウ]\r\n\
+             title = Chaos;HEad Test\r\n\
              [スクリプト]\r\n\
              start = nss/boot.nss\r\n\
              menu = nss/sys_menu.nss\r\n\
@@ -425,6 +435,7 @@ mod tests {
         )?;
         let cfg = SystemConfig::parse(&ini);
         assert!(cfg.loaded_from_ini);
+        assert_eq!(cfg.window_title, b"Chaos;HEad Test");
         assert_eq!(cfg.script_start, b"nss/boot.nss");
         assert_eq!(cfg.script_menu, b"nss/sys_menu.nss");
         assert_eq!(cfg.font_face, DEFAULT_FONT_FACE);

@@ -460,6 +460,13 @@ impl Vm {
             (rank, name.clone())
         });
         self.apply_system_hooks_inner(&system_writes, false);
+        // Apply aspect mode before fullscreen so entering fullscreen from `common.json` or
+        // `Snapshot::restore` never briefly presents with the prior aspect/stretch mode.
+        if self.system.video_aspect_fixed != prev_video_aspect {
+            self.host.on_request(HostRequest::SetVideoAspectMode(
+                self.system.video_aspect_fixed,
+            ));
+        }
         if self.system.window_full != prev_window_full {
             self.host
                 .on_request(HostRequest::SetFullscreen(self.system.window_full));
@@ -467,11 +474,6 @@ impl Vm {
         if self.system.show_cursor != prev_show_cursor {
             self.host
                 .on_request(HostRequest::SetCursorVisible(self.system.show_cursor));
-        }
-        if self.system.video_aspect_fixed != prev_video_aspect {
-            self.host.on_request(HostRequest::SetVideoAspectMode(
-                self.system.video_aspect_fixed,
-            ));
         }
         let audio = self.host.audio_mut();
         audio.set_category_gain(
