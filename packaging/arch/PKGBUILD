@@ -8,9 +8,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Native Linux Vulkan/SDL3 interpreter for NitroplusSystem2 (NSS) visual novels'
 arch=('x86_64')
-# Set to the project's SPDX license identifier (and install LICENSE under
-# /usr/share/licenses/${pkgname}/ if non-common) when an upstream license is published.
-license=('LicenseRef-custom')
+license=('MIT')
 depends=(
   'ffmpeg'
   'freetype2'
@@ -64,8 +62,8 @@ prepare() {
   cp -a -- \
     "${srcroot}/Cargo.toml" \
     "${srcroot}/Cargo.lock" \
+    "${srcroot}/LICENSE" \
     "${srcroot}/README.md" \
-    "${srcroot}/SCRIPT_COMMANDS.md" \
     "${srcroot}/src" \
     "${srcroot}/shaders" \
     "${srcroot}/fixtures" \
@@ -108,8 +106,8 @@ package() {
     "${pkgdir}/usr/bin/chaos-interpreter"
   install -Dm644 "packaging/chaos-interpreter.desktop" \
     "${pkgdir}/usr/share/applications/chaos-interpreter.desktop"
+  install -Dm644 "LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 "README.md" \
     "${pkgdir}/usr/share/doc/${pkgname}/README.md"
-  install -Dm644 "SCRIPT_COMMANDS.md" \
-    "${pkgdir}/usr/share/doc/${pkgname}/SCRIPT_COMMANDS.md"
 }

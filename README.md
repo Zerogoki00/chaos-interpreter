@@ -116,4 +116,4 @@ chaos-interpreter verify-pixels
 chaos-interpreter --game-dir "/path/to/ChäoS; HEAd" verify-index
 ```
 
-See [SCRIPT_COMMANDS.md](SCRIPT_COMMANDS.md) for NSS command coverage and [AGENTS.md](AGENTS.md) for architecture notes.
+See [AGENTS.md](AGENTS.md) for architecture notes.
