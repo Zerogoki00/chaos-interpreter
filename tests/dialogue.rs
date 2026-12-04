@@ -1,12 +1,12 @@
 use anyhow::{bail, Result};
+use chaos_interpreter::render::{compose_cpu, FRAME_BYTES, FRAME_CLEAR, FRAME_WIDTH};
+use chaos_interpreter::save::Snapshot;
+use chaos_interpreter::script::vm::{Value, Vm};
+use chaos_interpreter::script::ScriptContext;
+use chaos_interpreter::sound::Playback;
+use chaos_interpreter::vfs::Vfs;
+use chaos_interpreter::{HeadlessHost, Host};
 use encoding_rs::SHIFT_JIS;
-use nss_emulator::render::{compose_cpu, FRAME_BYTES, FRAME_CLEAR, FRAME_WIDTH};
-use nss_emulator::save::Snapshot;
-use nss_emulator::script::vm::{Value, Vm};
-use nss_emulator::script::ScriptContext;
-use nss_emulator::sound::Playback;
-use nss_emulator::vfs::Vfs;
-use nss_emulator::{HeadlessHost, Host};
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
@@ -294,7 +294,7 @@ fn pre_dispatch_markup_tags_window_clipping_and_kinsoku() -> Result<()> {
 
     // Direct kinsoku verification (`bad_start` hangs punctuation; `bad_end` pulls `「` to next line).
     let cfg_vfs = Vfs::mount(root.path())?;
-    let cfg = nss_emulator::config::SystemConfig::load(&cfg_vfs)?;
+    let cfg = chaos_interpreter::config::SystemConfig::load(&cfg_vfs)?;
     assert!(cfg.bad_start.contains(&0x8142)); // 。
     assert!(cfg.bad_end.contains(&0x8175)); // 「
                                             // Narrow box `CreateText`: put `AAAA「B` into a box where `「` lands at the end of line 1
@@ -1485,7 +1485,7 @@ fn system_lock_hooks_wait_skip_edge_orphan_inline_cleanup_and_edge_inputs() -> R
 
     // 1. Verify CP932-boundary-aware `SystemConfig::is_voice_enabled` (`_mbsstr`):
     //    `0x81 0x41 0x82 0x42` must NOT falsely match `[0x41, 0x82]` across a lead/trail boundary!
-    let cfg = nss_emulator::config::SystemConfig {
+    let cfg = chaos_interpreter::config::SystemConfig {
         voice_all_name: vec![0x81, 0x41, 0x82, 0x42],
         ..Default::default()
     };
@@ -1780,7 +1780,7 @@ fn snapshots_preserve_mid_line_backlog_centered_auto_text_inline_worker_and_box_
 #[test]
 #[ignore = "requires a Vulkan 1.1 device"]
 fn vulkan_text_dirty_reveal_and_window_clip_matches_cpu() -> Result<()> {
-    use nss_emulator::render::Vulkan;
+    use chaos_interpreter::render::Vulkan;
 
     let root = tempdir()?;
     write_system_ini(root.path())?;
@@ -2188,7 +2188,7 @@ fn installed_create_text_vertical_alignment_in_tips_save_and_ch01_002() -> Resul
         let date = scene.text(b"savenum_1/MouseOver/date").unwrap();
         let tm = scene.text(b"savenum_1/MouseOver/tm").unwrap();
         let cmt = scene.text(b"savenum_1/MouseOver/cmt").unwrap();
-        let first_y = |t: &nss_emulator::scene::Text| {
+        let first_y = |t: &chaos_interpreter::scene::Text| {
             t.y + t.slots.iter().find(|s| s.glyph.is_some()).unwrap().y
         };
         assert_eq!(

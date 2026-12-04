@@ -1,14 +1,16 @@
 use anyhow::{bail, Context, Result};
-use nss_emulator::backlog::MAX_BACKLOG_CODE_UNITS;
-use nss_emulator::host::HeadlessHost;
-use nss_emulator::movie::{MovieAudioDecoder, MovieDecoder};
-use nss_emulator::render::{compose_cpu, Surface, Vulkan, FRAME_BYTES, FRAME_CLEAR};
-use nss_emulator::save::Snapshot;
-use nss_emulator::scene::{Scene, SceneScope, ScrollbarStep};
-use nss_emulator::script::vm::{Action, Value, Vm, VmMemoryStats};
-use nss_emulator::script::{FrameId, ScriptContext};
-use nss_emulator::sound::{AudioBackend, Category, Playback, SoftwareAudio, SoundId, SoundSource};
-use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
+use chaos_interpreter::backlog::MAX_BACKLOG_CODE_UNITS;
+use chaos_interpreter::host::HeadlessHost;
+use chaos_interpreter::movie::{MovieAudioDecoder, MovieDecoder};
+use chaos_interpreter::render::{compose_cpu, Surface, Vulkan, FRAME_BYTES, FRAME_CLEAR};
+use chaos_interpreter::save::Snapshot;
+use chaos_interpreter::scene::{Scene, SceneScope, ScrollbarStep};
+use chaos_interpreter::script::vm::{Action, Value, Vm, VmMemoryStats};
+use chaos_interpreter::script::{FrameId, ScriptContext};
+use chaos_interpreter::sound::{
+    AudioBackend, Category, Playback, SoftwareAudio, SoundId, SoundSource,
+};
+use chaos_interpreter::vfs::{display_bytes, guest_bytes, Vfs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1766,7 +1768,11 @@ fn installed_trial_demo_scripts() -> Result<()> {
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "nss" || name == "nss_emulator" || name == ".wineprefix" {
+        if name == "nss"
+            || name == "nss_emulator"
+            || name == "chaos-interpreter"
+            || name == ".wineprefix"
+        {
             continue;
         }
         #[cfg(unix)]

@@ -1,6 +1,6 @@
 use anyhow::Result;
-use nss_emulator::movie::MovieDecoder;
-use nss_emulator::render::{
+use chaos_interpreter::movie::MovieDecoder;
+use chaos_interpreter::render::{
     compose_cpu, BlendMode, Layer, Mask, Rect, SpritePixel, Surface, SurfaceId, SurfaceKey,
     Transition, Vulkan, FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH,
 };
@@ -905,8 +905,8 @@ fn cube_spec<'a>(
     pos: [i32; 3],
     rot_deg: [f64; 3],
     fov_deg: u32,
-) -> nss_emulator::render::CubeSpec<'a> {
-    use nss_emulator::render::{CubeFace, CubeSpec};
+) -> chaos_interpreter::render::CubeSpec<'a> {
+    use chaos_interpreter::render::{CubeFace, CubeSpec};
     let stride = size as usize * 4;
     CubeSpec {
         faces: std::array::from_fn(|i| CubeFace {
@@ -924,7 +924,7 @@ fn cube_spec<'a>(
 
 #[test]
 fn cpu_cube_renders_all_six_faces_watertight_with_expected_orientations() -> Result<()> {
-    use nss_emulator::render::render_cube_cpu;
+    use chaos_interpreter::render::render_cube_cpu;
 
     let size = 128usize;
     let faces = make_labeled_cube_faces(size);
@@ -1002,7 +1002,7 @@ fn cpu_cube_renders_all_six_faces_watertight_with_expected_orientations() -> Res
 
 #[test]
 fn cpu_quad_spans_lens_map_and_bilinear_smoothing_edge_cases() -> Result<()> {
-    use nss_emulator::render::{
+    use chaos_interpreter::render::{
         apply_wave_offsets, build_quad_spans, build_triangle_spans, CameraParams, LensMap,
         QuadCornersMode, QuadTransform, SpanSource,
     };
@@ -1229,7 +1229,7 @@ fn vulkan_and_cpu_render_3d_cubes_with_all_orientations_fov_movecube_and_effects
 #[ignore = "requires a Vulkan 1.1 compute device"]
 fn vulkan_matches_cpu_for_smoothing_subrect_spans_rotate_camera_wave_split_and_lens() -> Result<()>
 {
-    use nss_emulator::render::{
+    use chaos_interpreter::render::{
         apply_wave_offsets, build_quad_spans, build_triangle_spans, CameraParams, LensMap,
         QuadCornersMode, QuadTransform, SpanSource,
     };
@@ -1465,7 +1465,7 @@ fn vulkan_matches_cpu_for_smoothing_subrect_spans_rotate_camera_wave_split_and_l
 #[test]
 #[ignore = "requires a Vulkan 1.1 compute device"]
 fn vulkan_cube_pass_eviction_stress_and_compute_only_fallback() -> Result<()> {
-    use nss_emulator::render::{CubeFace, CubeSpec};
+    use chaos_interpreter::render::{CubeFace, CubeSpec};
 
     let mut gpu = Vulkan::new()?;
     let size = 32u32;
@@ -1563,7 +1563,7 @@ fn vulkan_cube_pass_eviction_stress_and_compute_only_fallback() -> Result<()> {
 
 #[test]
 fn offscreen_and_clipped_spans_do_not_wrap_or_panic() -> Result<()> {
-    use nss_emulator::render::{ScanSpan, SpanSource};
+    use chaos_interpreter::render::{ScanSpan, SpanSource};
 
     let bgra = vec![
         // 4x2 solid opaque red pixels (BGRA: 0, 0, 255, 255 -> 0xffff0000)
@@ -1633,7 +1633,7 @@ fn offscreen_and_clipped_spans_do_not_wrap_or_panic() -> Result<()> {
 #[test]
 #[ignore = "requires a Vulkan 1.1 compute device"]
 fn vulkan_clear_caches_releases_surfaces_and_cube_faces() -> Result<()> {
-    use nss_emulator::render::{CubeFace, CubeSpec};
+    use chaos_interpreter::render::{CubeFace, CubeSpec};
     let mut gpu = Vulkan::new()?;
     let px = vec![0x7fu8; 256 * 256 * 4];
     let face = |id: SurfaceId| CubeFace {

@@ -1,8 +1,8 @@
 use anyhow::Result;
-use nss_emulator::scene::TextureSource;
-use nss_emulator::script::{vm::Vm, ScriptContext};
-use nss_emulator::sound::Category;
-use nss_emulator::vfs::{guest_bytes, Asset, Vfs};
+use chaos_interpreter::scene::TextureSource;
+use chaos_interpreter::script::{vm::Vm, ScriptContext};
+use chaos_interpreter::sound::Category;
+use chaos_interpreter::vfs::{guest_bytes, Asset, Vfs};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::tempdir;
@@ -276,9 +276,9 @@ fn reject_truncated_member_at_mount() -> Result<()> {
 
 #[test]
 fn asset_and_stream_are_send_sync_static_across_threads() -> Result<()> {
-    use nss_emulator::scene::Sound;
-    use nss_emulator::sound::SoundSource;
-    use nss_emulator::vfs::{AssetStream, PackedAsset};
+    use chaos_interpreter::scene::Sound;
+    use chaos_interpreter::sound::SoundSource;
+    use chaos_interpreter::vfs::{AssetStream, PackedAsset};
 
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<Vfs>();

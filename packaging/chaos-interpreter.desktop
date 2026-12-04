@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Chaos Interpreter
+GenericName=Visual Novel Engine
+Comment=Native Linux Vulkan/SDL3 interpreter for NitroplusSystem2 (NSS) visual novels
+TryExec=chaos-interpreter
+Exec=chaos-interpreter play %f
+Terminal=false
+Categories=Game;Emulator;
+Keywords=NSS;Nitroplus;Visual Novel;Interpreter;Chaos;
+StartupNotify=false

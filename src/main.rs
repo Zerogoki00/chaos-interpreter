@@ -2,11 +2,11 @@ mod pixels;
 mod player;
 
 use anyhow::{bail, ensure, Context, Result};
+use chaos_interpreter::host::DiskSaveStore;
+use chaos_interpreter::render::Vulkan;
+use chaos_interpreter::script::{verify, ScriptContext};
+use chaos_interpreter::vfs::{display_bytes, guest_bytes, Vfs};
 use clap::{Parser, Subcommand};
-use nss_emulator::host::DiskSaveStore;
-use nss_emulator::render::Vulkan;
-use nss_emulator::script::{verify, ScriptContext};
-use nss_emulator::vfs::{display_bytes, guest_bytes, Vfs};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
@@ -525,13 +525,13 @@ mod tests {
 
     #[test]
     fn cli_preserves_all_subcommands_flags_and_ergonomic_defaults() {
-        let parsed = Cli::try_parse_from(["nss-emulator", "--game-dir", "/games/ch", "boot"])
+        let parsed = Cli::try_parse_from(["chaos-interpreter", "--game-dir", "/games/ch", "boot"])
             .expect("boot parses");
         assert_eq!(parsed.game_dir, Some(PathBuf::from("/games/ch")));
         assert!(matches!(parsed.command, Some(Command::Boot)));
 
         let parsed = Cli::try_parse_from([
-            "nss-emulator",
+            "chaos-interpreter",
             "run",
             "--game-dir",
             "..",
@@ -549,19 +549,21 @@ mod tests {
             })
         ));
 
-        let parsed = Cli::try_parse_from(["nss-emulator", "verify-index"]).expect("verify-index");
+        let parsed =
+            Cli::try_parse_from(["chaos-interpreter", "verify-index"]).expect("verify-index");
         assert_eq!(parsed.game_dir, None);
         assert!(matches!(parsed.command, Some(Command::VerifyIndex)));
 
-        let parsed = Cli::try_parse_from(["nss-emulator", "verify-pixels", "--cpu-only"])
+        let parsed = Cli::try_parse_from(["chaos-interpreter", "verify-pixels", "--cpu-only"])
             .expect("verify-pixels");
         assert!(matches!(
             parsed.command,
             Some(Command::VerifyPixels { cpu_only: true })
         ));
 
-        let parsed = Cli::try_parse_from(["nss-emulator", "--game-dir", "..", "asset", "cg/a.png"])
-            .expect("asset");
+        let parsed =
+            Cli::try_parse_from(["chaos-interpreter", "--game-dir", "..", "asset", "cg/a.png"])
+                .expect("asset");
         assert_eq!(parsed.game_dir, Some(PathBuf::from("..")));
         assert!(matches!(
             parsed.command,
@@ -571,7 +573,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let parsed = Cli::try_parse_from([
-                "nss-emulator",
+                "chaos-interpreter",
                 "play",
                 "--trace",
                 "--save-dir",
@@ -587,7 +589,7 @@ mod tests {
                 }) if p == Path::new("/tmp/saves")
             ));
 
-            let parsed = Cli::try_parse_from(["nss-emulator", "play", "/games/ChäoS; HEAd"])
+            let parsed = Cli::try_parse_from(["chaos-interpreter", "play", "/games/ChäoS; HEAd"])
                 .expect("play positional dir");
             assert!(matches!(
                 parsed.command,
@@ -600,16 +602,21 @@ mod tests {
 
             // Passing both --game-dir and positional GAME_DIR is rejected cleanly.
             assert!(Cli::try_parse_from([
-                "nss-emulator",
+                "chaos-interpreter",
                 "play",
                 "--game-dir",
                 "/games/a",
                 "/games/b",
             ])
             .is_err());
-            let parsed =
-                Cli::try_parse_from(["nss-emulator", "--game-dir", "/games/a", "play", "/games/b"])
-                    .expect("global --game-dir before subcommand parses");
+            let parsed = Cli::try_parse_from([
+                "chaos-interpreter",
+                "--game-dir",
+                "/games/a",
+                "play",
+                "/games/b",
+            ])
+            .expect("global --game-dir before subcommand parses");
             let Command::Play { dir, .. } = parsed.command.expect("play subcommand") else {
                 unreachable!();
             };
@@ -625,11 +632,11 @@ mod tests {
             assert!(format!("{conflict:#}").contains("cannot specify both --game-dir"));
 
             // No subcommand defaults to interactive play on Linux.
-            let parsed = Cli::try_parse_from(["nss-emulator"]).expect("no subcommand");
+            let parsed = Cli::try_parse_from(["chaos-interpreter"]).expect("no subcommand");
             assert_eq!(parsed.game_dir, None);
             assert!(parsed.command.is_none());
 
-            let parsed = Cli::try_parse_from(["nss-emulator", "--game-dir", "/games/ch"])
+            let parsed = Cli::try_parse_from(["chaos-interpreter", "--game-dir", "/games/ch"])
                 .expect("game-dir with no subcommand");
             assert_eq!(parsed.game_dir, Some(PathBuf::from("/games/ch")));
             assert!(parsed.command.is_none());
@@ -731,18 +738,18 @@ mod tests {
 
         // 7. invoked_exe_dir parses path-bearing argv[0] and ignores bare PATH command names.
         assert_eq!(
-            invoked_exe_dir(Some(OsStr::new("nss-emulator")), Some(&empty_dir)),
+            invoked_exe_dir(Some(OsStr::new("chaos-interpreter")), Some(&empty_dir)),
             None
         );
         assert_eq!(
-            invoked_exe_dir(Some(OsStr::new("./nss-emulator")), Some(&empty_dir)),
+            invoked_exe_dir(Some(OsStr::new("./chaos-interpreter")), Some(&empty_dir)),
             Some(empty_dir.clone())
         );
         assert_eq!(
-            invoked_exe_dir(Some(OsStr::new("sub/nss-emulator")), Some(&empty_dir)),
+            invoked_exe_dir(Some(OsStr::new("sub/chaos-interpreter")), Some(&empty_dir)),
             Some(empty_dir.join("sub"))
         );
-        let abs_link = invoked_dir.join("nss-emulator");
+        let abs_link = invoked_dir.join("chaos-interpreter");
         assert_eq!(
             invoked_exe_dir(Some(abs_link.as_os_str()), Some(&empty_dir)),
             Some(invoked_dir.clone())

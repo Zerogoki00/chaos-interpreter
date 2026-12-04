@@ -11,7 +11,7 @@ usage() {
   cat <<'EOF'
 Usage: build.sh [OPTIONS]
 
-Verify Linux build prerequisites and build the release nss-emulator executable.
+Verify Linux build prerequisites and build the release chaos-interpreter executable.
 
 Options:
   --check-deps       Verify build prerequisites and exit
@@ -240,12 +240,12 @@ fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
-  BIN_PATH="${TARGET_DIR%/}/${CARGO_BUILD_TARGET}/release/nss-emulator"
+  BIN_PATH="${TARGET_DIR%/}/${CARGO_BUILD_TARGET}/release/chaos-interpreter"
 else
-  BIN_PATH="${TARGET_DIR%/}/release/nss-emulator"
+  BIN_PATH="${TARGET_DIR%/}/release/chaos-interpreter"
 fi
 
-printf 'Building nss-emulator (--release --locked)...\n'
+printf 'Building chaos-interpreter (--release --locked)...\n'
 cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
 
 if [[ ! -x "${BIN_PATH}" ]]; then
@@ -256,7 +256,7 @@ FINAL_BIN="${BIN_PATH}"
 if [[ -n "${OUT_PATH}" ]]; then
   if [[ -d "${OUT_PATH}" || "${OUT_PATH}" == */ ]]; then
     mkdir -p -- "${OUT_PATH}"
-    FINAL_BIN="${OUT_PATH%/}/nss-emulator"
+    FINAL_BIN="${OUT_PATH%/}/chaos-interpreter"
   else
     FINAL_BIN="${OUT_PATH}"
   fi
@@ -264,7 +264,7 @@ if [[ -n "${OUT_PATH}" ]]; then
 fi
 
 cat <<EOF
-Built nss-emulator:
+Built chaos-interpreter:
   Binary: ${FINAL_BIN}
 
 Launch an existing game installation:

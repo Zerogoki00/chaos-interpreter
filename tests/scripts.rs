@@ -1,6 +1,6 @@
 use anyhow::Result;
-use nss_emulator::script::{index_file, Kind, ScriptContext};
-use nss_emulator::vfs::Vfs;
+use chaos_interpreter::script::{index_file, Kind, ScriptContext};
+use chaos_interpreter::vfs::Vfs;
 use std::fs;
 use tempfile::tempdir;
 

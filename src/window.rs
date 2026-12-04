@@ -1038,19 +1038,19 @@ mod tests {
                 sdl3::sys::hints::SDL_HINT_OVERRIDE,
             );
         }
-        GameWindow::new("NSS emulator window test")
+        GameWindow::new("Chaos Interpreter window test")
     }
 
     fn open_test_window() -> Result<GameWindow> {
         if env_nonempty("SDL_VIDEODRIVER") || env_nonempty("SDL_VIDEO_DRIVER") {
-            return GameWindow::new("NSS emulator window test");
+            return GameWindow::new("Chaos Interpreter window test");
         }
         // Prefer offscreen so headless runs and desktop test suites do not flash a window,
         // falling back to the platform display if offscreen lacks Vulkan surface support.
         match open_with_driver(c"offscreen") {
             Ok(window) => Ok(window),
             Err(err) if env_nonempty("DISPLAY") || env_nonempty("WAYLAND_DISPLAY") => {
-                GameWindow::new("NSS emulator window test")
+                GameWindow::new("Chaos Interpreter window test")
                     .with_context(|| format!("offscreen also failed: {err:#}"))
             }
             Err(err) => Err(err),

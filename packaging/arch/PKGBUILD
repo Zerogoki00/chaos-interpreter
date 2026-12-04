@@ -1,12 +1,12 @@
-# Maintainer: NSS Emulator Contributors
+# Maintainer: Chaos Interpreter Contributors
 # Build from this directory without polluting the git checkout:
-#   BUILDDIR=/tmp/nss-build PKGDEST=/tmp/nss-pkg makepkg -f
-# Or from a copied PKGBUILD by pointing NSS_EMULATOR_SRCDIR at the nss_emulator root.
+#   BUILDDIR=/tmp/chaos-build PKGDEST=/tmp/chaos-pkg makepkg -f
+# Or from a copied PKGBUILD by pointing CHAOS_INTERPRETER_SRCDIR at the source root.
 
-pkgname=nss-emulator
+pkgname=chaos-interpreter
 pkgver=0.1.0
 pkgrel=1
-pkgdesc='Native Linux Vulkan/SDL3 player for NitroplusSystem2 (NSS) visual novels'
+pkgdesc='Native Linux Vulkan/SDL3 interpreter for NitroplusSystem2 (NSS) visual novels'
 arch=('x86_64')
 # Set to the project's SPDX license identifier (and install LICENSE under
 # /usr/share/licenses/${pkgname}/ if non-common) when an upstream license is published.
@@ -35,18 +35,18 @@ sha256sums=()
 
 _resolve_srcroot() {
   local srcroot
-  if [[ -n "${NSS_EMULATOR_SRCDIR:-}" ]]; then
-    if [[ "${NSS_EMULATOR_SRCDIR}" == /* ]]; then
-      srcroot="${NSS_EMULATOR_SRCDIR}"
+  if [[ -n "${CHAOS_INTERPRETER_SRCDIR:-}" ]]; then
+    if [[ "${CHAOS_INTERPRETER_SRCDIR}" == /* ]]; then
+      srcroot="${CHAOS_INTERPRETER_SRCDIR}"
     else
       # makepkg runs prepare() in ${srcdir}, so anchor relative overrides to ${startdir}.
-      srcroot="${startdir}/${NSS_EMULATOR_SRCDIR}"
+      srcroot="${startdir}/${CHAOS_INTERPRETER_SRCDIR}"
     fi
   else
     srcroot="${startdir}/../.."
   fi
   if [[ ! -f "${srcroot}/Cargo.toml" || ! -f "${srcroot}/Cargo.lock" ]]; then
-    echo "error: could not locate nss_emulator source root at '${srcroot}' (set NSS_EMULATOR_SRCDIR)" >&2
+    echo "error: could not locate chaos-interpreter source root at '${srcroot}' (set CHAOS_INTERPRETER_SRCDIR)" >&2
     return 1
   fi
   printf '%s\n' "${srcroot}"
@@ -72,8 +72,8 @@ prepare() {
     "${srcroot}/tests" \
     "${srcdir}/${pkgname}/"
   install -Dm644 \
-    "${srcroot}/packaging/nss-emulator.desktop" \
-    "${srcdir}/${pkgname}/packaging/nss-emulator.desktop"
+    "${srcroot}/packaging/chaos-interpreter.desktop" \
+    "${srcdir}/${pkgname}/packaging/chaos-interpreter.desktop"
 
   cd "${srcdir}/${pkgname}"
   unset CARGO_BUILD_TARGET
@@ -96,18 +96,18 @@ check() {
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   export CARGO_TARGET_DIR="${srcdir}/target"
   cargo test --frozen --release
-  "${CARGO_TARGET_DIR}/release/nss-emulator" verify-pixels --cpu-only
+  "${CARGO_TARGET_DIR}/release/chaos-interpreter" verify-pixels --cpu-only
   if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "packaging/nss-emulator.desktop"
+    desktop-file-validate "packaging/chaos-interpreter.desktop"
   fi
 }
 
 package() {
   cd "${srcdir}/${pkgname}"
-  install -Dm755 "${srcdir}/target/release/nss-emulator" \
-    "${pkgdir}/usr/bin/nss-emulator"
-  install -Dm644 "packaging/nss-emulator.desktop" \
-    "${pkgdir}/usr/share/applications/nss-emulator.desktop"
+  install -Dm755 "${srcdir}/target/release/chaos-interpreter" \
+    "${pkgdir}/usr/bin/chaos-interpreter"
+  install -Dm644 "packaging/chaos-interpreter.desktop" \
+    "${pkgdir}/usr/share/applications/chaos-interpreter.desktop"
   install -Dm644 "README.md" \
     "${pkgdir}/usr/share/doc/${pkgname}/README.md"
   install -Dm644 "SCRIPT_COMMANDS.md" \

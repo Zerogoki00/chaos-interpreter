@@ -1,7 +1,7 @@
 use anyhow::Result;
-use nss_emulator::script::vm::{Action, Value, Vm};
-use nss_emulator::script::ScriptContext;
-use nss_emulator::vfs::Vfs;
+use chaos_interpreter::script::vm::{Action, Value, Vm};
+use chaos_interpreter::script::ScriptContext;
+use chaos_interpreter::vfs::Vfs;
 use std::fs;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -502,7 +502,7 @@ chapter main {
     run_to_end(&mut vm)?;
     let sound = vm.sounds().unwrap().get(b"a").unwrap();
     assert!(sound.locked);
-    assert_eq!(sound.playback, nss_emulator::sound::Playback::Playing);
+    assert_eq!(sound.playback, chaos_interpreter::sound::Playback::Playing);
     assert_eq!(vm.variables.get(b"$later"), Some(&Value::Number(1.0)));
     Ok(())
 }
@@ -1518,7 +1518,7 @@ chapter main {
 
 #[test]
 fn screen_textures_capture_each_statement_before_replacing_its_destination() -> Result<()> {
-    use nss_emulator::scene::TextureSource;
+    use chaos_interpreter::scene::TextureSource;
 
     let ctx = context(
         br#"
@@ -1816,7 +1816,7 @@ function Noop() {
 
 #[test]
 fn scene_and_process_image_sources_resolve_prefixed_named_images_and_vfs_files() -> Result<()> {
-    use nss_emulator::scene::TextureSource;
+    use chaos_interpreter::scene::TextureSource;
 
     let ctx = context(
         br#"
@@ -1997,7 +1997,7 @@ chapter main {
 
 #[test]
 fn vm_and_scene_are_static_and_outlive_script_context_and_vfs_handles() -> Result<()> {
-    use nss_emulator::scene::{Scene, Texture, TextureArgs, TextureSource};
+    use chaos_interpreter::scene::{Scene, Texture, TextureArgs, TextureSource};
     use std::path::Path;
 
     fn assert_static<T: 'static>() {}
@@ -2104,8 +2104,8 @@ chapter main {
 
 #[test]
 fn vm_with_host_wires_audio_clock_and_eval_context_intrinsics() -> Result<()> {
-    use nss_emulator::host::{DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime};
-    use nss_emulator::sound::{AudioBackend, Category, Playback, SoundId, SoundSource};
+    use chaos_interpreter::host::{DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime};
+    use chaos_interpreter::sound::{AudioBackend, Category, Playback, SoundId, SoundSource};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -2316,7 +2316,7 @@ chapter main {
     let bgm_id = vm
         .scene()
         .unwrap()
-        .sound_id(nss_emulator::scene::SceneScope::ROOT, b"bgm")
+        .sound_id(chaos_interpreter::scene::SceneScope::ROOT, b"bgm")
         .unwrap();
     amplitudes.borrow_mut().insert(bgm_id, 4321);
 
@@ -2327,12 +2327,18 @@ chapter main {
     let hover_se_id = vm
         .scene()
         .unwrap()
-        .sound_id(nss_emulator::scene::SceneScope::ROOT, b"btn/MouseOver/se")
+        .sound_id(
+            chaos_interpreter::scene::SceneScope::ROOT,
+            b"btn/MouseOver/se",
+        )
         .unwrap();
     let click_se_id = vm
         .scene()
         .unwrap()
-        .sound_id(nss_emulator::scene::SceneScope::ROOT, b"btn/MouseClick/se")
+        .sound_id(
+            chaos_interpreter::scene::SceneScope::ROOT,
+            b"btn/MouseClick/se",
+        )
         .unwrap();
     // Pointer hover and confirm route choice sound playback through `self.host.audio_mut()`.
     vm.pointer(Some((5, 5)));
@@ -2424,8 +2430,8 @@ chapter main {
 
 #[test]
 fn transactional_system_hooks_dispatch_audio_and_host_requests_only_on_commit() -> Result<()> {
-    use nss_emulator::host::{DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime};
-    use nss_emulator::sound::{AudioBackend, Category};
+    use chaos_interpreter::host::{DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime};
+    use chaos_interpreter::sound::{AudioBackend, Category};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -2651,7 +2657,9 @@ chapter main {
 
 #[test]
 fn command_table_public_api_covers_all_81_commands_and_modes() {
-    use nss_emulator::script::vm::{lookup_command, ArgMode, CommandId, CommandStatus, COMMANDS};
+    use chaos_interpreter::script::vm::{
+        lookup_command, ArgMode, CommandId, CommandStatus, COMMANDS,
+    };
 
     assert_eq!(COMMANDS.len(), 81);
     let dt = lookup_command(b"DateTime").unwrap();
@@ -2857,7 +2865,7 @@ function Worker() {
 
 #[test]
 fn reset_and_exit_emit_host_requests_and_halt_vm() -> Result<()> {
-    use nss_emulator::host::{HeadlessHost, Host, HostRequest};
+    use chaos_interpreter::host::{HeadlessHost, Host, HostRequest};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -2866,7 +2874,7 @@ fn reset_and_exit_emit_host_requests_and_halt_vm() -> Result<()> {
         requests: Rc<RefCell<Vec<HostRequest>>>,
     }
     impl Host for ReqHost {
-        fn wall_datetime(&self) -> nss_emulator::host::WallDateTime {
+        fn wall_datetime(&self) -> chaos_interpreter::host::WallDateTime {
             self.inner.wall_datetime()
         }
         fn unix_time_secs(&self) -> i64 {
@@ -2875,10 +2883,10 @@ fn reset_and_exit_emit_host_requests_and_halt_vm() -> Result<()> {
         fn milli_time_ms(&self) -> u64 {
             self.inner.milli_time_ms()
         }
-        fn audio(&self) -> &dyn nss_emulator::sound::AudioBackend {
+        fn audio(&self) -> &dyn chaos_interpreter::sound::AudioBackend {
             self.inner.audio()
         }
-        fn audio_mut(&mut self) -> &mut dyn nss_emulator::sound::AudioBackend {
+        fn audio_mut(&mut self) -> &mut dyn chaos_interpreter::sound::AudioBackend {
             self.inner.audio_mut()
         }
         fn on_request(&mut self, request: HostRequest) {
@@ -3033,7 +3041,7 @@ scene Sub {
     // 3x2 texture at (0, 0) with pivot (2, 0) zoomed 2000% -> x = 0 + 2 - 4 = -2, y = 0, w = 6, h = 4.
     assert_eq!(
         scene.sprite_rect(b"Sub/bg"),
-        Some(nss_emulator::render::Rect {
+        Some(chaos_interpreter::render::Rect {
             x: -2,
             y: 0,
             width: 6,
@@ -3052,9 +3060,9 @@ scene Sub {
 
 #[test]
 fn save_and_load_round_trip_vm_scene_backlog_workers_screen_and_common() -> Result<()> {
-    use nss_emulator::host::{DiskSaveStore, Host, WallDateTime};
-    use nss_emulator::save::{Snapshot, SCHEMA_VERSION};
-    use nss_emulator::sound::{AudioBackend, Playback, SoundId, SoundSource};
+    use chaos_interpreter::host::{DiskSaveStore, Host, WallDateTime};
+    use chaos_interpreter::save::{Snapshot, SCHEMA_VERSION};
+    use chaos_interpreter::sound::{AudioBackend, Playback, SoundId, SoundSource};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -3343,8 +3351,8 @@ chapter main {
     // Valid JSON snapshot referencing a deleted asset fails cleanly without mutating VM or slot.
     let mut broken = Snapshot::from_json_bytes(&store.read_save(5)?.unwrap())?;
     for obj in &mut broken.scene.as_mut().unwrap().objects {
-        if let nss_emulator::save::SavedObjectPayload::Texture {
-            source: nss_emulator::save::SavedImageSource::Asset { path },
+        if let chaos_interpreter::save::SavedObjectPayload::Texture {
+            source: chaos_interpreter::save::SavedImageSource::Asset { path },
             ..
         } = &mut obj.payload
         {
@@ -3379,7 +3387,7 @@ chapter main {
 
 #[test]
 fn save_and_load_mid_select_transition_movies_paused_worker_and_present_process() -> Result<()> {
-    use nss_emulator::save::Snapshot;
+    use chaos_interpreter::save::Snapshot;
 
     let root = tempdir()?;
     fs::write(
@@ -3607,9 +3615,9 @@ chapter main {
 
 #[test]
 fn save_restore_reconciles_system_hooks_atomically_and_rolls_back_audio_failures() -> Result<()> {
-    use nss_emulator::host::{DisplayProfile, HeadlessHost, HostRequest};
-    use nss_emulator::save::Snapshot;
-    use nss_emulator::sound::{AudioBackend, SoundId, SoundSource};
+    use chaos_interpreter::host::{DisplayProfile, HeadlessHost, HostRequest};
+    use chaos_interpreter::save::Snapshot;
+    use chaos_interpreter::sound::{AudioBackend, SoundId, SoundSource};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -3645,8 +3653,8 @@ chapter main {
         inner: HeadlessHost,
         reqs: Rc<RefCell<Vec<HostRequest>>>,
     }
-    impl nss_emulator::host::Host for ObsHost {
-        fn wall_datetime(&self) -> nss_emulator::host::WallDateTime {
+    impl chaos_interpreter::host::Host for ObsHost {
+        fn wall_datetime(&self) -> chaos_interpreter::host::WallDateTime {
             self.inner.wall_datetime()
         }
         fn unix_time_secs(&self) -> i64 {
@@ -3898,7 +3906,7 @@ chapter main {
 
 #[test]
 fn malformed_snapshots_are_rejected_without_panicking_or_mutating_live_vm() -> Result<()> {
-    use nss_emulator::save::{
+    use chaos_interpreter::save::{
         CommonSnapshot, GuestBytes, SavedEase, SavedImageSource, SavedMovieClock,
         SavedObjectPayload, SavedTransition, SavedTween1, SavedValue, SavedVar, SavedWait,
         Snapshot, SCHEMA_VERSION,
@@ -4211,7 +4219,7 @@ chapter main {
 #[test]
 fn save_snapshot_preserves_input_triggered_choice_processes_and_negative_window_is_safe(
 ) -> Result<()> {
-    use nss_emulator::save::Snapshot;
+    use chaos_interpreter::save::Snapshot;
 
     let root = tempdir()?;
     let vfs = Vfs::mount(root.path())?;
@@ -4325,7 +4333,7 @@ fn synth_wav_16(sample_rate: u32, channels: u16, frames: &[[i16; 2]]) -> Vec<u8>
 #[test]
 fn software_audio_drives_remain_duration_passage_amplitude_set_stream_suspend_and_wait_play(
 ) -> Result<()> {
-    use nss_emulator::host::HeadlessHost;
+    use chaos_interpreter::host::HeadlessHost;
 
     let root = tempdir()?;
     // 400 ms mono voice: [0..200ms) = 4000, [200..400ms) = 12000.
@@ -4459,10 +4467,10 @@ chapter main {
 #[test]
 fn save_and_load_persists_audio_positions_compulsory_suspend_and_syncs_clock_on_rollback(
 ) -> Result<()> {
-    use nss_emulator::host::HeadlessHost;
-    use nss_emulator::save::Snapshot;
-    use nss_emulator::scene::SceneScope;
-    use nss_emulator::sound::Playback;
+    use chaos_interpreter::host::HeadlessHost;
+    use chaos_interpreter::save::Snapshot;
+    use chaos_interpreter::scene::SceneScope;
+    use chaos_interpreter::sound::Playback;
 
     let root = tempdir()?;
     let bgm_frames = vec![[5_000i16, -5_000i16]; 44_100]; // 1000 ms stereo
@@ -4577,7 +4585,9 @@ chapter main {
     fs::write(root.path().join("corrupt.wav"), b"not a wav")?;
     if let Some(scene) = &mut bad_snapshot.scene {
         for obj in &mut scene.objects {
-            if let nss_emulator::save::SavedObjectPayload::Sound { path, .. } = &mut obj.payload {
+            if let chaos_interpreter::save::SavedObjectPayload::Sound { path, .. } =
+                &mut obj.payload
+            {
                 if path.0 == b"voice" {
                     path.0 = b"corrupt".to_vec();
                 }
@@ -4593,7 +4603,7 @@ chapter main {
     let mut eof_snapshot = Snapshot::from_json_bytes(&saved)?;
     if let Some(scene) = &mut eof_snapshot.scene {
         for obj in &mut scene.objects {
-            if let nss_emulator::save::SavedObjectPayload::Sound {
+            if let chaos_interpreter::save::SavedObjectPayload::Sound {
                 path,
                 playback,
                 looping,
@@ -4603,11 +4613,11 @@ chapter main {
             } = &mut obj.payload
             {
                 if path.0 == b"voice" {
-                    *playback = nss_emulator::save::SavedPlayback::Playing;
+                    *playback = chaos_interpreter::save::SavedPlayback::Playing;
                     *looping = false;
                     *position_ms = 500; // == duration_ms
                 } else if path.0 == b"bgm" {
-                    *playback = nss_emulator::save::SavedPlayback::Playing;
+                    *playback = chaos_interpreter::save::SavedPlayback::Playing;
                     *looping = true;
                     *loop_points_ms = Some((200, 1000));
                     *position_ms = 1200; // > duration_ms
@@ -4633,8 +4643,8 @@ chapter main {
 #[test]
 fn native_play_is_noop_while_playing_or_paused_and_set_stream_before_play_seeks_start() -> Result<()>
 {
-    use nss_emulator::host::HeadlessHost;
-    use nss_emulator::sound::Playback;
+    use chaos_interpreter::host::HeadlessHost;
+    use chaos_interpreter::sound::Playback;
 
     let root = tempdir()?;
     // 500 ms stereo WAV: [0..250ms) = 3,000, [250..500ms) = 15,000.
@@ -4749,7 +4759,7 @@ chapter main {
     );
     vm.host_mut().audio_mut().advance_to(now + 700);
     assert!(!vm.host().audio().is_playing(hover_id));
-    let snap = nss_emulator::save::Snapshot::capture(&vm, None)?;
+    let snap = chaos_interpreter::save::Snapshot::capture(&vm, None)?;
     let hover_saved = snap
         .scene
         .as_ref()
@@ -4757,7 +4767,7 @@ chapter main {
         .objects
         .iter()
         .find_map(|o| match &o.payload {
-            nss_emulator::save::SavedObjectPayload::Sound {
+            chaos_interpreter::save::SavedObjectPayload::Sound {
                 playback,
                 position_ms,
                 ..
@@ -4765,15 +4775,18 @@ chapter main {
             _ => None,
         })
         .unwrap();
-    assert_eq!(hover_saved, (nss_emulator::save::SavedPlayback::Stopped, 0));
+    assert_eq!(
+        hover_saved,
+        (chaos_interpreter::save::SavedPlayback::Stopped, 0)
+    );
     Ok(())
 }
 
 #[test]
 fn choice_retriggers_paused_or_seeked_sound_movie_set_stream_ignores_eof_and_pause_after_eof_stops(
 ) -> Result<()> {
-    use nss_emulator::host::HeadlessHost;
-    use nss_emulator::sound::Playback;
+    use chaos_interpreter::host::HeadlessHost;
+    use chaos_interpreter::sound::Playback;
 
     let root = tempdir()?;
     let frames = vec![[6_000i16, 6_000i16]; 22_050]; // 500 ms WAV
@@ -4893,9 +4906,9 @@ chapter main {
 
 #[test]
 fn movie_eof_save_restore_paused_ignored_set_stream_and_audio_sync_hardening() -> Result<()> {
-    use nss_emulator::host::HeadlessHost;
-    use nss_emulator::scene::SceneScope;
-    use nss_emulator::sound::{AudioBackend, Playback, SoundId, SoundSource};
+    use chaos_interpreter::host::HeadlessHost;
+    use chaos_interpreter::scene::SceneScope;
+    use chaos_interpreter::sound::{AudioBackend, Playback, SoundId, SoundSource};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -5144,8 +5157,8 @@ chapter main {
 
 #[test]
 fn toggle_and_sync_fullscreen_update_common_var_and_handle_full_table() -> Result<()> {
-    use nss_emulator::host::{HeadlessHost, Host, HostRequest, WallDateTime};
-    use nss_emulator::sound::AudioBackend;
+    use chaos_interpreter::host::{HeadlessHost, Host, HostRequest, WallDateTime};
+    use chaos_interpreter::sound::AudioBackend;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -5325,7 +5338,7 @@ chapter main {
 
 #[test]
 fn cursor_auto_hide_allowed_matches_native_0x466d80_and_show_cursor_gates() -> Result<()> {
-    use nss_emulator::host::HeadlessHost;
+    use chaos_interpreter::host::HeadlessHost;
 
     let dir = tempdir()?;
     fs::write(
@@ -5495,7 +5508,7 @@ chapter main {
 
 #[test]
 fn set_volume_and_set_loop_point_skip_non_digit_args_per_0x412060() -> Result<()> {
-    use nss_emulator::host::HeadlessHost;
+    use chaos_interpreter::host::HeadlessHost;
 
     let dir = tempdir()?;
     let frames = vec![[3_000i16, -3_000i16]; 44_100]; // 1000 ms stereo
@@ -5541,10 +5554,10 @@ chapter main {
     assert_eq!(bgm.pan, -250);
     assert_eq!(bgm.frequency, 1200);
     assert_eq!(bgm.loop_points_ms, Some((100, 400)));
-    assert_eq!(bgm.playback, nss_emulator::sound::Playback::Playing);
+    assert_eq!(bgm.playback, chaos_interpreter::sound::Playback::Playing);
     let bgm2 = vm.scene().unwrap().sounds().get(b"bgm2").unwrap();
     assert_eq!(bgm2.volume, 0);
-    assert_eq!(bgm2.playback, nss_emulator::sound::Playback::Stopped);
+    assert_eq!(bgm2.playback, chaos_interpreter::sound::Playback::Stopped);
     Ok(())
 }
 

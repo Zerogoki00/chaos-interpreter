@@ -433,7 +433,7 @@ impl DiskSaveStore {
     }
 
     /// Compute the default user-writable save directory for a mounted game directory:
-    /// `$XDG_DATA_HOME/nss_emulator/<game-dir-hash>/saves` or `$HOME/.local/share/...`.
+    /// `$XDG_DATA_HOME/chaos-interpreter/<game-dir-hash>/saves` or `$HOME/.local/share/...`.
     /// Per the XDG Base Directory Specification, empty or relative `XDG_DATA_HOME` values
     /// are ignored and fall back to `$HOME/.local/share`.
     pub fn default_for_game_dir(game_dir: &Path) -> PathBuf {
@@ -460,7 +460,9 @@ impl DiskSaveStore {
                     .map(|home| home.join(".local").join("share"))
             })
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("nss_emulator").join(&hash[..16]).join("saves")
+        base.join("chaos-interpreter")
+            .join(&hash[..16])
+            .join("saves")
     }
 
     pub fn root(&self) -> &Path {
@@ -865,7 +867,7 @@ mod tests {
             Some(abs_xdg.as_os_str()),
             Some(abs_home.as_os_str()),
         );
-        assert!(p_xdg.starts_with(abs_xdg.join("nss_emulator")));
+        assert!(p_xdg.starts_with(abs_xdg.join("chaos-interpreter")));
         assert_eq!(p_xdg.file_name(), Some(OsStr::new("saves")));
 
         // Empty XDG_DATA_HOME falls back to $HOME/.local/share.
@@ -874,7 +876,7 @@ mod tests {
             Some(OsStr::new("")),
             Some(abs_home.as_os_str()),
         );
-        assert!(p_empty.starts_with(abs_home.join(".local/share/nss_emulator")));
+        assert!(p_empty.starts_with(abs_home.join(".local/share/chaos-interpreter")));
 
         // Relative XDG_DATA_HOME is invalid per XDG Base Dir Spec and falls back to $HOME/.local/share.
         let p_rel = DiskSaveStore::default_for_game_dir_with(
@@ -887,7 +889,7 @@ mod tests {
         // Relative HOME and unset XDG fall back to ".".
         let p_dot =
             DiskSaveStore::default_for_game_dir_with(&game, None, Some(OsStr::new("relhome")));
-        assert!(p_dot.starts_with(Path::new(".").join("nss_emulator")));
+        assert!(p_dot.starts_with(Path::new(".").join("chaos-interpreter")));
         Ok(())
     }
 }

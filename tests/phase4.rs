@@ -1,11 +1,11 @@
 use anyhow::Result;
-use nss_emulator::host::{DisplayProfile, HeadlessHost};
-use nss_emulator::render::{compose_cpu, Surface, FRAME_BYTES, FRAME_WIDTH};
-use nss_emulator::save::{Snapshot, SCHEMA_VERSION};
-use nss_emulator::scene::{ShadeLevel, ToneKind};
-use nss_emulator::script::vm::{Value, Vm};
-use nss_emulator::script::ScriptContext;
-use nss_emulator::vfs::Vfs;
+use chaos_interpreter::host::{DisplayProfile, HeadlessHost};
+use chaos_interpreter::render::{compose_cpu, Surface, FRAME_BYTES, FRAME_WIDTH};
+use chaos_interpreter::save::{Snapshot, SCHEMA_VERSION};
+use chaos_interpreter::scene::{ShadeLevel, ToneKind};
+use chaos_interpreter::script::vm::{Value, Vm};
+use chaos_interpreter::script::ScriptContext;
+use chaos_interpreter::vfs::Vfs;
 use std::path::Path;
 use tempfile::tempdir;
 
@@ -463,7 +463,7 @@ fn clip_texture_load_clip_load_color_set_image_set_chip_draw_and_disable() -> Re
     assert_eq!(chipped.pivot, None);
     assert_eq!(
         chipped.chip,
-        Some(nss_emulator::render::Rect {
+        Some(chaos_interpreter::render::Rect {
             x: 16,
             y: 8,
             width: 24,

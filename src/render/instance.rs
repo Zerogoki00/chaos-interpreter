@@ -32,7 +32,7 @@ impl VulkanInstance {
                 vk::api_version_patch(version),
             );
             let app = vk::ApplicationInfo::default()
-                .application_name(c"NSS emulator")
+                .application_name(c"Chaos Interpreter")
                 .api_version(API);
             let info = vk::InstanceCreateInfo::default()
                 .application_info(&app)

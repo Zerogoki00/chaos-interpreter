@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use nss_emulator::scene::{Scene, TextureSource};
-use nss_emulator::script::vm::{Action, Value, Vm};
-use nss_emulator::script::{verify, ScriptContext};
-use nss_emulator::sound::Category;
-use nss_emulator::vfs::{display_bytes, guest_bytes, Asset, Vfs};
+use chaos_interpreter::scene::{Scene, TextureSource};
+use chaos_interpreter::script::vm::{Action, Value, Vm};
+use chaos_interpreter::script::{verify, ScriptContext};
+use chaos_interpreter::sound::Category;
+use chaos_interpreter::vfs::{display_bytes, guest_bytes, Asset, Vfs};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
@@ -542,7 +542,7 @@ fn installed_archive_matches_reference_reader() -> Result<()> {
 #[ignore = "requires the analyzed game installation"]
 fn start_movie_pictures_match_the_x86_sprite() -> Result<()> {
     let path = game_dir().join("dx/mv砂嵐.ngs");
-    let mut movie = nss_emulator::movie::MovieDecoder::open(&path, false)?
+    let mut movie = chaos_interpreter::movie::MovieDecoder::open(&path, false)?
         .context("missing Start movie video stream")?;
     assert_eq!((movie.surface().width, movie.surface().height), (800, 608));
     let points = [(0, 0), (110, 88), (399, 299), (602, 471), (799, 607)];
@@ -582,8 +582,8 @@ fn start_movie_pictures_match_the_x86_sprite() -> Result<()> {
 #[ignore = "requires the analyzed game installation"]
 fn installed_ogg_vorbis_ch00_and_00100010ta_timing_loop_seek_amplitude_and_wait_play() -> Result<()>
 {
-    use nss_emulator::host::HeadlessHost;
-    use nss_emulator::sound::{
+    use chaos_interpreter::host::HeadlessHost;
+    use chaos_interpreter::sound::{
         AudioBackend, Playback, SoftwareAudio, SoundId, SoundSource, MIXER_SAMPLE_RATE,
     };
 
@@ -800,7 +800,7 @@ fn installed_ogg_vorbis_ch00_and_00100010ta_timing_loop_seek_amplitude_and_wait_
         assert!(eof_pts > 0);
         assert_eq!(
             mv_vm.scene().unwrap().remain_time_with(
-                nss_emulator::scene::SceneScope::ROOT,
+                chaos_interpreter::scene::SceneScope::ROOT,
                 b"mv",
                 mv_vm.host().audio(),
             ),
@@ -814,7 +814,7 @@ fn installed_ogg_vorbis_ch00_and_00100010ta_timing_loop_seek_amplitude_and_wait_
         assert_eq!(mv_after.frame_pts_us(), eof_pts);
         assert_eq!(
             mv_vm.scene().unwrap().remain_time_with(
-                nss_emulator::scene::SceneScope::ROOT,
+                chaos_interpreter::scene::SceneScope::ROOT,
                 b"mv",
                 mv_vm.host().audio(),
             ),

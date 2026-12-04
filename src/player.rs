@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
-use nss_emulator::host::{
+use chaos_interpreter::host::{
     DiskSaveStore, DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime,
 };
-use nss_emulator::script::vm::{Action, Step, Vm};
-use nss_emulator::script::ScriptContext;
-use nss_emulator::sound::{AudioBackend, SoftwareAudio};
-use nss_emulator::vfs::{display_bytes, Vfs};
+use chaos_interpreter::script::vm::{Action, Step, Vm};
+use chaos_interpreter::script::ScriptContext;
+use chaos_interpreter::sound::{AudioBackend, SoftwareAudio};
+use chaos_interpreter::vfs::{display_bytes, Vfs};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -163,7 +163,7 @@ fn spawn_reaped_child(
 }
 
 #[cfg(target_os = "linux")]
-impl WindowControl for nss_emulator::window::GameWindow {
+impl WindowControl for chaos_interpreter::window::GameWindow {
     fn set_fullscreen(&mut self, fullscreen: bool) -> Result<()> {
         Self::set_fullscreen(self, fullscreen)
     }
@@ -291,12 +291,12 @@ pub fn run(context: &ScriptContext, vfs: Arc<Vfs>, limit: usize, trace: bool) ->
 fn deliver_frame_input_step(
     vm: &mut Vm,
     elapsed_ms: u64,
-    events: &[nss_emulator::window::InputEvent],
+    events: &[chaos_interpreter::window::InputEvent],
     mut budget: usize,
     trace: bool,
     mut on_step: impl FnMut(Option<(i32, i32)>) -> Result<HostAction>,
 ) -> Result<HostAction> {
-    use nss_emulator::window::{InputEvent, WindowKey};
+    use chaos_interpreter::window::{InputEvent, WindowKey};
 
     if events.contains(&InputEvent::Quit) {
         let _ = vm.save_common();
@@ -341,10 +341,12 @@ fn deliver_frame_input_step(
                     };
                     warp_target = vm.navigate(direction);
                 }
-                WindowKey::PageUp => vm.page_key(nss_emulator::scene::ScrollbarStep::Prev)?,
-                WindowKey::PageDown => vm.page_key(nss_emulator::scene::ScrollbarStep::Next)?,
-                WindowKey::Home => vm.page_key(nss_emulator::scene::ScrollbarStep::Home)?,
-                WindowKey::End => vm.page_key(nss_emulator::scene::ScrollbarStep::End)?,
+                WindowKey::PageUp => vm.page_key(chaos_interpreter::scene::ScrollbarStep::Prev)?,
+                WindowKey::PageDown => {
+                    vm.page_key(chaos_interpreter::scene::ScrollbarStep::Next)?
+                }
+                WindowKey::Home => vm.page_key(chaos_interpreter::scene::ScrollbarStep::Home)?,
+                WindowKey::End => vm.page_key(chaos_interpreter::scene::ScrollbarStep::End)?,
                 WindowKey::Confirm => vm.confirm(),
                 WindowKey::Auto => vm.toggle_auto(),
                 WindowKey::TextErase => vm.toggle_text_erase(),
@@ -375,7 +377,7 @@ fn deliver_frame_input_step(
 fn deliver_frame_input(
     vm: &mut Vm,
     elapsed_ms: u64,
-    events: &[nss_emulator::window::InputEvent],
+    events: &[chaos_interpreter::window::InputEvent],
     budget: usize,
     trace: bool,
     mut warp: impl FnMut((i32, i32)) -> Result<()>,
@@ -400,7 +402,7 @@ enum FrameStatus {
 #[cfg(target_os = "linux")]
 fn open_player_audio(live_sdl: bool) -> (Box<dyn AudioBackend>, Option<String>) {
     if live_sdl {
-        match nss_emulator::sound::SdlAudio::open() {
+        match chaos_interpreter::sound::SdlAudio::open() {
             Ok(sdl) => {
                 let driver = sdl.driver_name().to_string();
                 return (Box::new(sdl), Some(driver));
@@ -565,7 +567,7 @@ impl<'a> PlayerSession<'a> {
     fn step_frame(
         &mut self,
         elapsed_ms: u64,
-        events: &[nss_emulator::window::InputEvent],
+        events: &[chaos_interpreter::window::InputEvent],
         window: &mut dyn WindowControl,
     ) -> Result<FrameStatus> {
         let delta_ms = elapsed_ms.saturating_sub(self.last_elapsed_ms);
@@ -607,21 +609,21 @@ impl<'a> PlayerSession<'a> {
 
 #[cfg(target_os = "linux")]
 fn window_title_for_vfs(vfs: &Vfs) -> String {
-    nss_emulator::config::SystemConfig::load(vfs)
+    chaos_interpreter::config::SystemConfig::load(vfs)
         .ok()
         .map(|cfg| display_bytes(&cfg.window_title).replace('\0', ""))
         .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| "NSS emulator".to_string())
+        .unwrap_or_else(|| "Chaos Interpreter".to_string())
 }
 
 #[cfg(target_os = "linux")]
 pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bool) -> Result<()> {
-    use nss_emulator::render::{Vulkan, FRAME_CLEAR};
-    use nss_emulator::window::GameWindow;
+    use chaos_interpreter::render::{Vulkan, FRAME_CLEAR};
+    use chaos_interpreter::window::GameWindow;
     use std::time::Duration;
 
     let mut gpu = Vulkan::new().context(
-        "initializing Vulkan 1.1 compositor (ensure vulkan-icd-loader and a Vulkan 1.1 GPU driver are installed; run `nss-emulator verify-pixels --cpu-only` for headless CPU verification)",
+        "initializing Vulkan 1.1 compositor (ensure vulkan-icd-loader and a Vulkan 1.1 GPU driver are installed; run `chaos-interpreter verify-pixels --cpu-only` for headless CPU verification)",
     )?;
     let title = window_title_for_vfs(&vfs);
     let mut window = GameWindow::new(&title)?;
@@ -641,7 +643,7 @@ pub fn play(context: &ScriptContext, vfs: Arc<Vfs>, save_dir: PathBuf, trace: bo
     if let Some(driver) = &session.audio_driver {
         println!(
             "Audio output via SDL3 ({driver}) at {} Hz stereo.",
-            nss_emulator::sound::MIXER_SAMPLE_RATE
+            chaos_interpreter::sound::MIXER_SAMPLE_RATE
         );
     }
     loop {
@@ -798,14 +800,14 @@ fn format_step(vm: &Vm, step: Step) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nss_emulator::script::vm::Value;
+    use chaos_interpreter::script::vm::Value;
     use std::fs;
     use tempfile::tempdir;
 
     #[cfg(target_os = "linux")]
     #[test]
     fn deliver_frame_input_steps_between_events_in_the_same_frame() -> Result<()> {
-        use nss_emulator::window::{InputEvent, WindowKey};
+        use chaos_interpreter::window::{InputEvent, WindowKey};
 
         let dir = tempdir()?;
         fs::write(
@@ -1088,7 +1090,7 @@ chapter main {
     #[cfg(target_os = "linux")]
     #[test]
     fn player_session_handles_startup_common_load_clock_rollback_reset_and_exit() -> Result<()> {
-        use nss_emulator::save::{
+        use chaos_interpreter::save::{
             CommonSnapshot, GuestBytes, SavedValue, SavedVar, SCHEMA_VERSION,
         };
 
@@ -1287,7 +1289,7 @@ chapter main {
     #[test]
     fn player_host_user_files_open_external_close_requested_right_click_and_reset_preserves_logo(
     ) -> Result<()> {
-        use nss_emulator::window::InputEvent;
+        use chaos_interpreter::window::InputEvent;
 
         #[derive(Default)]
         struct CaptureWindow {
@@ -1419,7 +1421,7 @@ chapter main {
     #[cfg(target_os = "linux")]
     #[test]
     fn fullscreen_shortcuts_wm_sync_and_window_title_keep_vm_and_window_consistent() -> Result<()> {
-        use nss_emulator::window::InputEvent;
+        use chaos_interpreter::window::InputEvent;
 
         #[derive(Default)]
         struct TrackingWindow {
@@ -1448,7 +1450,7 @@ chapter main {
         fs::create_dir_all(dir.path().join("system"))?;
         fs::write(
             dir.path().join("system/system.ini"),
-            nss_emulator::vfs::guest_bytes(
+            chaos_interpreter::vfs::guest_bytes(
                 "[ウィンドウ]\r\ntitle = Chaos;HEad Title\r\n[スクリプト]\r\nstart = main.nss\r\n",
             )?,
         )?;
@@ -1472,10 +1474,10 @@ chapter main {
         let vfs = Vfs::mount(dir.path())?;
         assert_eq!(window_title_for_vfs(&vfs), "Chaos;HEad Title");
 
-        // Missing or empty title falls back to "NSS emulator".
+        // Missing or empty title falls back to "Chaos Interpreter".
         let empty_dir = tempdir()?;
         let empty_vfs = Vfs::mount(empty_dir.path())?;
-        assert_eq!(window_title_for_vfs(&empty_vfs), "NSS emulator");
+        assert_eq!(window_title_for_vfs(&empty_vfs), "Chaos Interpreter");
 
         let ctx = ScriptContext::load(&vfs, b"main.nss", b"main")?;
         let mut win = TrackingWindow::default();
@@ -1509,7 +1511,7 @@ chapter main {
             session.step_frame(
                 32,
                 &[
-                    InputEvent::KeyPressed(nss_emulator::window::WindowKey::Other),
+                    InputEvent::KeyPressed(chaos_interpreter::window::WindowKey::Other),
                     InputEvent::PointerPressed(Some((5, 5))),
                 ],
                 &mut win,
@@ -1560,7 +1562,7 @@ chapter main {
     #[cfg(target_os = "linux")]
     #[test]
     fn same_frame_fullscreen_toggle_updates_window_before_warp_and_stops_on_reset() -> Result<()> {
-        use nss_emulator::window::{InputEvent, WindowKey};
+        use chaos_interpreter::window::{InputEvent, WindowKey};
 
         #[derive(Default)]
         struct OrderedWindow {
@@ -1670,7 +1672,7 @@ chapter main {
     #[cfg(target_os = "linux")]
     #[test]
     fn player_session_tracks_cursor_auto_hide_across_locks_choices_and_overlays() -> Result<()> {
-        use nss_emulator::window::InputEvent;
+        use chaos_interpreter::window::InputEvent;
 
         #[derive(Default)]
         struct CursorWindow {
@@ -1747,7 +1749,7 @@ chapter main {
             session.step_frame(
                 16,
                 &[InputEvent::KeyPressed(
-                    nss_emulator::window::WindowKey::Other
+                    chaos_interpreter::window::WindowKey::Other
                 )],
                 &mut win,
             )?,
@@ -1760,7 +1762,7 @@ chapter main {
             session.step_frame(
                 32,
                 &[InputEvent::KeyPressed(
-                    nss_emulator::window::WindowKey::Other
+                    chaos_interpreter::window::WindowKey::Other
                 )],
                 &mut win,
             )?,
@@ -1774,7 +1776,7 @@ chapter main {
             session.step_frame(
                 48,
                 &[InputEvent::KeyPressed(
-                    nss_emulator::window::WindowKey::Other
+                    chaos_interpreter::window::WindowKey::Other
                 )],
                 &mut win,
             )?,
@@ -1796,7 +1798,7 @@ chapter main {
             session.step_frame(
                 80,
                 &[InputEvent::KeyPressed(
-                    nss_emulator::window::WindowKey::Other
+                    chaos_interpreter::window::WindowKey::Other
                 )],
                 &mut win,
             )?,
@@ -1812,10 +1814,10 @@ chapter main {
     #[ignore = "requires a Vulkan 1.1 presentation device"]
     fn player_session_real_window_fullscreen_startup_and_reset_reconcile() -> Result<()> {
         use anyhow::Context;
-        use nss_emulator::save::{
+        use chaos_interpreter::save::{
             CommonSnapshot, GuestBytes, SavedValue, SavedVar, SCHEMA_VERSION,
         };
-        use nss_emulator::window::{GameWindow, InputEvent};
+        use chaos_interpreter::window::{GameWindow, InputEvent};
 
         struct ResetDriverHint;
         impl Drop for ResetDriverHint {
@@ -1923,7 +1925,7 @@ chapter main {
                 unsafe { sdl3::sys::mouse::SDL_CursorVisible() },
                 "cursor must stay visible immediately after $SYSTEM_show_cursor = false"
             );
-            window.present(&vec![0u8; nss_emulator::render::FRAME_BYTES])?;
+            window.present(&vec![0u8; chaos_interpreter::render::FRAME_BYTES])?;
 
             // Toggle fullscreen off via shortcut without saving common.json, then trigger Reset():
             // Reset() persists `#SYSTEM_window_full = 0` and reconciles scenario `$SYSTEM_video_aspect_fixed = 3`
@@ -1933,7 +1935,7 @@ chapter main {
                     32,
                     &[
                         InputEvent::ToggleFullscreen,
-                        InputEvent::KeyPressed(nss_emulator::window::WindowKey::Other),
+                        InputEvent::KeyPressed(chaos_interpreter::window::WindowKey::Other),
                     ],
                     &mut window,
                 )?,

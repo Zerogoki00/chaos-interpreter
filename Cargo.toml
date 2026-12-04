@@ -1,8 +1,8 @@
 [package]
-name = "nss-emulator"
+name = "chaos-interpreter"
 version = "0.1.0"
 edition = "2021"
-description = "A native Rust player in development for NitroplusSystem2 NSS scripts"
+description = "A native Rust interpreter for NitroplusSystem2 NSS scripts"
 
 [dependencies]
 anyhow = "1"

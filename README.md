@@ -1,4 +1,4 @@
-# NSS emulator
+# Chaos Interpreter
 
 A Rust implementation of the NitroplusSystem2.0 engine used by ChäoS;HEAd. Point the runner at an existing game installation. Game assets are read in place.
 
@@ -8,7 +8,7 @@ Linux builds require Rust, pkg-config, libclang, and development files for SDL3,
 cargo run --release --locked -- --game-dir .. play
 ~~~
 
-Once installed, `nss-emulator` defaults to interactive `play` on Linux when invoked with no subcommand, accepts an optional positional directory (`nss-emulator play /path/to/game`), and resolves the game directory in order: `--game-dir` (or positional `play <DIR>`) → `NSS_GAME_DIR` → the current working directory if it contains `system/system.ini` (loose or inside an `.npa` archive) → the executable's directory if it contains `system/system.ini`. Saves and common progress are stored under `$XDG_DATA_HOME/nss_emulator/<game-dir-hash>/saves` (or `--save-dir <DIR>`).
+Once installed, `chaos-interpreter` defaults to interactive `play` on Linux when invoked with no subcommand, accepts an optional positional directory (`chaos-interpreter play /path/to/game`), and resolves the game directory in order: `--game-dir` (or positional `play <DIR>`) → `NSS_GAME_DIR` → the current working directory if it contains `system/system.ini` (loose or inside an `.npa` archive) → the executable's directory if it contains `system/system.ini`. Saves and common progress are stored under `$XDG_DATA_HOME/chaos-interpreter/<game-dir-hash>/saves` (or `--save-dir <DIR>`).
 
 The game script loads the four startup logos and opens the translated main menu with live streaming Vorbis audio output over SDL3. A key or click advances a logo's input wait. Hover or click a title button, or navigate with the arrow keys and confirm with Return. Selecting Exit plays `dx/mvout.ngs`, waits for it to finish, runs `nss/sys_close.nss`, and exits cleanly. Selecting Start captures the title, plays the static-noise movie through the mosaic, fades to black, runs `nss/boot_開始スクリプト.nss` (`ClearScore(LOCAL)` and `ClearBacklog()`), enters `nss/boot_第一章.nss` → `ch00_001_インターミッション０１`, writes the portable slot `9999` snapshot, and plays the entire prologue end-to-end with FreeType CP932 + Cyrillic dialogue rendering (`system/ArialTahomaUnicod MS.ttf`), inline `{...}` events, voiced dialogue, animated prompt icons, and fullscreen `MoviePlay` cutscenes (`dx/mvINTER01.ngs`, `dx/mvOP.ngs` with decoded AVI PCM / MPEG-PS MP2 audio) through all of Chapter 1's opening scene (`nss/ch01_002_西條拓巳.nss` — all 18 Russian `CreateText` monologues, `CubeRoom3` 3D textured room cube rendered on Vulkan 1.1 + CPU, inline room rotations, and all 12 `<PRE box00>` dialogue blocks) into `nss/ch01_003_チャット■.nss`. Character stands (`CreateClipTexture`, parent-child `Move`, voice `SoundAmplitude` lip-sync), 3-axis perspective `Rotate`, bilinear `Smoothing`, `Shake`/`BezierMove`, `SetTone`/`SetShade`/`SetBlur`, and all three shipped `CreateEffect` effects (`Lens`, `Split`, `Wave`) are supported on both CPU and Vulkan. All in-game overlay and Extra menus execute end-to-end (`sys_menu`, `sys_save`, `sys_load`, `sys_config`, `sys_backlog`, `sys_backselect`, `sys_reset`, `sys_close`, `extra_menu`, `extra_gallery`, `extra_sound`, `extra_tips`), including interactive scrollbars, backlog voice replay, and on-disk saves with `NPSI` thumbnails and metadata. While playing dialogue, hold `Ctrl` to skip, press `A` to toggle auto-advance, press `H` or `Space` to hide/show `Hideable` text layers, press `F` or `Alt+Enter` to toggle fullscreen, scroll the mouse wheel up or press `PageUp`/`Up` to open the backlog, right-click to cancel skip / close backlog / open the system menu, and press `Escape` or close the window to open the close confirmation overlay. In menus, drag scrollbars, scroll with the mouse wheel or `PageUp`/`PageDown`/`Home`/`End`, or cycle controls with `Tab` and arrow keys. Add `--trace` after `play` to see the guest calls, or `--save-dir <PATH>` to override the default XDG save directory. [Script command status](SCRIPT_COMMANDS.md)
 
@@ -107,7 +107,7 @@ Linux builds use SDL3 development files discoverable through `pkg-config`. The w
 
 ## Linux packaging and installation
 
-All four Vulkan 1.1 SPIR-V shaders and built-in verification fixtures are compiled directly into the single `nss-emulator` executable, so installation only needs the system runtime libraries (`sdl3`, `ffmpeg`, `libjpeg-turbo`, `freetype2`, and a Vulkan 1.1 loader + GPU driver).
+All four Vulkan 1.1 SPIR-V shaders and built-in verification fixtures are compiled directly into the single `chaos-interpreter` executable, so installation only needs the system runtime libraries (`sdl3`, `ffmpeg`, `libjpeg-turbo`, `freetype2`, and a Vulkan 1.1 loader + GPU driver).
 
 ### Arch Linux (`PKGBUILD`)
 
@@ -122,10 +122,10 @@ To test-package without writing build artifacts into the repository, point `BUIL
 
 ~~~sh
 cd packaging/arch
-BUILDDIR=/tmp/nss-build PKGDEST=/tmp/nss-pkg makepkg -f --clean
+BUILDDIR=/tmp/chaos-build PKGDEST=/tmp/chaos-pkg makepkg -f --clean
 ~~~
 
-If you copy `PKGBUILD` outside the checkout, set `NSS_EMULATOR_SRCDIR=/path/to/nss_emulator`. The package installs `/usr/bin/nss-emulator`, `/usr/share/applications/nss-emulator.desktop`, and documentation under `/usr/share/doc/nss-emulator/`.
+If you copy `PKGBUILD` outside the checkout, set `CHAOS_INTERPRETER_SRCDIR=/path/to/checkout`. The package installs `/usr/bin/chaos-interpreter`, `/usr/share/applications/chaos-interpreter.desktop`, and documentation under `/usr/share/doc/chaos-interpreter/`.
 
 ### Other Linux distributions (`packaging/build.sh`)
 
@@ -135,7 +135,7 @@ If you copy `PKGBUILD` outside the checkout, set `NSS_EMULATOR_SRCDIR=/path/to/n
 # Check build prerequisites only
 ./packaging/build.sh --check-deps
 
-# Build target/release/nss-emulator
+# Build target/release/chaos-interpreter
 ./packaging/build.sh
 
 # Build and copy the executable into a specific directory (e.g. your game folder)
@@ -144,11 +144,11 @@ If you copy `PKGBUILD` outside the checkout, set `NSS_EMULATOR_SRCDIR=/path/to/n
 
 ### Desktop launcher & `NSS_GAME_DIR`
 
-The Arch package's `.desktop` entry launches `nss-emulator play %f`. Point the binary at your existing game directory in any of three ways:
+The Arch package's `.desktop` entry launches `chaos-interpreter play %f`. Point the binary at your existing game directory in any of three ways:
 
-- Set `NSS_GAME_DIR=/path/to/game` in your session environment (for example `~/.config/environment.d/nss-emulator.conf`), then launch **NSS Emulator** from your application menu or run `nss-emulator`.
-- Pass the directory explicitly from a terminal or custom launcher (`nss-emulator --game-dir "/path/to/ChäoS; HEAd" play` or `nss-emulator play "/path/to/ChäoS; HEAd"`).
-- Run `nss-emulator` directly from inside your game installation directory (or place/symlink the binary alongside `system/system.ini`).
+- Set `NSS_GAME_DIR=/path/to/game` in your session environment (for example `~/.config/environment.d/chaos-interpreter.conf`), then launch **Chaos Interpreter** from your application menu or run `chaos-interpreter`.
+- Pass the directory explicitly from a terminal or custom launcher (`chaos-interpreter --game-dir "/path/to/ChäoS; HEAd" play` or `chaos-interpreter play "/path/to/ChäoS; HEAd"`).
+- Run `chaos-interpreter` directly from inside your game installation directory (or place/symlink the binary alongside `system/system.ini`).
 
 ## Testing
 

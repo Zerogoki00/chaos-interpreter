@@ -1,10 +1,10 @@
 use anyhow::Result;
-use nss_emulator::host::{HeadlessHost, Host, HostRequest};
-use nss_emulator::image::decode_npsi;
-use nss_emulator::save::{CommonSnapshot, Snapshot};
-use nss_emulator::script::vm::{Value, Vm};
-use nss_emulator::script::ScriptContext;
-use nss_emulator::vfs::Vfs;
+use chaos_interpreter::host::{HeadlessHost, Host, HostRequest};
+use chaos_interpreter::image::decode_npsi;
+use chaos_interpreter::save::{CommonSnapshot, Snapshot};
+use chaos_interpreter::script::vm::{Value, Vm};
+use chaos_interpreter::script::ScriptContext;
+use chaos_interpreter::vfs::Vfs;
 use std::cell::RefCell;
 use std::fs;
 use std::rc::Rc;
@@ -532,7 +532,7 @@ chapter main {
         requests: Rc<RefCell<Vec<HostRequest>>>,
     }
     impl Host for RecordingHost {
-        fn wall_datetime(&self) -> nss_emulator::host::WallDateTime {
+        fn wall_datetime(&self) -> chaos_interpreter::host::WallDateTime {
             self.inner.wall_datetime()
         }
         fn unix_time_secs(&self) -> i64 {
@@ -544,10 +544,10 @@ chapter main {
         fn set_guest_time_ms(&mut self, ms: u64) {
             self.inner.set_guest_time_ms(ms);
         }
-        fn audio(&self) -> &dyn nss_emulator::sound::AudioBackend {
+        fn audio(&self) -> &dyn chaos_interpreter::sound::AudioBackend {
             self.inner.audio()
         }
-        fn audio_mut(&mut self) -> &mut dyn nss_emulator::sound::AudioBackend {
+        fn audio_mut(&mut self) -> &mut dyn chaos_interpreter::sound::AudioBackend {
             self.inner.audio_mut()
         }
         fn save_exists(&self, slot: u32) -> bool {
@@ -603,7 +603,7 @@ chapter main {
         Some(&Value::Number(2048.0))
     );
     let empty_common = CommonSnapshot {
-        schema_version: nss_emulator::save::SCHEMA_VERSION,
+        schema_version: chaos_interpreter::save::SCHEMA_VERSION,
         common: Vec::new(),
         read_text: Vec::new(),
     };
@@ -911,10 +911,10 @@ scene InlineScene {
     let zero_zoom_surface = &scene.texture(b"zero_zoom").unwrap().surface;
     assert!(
         !layers.iter().any(|l| match &l.surface {
-            nss_emulator::render::Surface::Bgra { pixels, .. }
-            | nss_emulator::render::Surface::SubRect { pixels, .. }
-            | nss_emulator::render::Surface::Spans {
-                source: nss_emulator::render::SpanSource::Bgra { pixels, .. },
+            chaos_interpreter::render::Surface::Bgra { pixels, .. }
+            | chaos_interpreter::render::Surface::SubRect { pixels, .. }
+            | chaos_interpreter::render::Surface::Spans {
+                source: chaos_interpreter::render::SpanSource::Bgra { pixels, .. },
                 ..
             } => std::ptr::eq(pixels.as_ptr(), zero_zoom_surface.pixels.as_ptr()),
             _ => false,
@@ -1234,7 +1234,7 @@ chapter main {
         inner: HeadlessHost,
     }
     impl Host for FailingThumbHost {
-        fn wall_datetime(&self) -> nss_emulator::host::WallDateTime {
+        fn wall_datetime(&self) -> chaos_interpreter::host::WallDateTime {
             self.inner.wall_datetime()
         }
         fn unix_time_secs(&self) -> i64 {
@@ -1243,10 +1243,10 @@ chapter main {
         fn milli_time_ms(&self) -> u64 {
             self.inner.milli_time_ms()
         }
-        fn audio(&self) -> &dyn nss_emulator::sound::AudioBackend {
+        fn audio(&self) -> &dyn chaos_interpreter::sound::AudioBackend {
             self.inner.audio()
         }
-        fn audio_mut(&mut self) -> &mut dyn nss_emulator::sound::AudioBackend {
+        fn audio_mut(&mut self) -> &mut dyn chaos_interpreter::sound::AudioBackend {
             self.inner.audio_mut()
         }
         fn write_save(&mut self, slot: u32, bytes: &[u8]) -> Result<()> {

@@ -1,14 +1,14 @@
 use anyhow::{bail, Context, Result};
-use nss_emulator::host::{HeadlessHost, HostRequest};
-use nss_emulator::movie::MovieDecoder;
-use nss_emulator::render::{
+use chaos_interpreter::host::{HeadlessHost, HostRequest};
+use chaos_interpreter::movie::MovieDecoder;
+use chaos_interpreter::render::{
     compose_cpu, BlendMode, Layer, Rect, Surface, Vulkan, FRAME_BYTES, FRAME_CLEAR, FRAME_WIDTH,
 };
-use nss_emulator::save::{Snapshot, SCHEMA_VERSION};
-use nss_emulator::scene::{Scene, TextureSource};
-use nss_emulator::script::vm::{Action, Step, Value, Vm};
-use nss_emulator::script::{FrameId, ScriptContext};
-use nss_emulator::vfs::{guest_bytes, Vfs};
+use chaos_interpreter::save::{Snapshot, SCHEMA_VERSION};
+use chaos_interpreter::scene::{Scene, TextureSource};
+use chaos_interpreter::script::vm::{Action, Step, Value, Vm};
+use chaos_interpreter::script::{FrameId, ScriptContext};
+use chaos_interpreter::vfs::{guest_bytes, Vfs};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -710,8 +710,8 @@ fn native_title_exit_flow_plays_movie_and_requests_exit() -> Result<()> {
         inner: HeadlessHost,
         requests: Rc<RefCell<Vec<HostRequest>>>,
     }
-    impl nss_emulator::host::Host for RecordingHost {
-        fn wall_datetime(&self) -> nss_emulator::host::WallDateTime {
+    impl chaos_interpreter::host::Host for RecordingHost {
+        fn wall_datetime(&self) -> chaos_interpreter::host::WallDateTime {
             self.inner.wall_datetime()
         }
         fn unix_time_secs(&self) -> i64 {
@@ -723,10 +723,10 @@ fn native_title_exit_flow_plays_movie_and_requests_exit() -> Result<()> {
         fn set_guest_time_ms(&mut self, ms: u64) {
             self.inner.set_guest_time_ms(ms);
         }
-        fn audio(&self) -> &dyn nss_emulator::sound::AudioBackend {
+        fn audio(&self) -> &dyn chaos_interpreter::sound::AudioBackend {
             self.inner.audio()
         }
-        fn audio_mut(&mut self) -> &mut dyn nss_emulator::sound::AudioBackend {
+        fn audio_mut(&mut self) -> &mut dyn chaos_interpreter::sound::AudioBackend {
             self.inner.audio_mut()
         }
         fn save_exists(&self, slot: u32) -> bool {
@@ -826,7 +826,7 @@ fn native_title_exit_flow_plays_movie_and_requests_exit() -> Result<()> {
 #[test]
 #[ignore = "requires the analyzed game installation"]
 fn native_prologue_with_software_audio_provides_live_voice_timing_and_amplitude() -> Result<()> {
-    use nss_emulator::scene::SceneScope;
+    use chaos_interpreter::scene::SceneScope;
 
     let vfs = Vfs::mount(&game_dir())?;
     let ctx = ScriptContext::boot(&vfs)?;
@@ -1021,7 +1021,7 @@ fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1()
                 bail!(
                     "prologue/ch01_002 stalled unexpectedly at {:?}",
                     vm.position().map(|(f, pc)| (
-                        nss_emulator::vfs::display_bytes(&vm.frame(f).name).into_owned(),
+                        chaos_interpreter::vfs::display_bytes(&vm.frame(f).name).into_owned(),
                         pc
                     ))
                 );
@@ -1089,8 +1089,8 @@ fn native_prologue_plays_end_to_end_through_dialogue_movies_and_into_chapter_1()
 #[test]
 #[ignore = "requires the analyzed game installation"]
 fn native_prologue_skip_mode_interruptible_movies_and_movie_audio_mixing() -> Result<()> {
-    use nss_emulator::render::FRAME_HEIGHT;
-    use nss_emulator::sound::{AudioBackend, Playback, SoftwareAudio, SoundId};
+    use chaos_interpreter::render::FRAME_HEIGHT;
+    use chaos_interpreter::sound::{AudioBackend, Playback, SoftwareAudio, SoundId};
     use tempfile::tempdir;
 
     // 1. Verify `MovieAudioDecoder` + `SoftwareAudio::mix_into` produces real non-zero stereo PCM
@@ -1296,7 +1296,7 @@ fn native_prologue_skip_mode_interruptible_movies_and_movie_audio_mixing() -> Re
 #[test]
 #[ignore = "requires the analyzed game installation"]
 fn installed_movie_audio_seek_alignment_foreground_stepping_and_snapshot() -> Result<()> {
-    use nss_emulator::movie::MovieAudioDecoder;
+    use chaos_interpreter::movie::MovieAudioDecoder;
     use tempfile::tempdir;
 
     let root = game_dir();
@@ -1452,7 +1452,7 @@ fn installed_movie_audio_seek_alignment_foreground_stepping_and_snapshot() -> Re
 #[test]
 #[ignore = "requires the analyzed game installation and Vulkan 1.1"]
 fn installed_ch01_002_cube_renders_cpu_and_vulkan_and_stand_lip_sync_works() -> Result<()> {
-    use nss_emulator::render::{compose_cpu, Surface, Vulkan, FRAME_BYTES};
+    use chaos_interpreter::render::{compose_cpu, Surface, Vulkan, FRAME_BYTES};
     use tempfile::tempdir;
 
     let root = game_dir();

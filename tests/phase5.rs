@@ -1,15 +1,15 @@
 use anyhow::{bail, Result};
-use nss_emulator::host::{
+use chaos_interpreter::host::{
     DiskSaveStore, DisplayProfile, HeadlessHost, Host, HostRequest, WallDateTime,
 };
-use nss_emulator::image::{decode_npsi, encode_npsi, ImageSurface, SurfaceId};
-use nss_emulator::render::{compose_cpu, Vulkan, FRAME_BYTES, FRAME_CLEAR};
-use nss_emulator::save::Snapshot;
-use nss_emulator::scene::{ScrollbarOrientation, ScrollbarStep};
-use nss_emulator::script::vm::{Value, Vm};
-use nss_emulator::script::ScriptContext;
-use nss_emulator::sound::{AudioBackend, Category, SoftwareAudio};
-use nss_emulator::vfs::Vfs;
+use chaos_interpreter::image::{decode_npsi, encode_npsi, ImageSurface, SurfaceId};
+use chaos_interpreter::render::{compose_cpu, Vulkan, FRAME_BYTES, FRAME_CLEAR};
+use chaos_interpreter::save::Snapshot;
+use chaos_interpreter::scene::{ScrollbarOrientation, ScrollbarStep};
+use chaos_interpreter::script::vm::{Value, Vm};
+use chaos_interpreter::script::ScriptContext;
+use chaos_interpreter::sound::{AudioBackend, Category, SoftwareAudio};
+use chaos_interpreter::vfs::Vfs;
 use std::cell::RefCell;
 use std::fs;
 use std::path::Path;

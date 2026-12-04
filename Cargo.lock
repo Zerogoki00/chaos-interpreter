@@ -158,6 +158,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "chaos-interpreter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "clap",
+ "encoding_rs",
+ "ffmpeg-next",
+ "flate2",
+ "freetype-rs",
+ "hex",
+ "png",
+ "sdl3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "symphonia",
+ "tempfile",
+ "turbojpeg",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -516,28 +538,6 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
-]
-
-[[package]]
-name = "nss-emulator"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ash",
- "clap",
- "encoding_rs",
- "ffmpeg-next",
- "flate2",
- "freetype-rs",
- "hex",
- "png",
- "sdl3",
- "serde",
- "serde_json",
- "sha2",
- "symphonia",
- "tempfile",
- "turbojpeg",
 ]
 
 [[package]]

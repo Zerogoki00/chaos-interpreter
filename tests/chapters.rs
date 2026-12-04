@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
-use nss_emulator::script::vm::{Action, Value, Vm};
-use nss_emulator::script::ScriptContext;
-use nss_emulator::vfs::Vfs;
+use chaos_interpreter::script::vm::{Action, Value, Vm};
+use chaos_interpreter::script::ScriptContext;
+use chaos_interpreter::vfs::Vfs;
 use std::fs;
 use std::sync::Arc;
 use tempfile::tempdir;

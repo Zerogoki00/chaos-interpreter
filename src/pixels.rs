@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Result};
+use chaos_interpreter::render::{BlendMode, SpritePixel, Vulkan};
 use flate2::read::GzDecoder;
-use nss_emulator::render::{BlendMode, SpritePixel, Vulkan};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
