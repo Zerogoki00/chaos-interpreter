@@ -127,31 +127,24 @@ BUILDDIR=/tmp/nss-build PKGDEST=/tmp/nss-pkg makepkg -f --clean
 
 If you copy `PKGBUILD` outside the checkout, set `NSS_EMULATOR_SRCDIR=/path/to/nss_emulator`. The package installs `/usr/bin/nss-emulator`, `/usr/share/applications/nss-emulator.desktop`, and documentation under `/usr/share/doc/nss-emulator/`.
 
-### Other Linux distributions (`packaging/install.sh`)
+### Other Linux distributions (`packaging/build.sh`)
 
-[packaging/install.sh](packaging/install.sh) verifies build prerequisites (`cargo`, a C compiler, `pkg-config`, `libclang`, `sdl3`, `libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libturbojpeg`, `freetype2`), builds with `cargo build --release --locked`, and installs the binary, desktop entry, and docs:
+[packaging/build.sh](packaging/build.sh) verifies build prerequisites (`cargo`, a C compiler, `pkg-config`, `libclang`, `sdl3`, `libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libturbojpeg`, `freetype2`) and builds the standalone release executable with `cargo build --release --locked` (no system install needed):
 
 ~~~sh
 # Check build prerequisites only
-./packaging/install.sh --check-deps
+./packaging/build.sh --check-deps
 
-# Rootless user install into ~/.local
-./packaging/install.sh --prefix "$HOME/.local"
+# Build target/release/nss-emulator
+./packaging/build.sh
 
-# System-wide install into /usr/local
-./packaging/install.sh --build-only
-sudo ./packaging/install.sh --skip-build --prefix /usr/local
-
-# Staged packaging install with DESTDIR
-DESTDIR=/tmp/nss-stage ./packaging/install.sh --prefix /usr
-
-# Uninstall cleanly
-./packaging/install.sh --prefix "$HOME/.local" --uninstall
+# Build and copy the executable into a specific directory (e.g. your game folder)
+./packaging/build.sh --out "/path/to/ChäoS; HEAd"
 ~~~
 
 ### Desktop launcher & `NSS_GAME_DIR`
 
-The installed `.desktop` entry launches `nss-emulator play %f` (rewritten to `<prefix>/bin/nss-emulator` for custom prefixes such as `$HOME/.local`). Point it at your existing game directory in any of three ways:
+The Arch package's `.desktop` entry launches `nss-emulator play %f`. Point the binary at your existing game directory in any of three ways:
 
 - Set `NSS_GAME_DIR=/path/to/game` in your session environment (for example `~/.config/environment.d/nss-emulator.conf`), then launch **NSS Emulator** from your application menu or run `nss-emulator`.
 - Pass the directory explicitly from a terminal or custom launcher (`nss-emulator --game-dir "/path/to/ChäoS; HEAd" play` or `nss-emulator play "/path/to/ChäoS; HEAd"`).
