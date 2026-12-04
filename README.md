@@ -2,6 +2,7 @@
 
 A native **Rust** and **Vulkan 1.1** interpreter for the NitroplusSystem2.0 engine used by *ChäoS;HEAd*.
 
+
 > **Compatibility & Platforms**
 > - **Game version:** Currently tested only with the **Russian-translated** version of *ChäoS;HEAd*. Other versions or translations may work as well, but haven't been tested yet.
 > - **Platforms:** Currently works on **Linux**. **Windows** and **Android** support are planned.
@@ -117,3 +118,8 @@ chaos-interpreter --game-dir "/path/to/ChäoS; HEAd" verify-index
 ```
 
 See [AGENTS.md](AGENTS.md) for architecture notes.
+
+## AI usage
+
+Most of code here was written by Gemini 4 Neon and GPT 6.2 Astra.
+
